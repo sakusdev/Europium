@@ -1,0 +1,49 @@
+plugins {
+    id 'net.neoforged.moddev' version "${moddev_version}"
+}
+
+def modId = property('mod_id')
+def neoforgeVersion = property('neoforge_version')
+
+base {
+    archivesName = "${modId}-neoforge"
+}
+
+neoForge {
+    version = neoforgeVersion
+}
+
+def minecraftVersion = property('minecraft_version')
+def sodiumNeoforgeVersion = property('sodium_neoforge_version')
+def flywheelVersion = property('flywheel_version')
+def junitVersion = property('junit_version')
+
+dependencies {
+    implementation project(':core-gl')
+    implementation project(':pipeline')
+    implementation project(':shader-spec')
+    implementation project(':mc-bridge:common')
+
+    compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
+    compileOnly "dev.engine-room.flywheel:flywheel-neoforge-api-${minecraftVersion}:${flywheelVersion}"
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+processResources {
+    inputs.property 'version', project.version
+    inputs.property 'mod_id', modId
+    inputs.property 'minecraft_version', minecraftVersion
+    inputs.property 'neoforge_version', neoforgeVersion
+
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(
+            version: project.version,
+            mod_id: modId,
+            minecraft_version: minecraftVersion,
+            neoforge_version: neoforgeVersion
+        )
+    }
+}

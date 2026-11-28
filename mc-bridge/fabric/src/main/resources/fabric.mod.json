@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${version}",
+  "name": "あいりすおぷてぃまいず！",
+  "description": "Next-Gen OpenGL 4.6 Core GPU-Driven V-Buffer Renderer built on Sodium.",
+  "authors": [
+    "IrisOptimize Team"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.irisoptimize.bridge.fabric.IrisOptimizeFabricClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${fabric_loader_version}",
+    "minecraft": "${minecraft_version}",
+    "java": ">=21",
+    "sodium": ">=0.6.13"
+  },
+  "recommends": {
+    "flywheel": ">=1.0.7"
+  },
+  "breaks": {
+    "iris": "*",
+    "optifabric": "*",
+    "vulkanmod": "*",
+    "nvidium": "*"
+  }
+}

@@ -1,0 +1,15 @@
+plugins {
+    id 'java-library'
+}
+
+def junitVersion = property('junit_version')
+
+dependencies {
+    implementation project(':core-gl')
+    implementation project(':pipeline')
+    implementation project(':shader-spec')
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}

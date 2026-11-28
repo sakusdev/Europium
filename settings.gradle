@@ -1,0 +1,24 @@
+pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        maven {
+            name = 'NeoForged'
+            url = 'https://maven.neoforged.net/releases'
+        }
+    }
+}
+
+rootProject.name = 'iris-optimize'
+
+include ':core-gl'
+include ':shader-spec'
+include ':pipeline'
+include ':tools'
+include ':mc-bridge:common'
+include ':mc-bridge:fabric'
+include ':mc-bridge:neoforge'

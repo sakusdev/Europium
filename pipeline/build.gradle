@@ -1,0 +1,18 @@
+plugins {
+    id 'java-library'
+}
+
+def lwjglVersion = property('lwjgl_version')
+def junitVersion = property('junit_version')
+
+dependencies {
+    api project(':core-gl')
+    implementation project(':shader-spec')
+
+    api "org.lwjgl:lwjgl:${lwjglVersion}"
+    api "org.lwjgl:lwjgl-opengl:${lwjglVersion}"
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}

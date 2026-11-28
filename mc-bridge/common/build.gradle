@@ -1,0 +1,29 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version "${moddev_version}"
+}
+
+neoForge {
+    neoFormVersion = property('neoform_version')
+}
+
+def sodiumNeoforgeVersion = property('sodium_neoforge_version')
+def flywheelVersion = property('flywheel_version')
+def minecraftVersion = property('minecraft_version')
+def mixinVersion = property('mixin_version')
+def junitVersion = property('junit_version')
+
+dependencies {
+    api project(':core-gl')
+    api project(':pipeline')
+    api project(':shader-spec')
+
+    compileOnly "org.spongepowered:mixin:${mixinVersion}"
+    compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
+    compileOnly "dev.engine-room.flywheel:flywheel-common-mojmap-api-${minecraftVersion}:${flywheelVersion}"
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly 'org.slf4j:slf4j-simple:2.0.9'
+}
