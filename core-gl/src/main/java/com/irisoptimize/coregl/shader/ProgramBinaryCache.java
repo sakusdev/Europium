@@ -21,11 +21,12 @@ import java.util.TreeMap;
 
 /**
  * Disk-backed OpenGL program binary cache keyed by SHA-256 of preprocessed GLSL sources,
- * preprocessor defines, and GL driver identity ({@code GL_VENDOR}, {@code GL_RENDERER}, {@code GL_VERSION}).
+ * preprocessor defines, and GL driver identity ({@code GL_VENDOR}, {@code GL_RENDERER}, {@code GL_VERSION},
+ * {@code GL_SHADING_LANGUAGE_VERSION}).
  */
 public final class ProgramBinaryCache {
-    private static final int FILE_MAGIC = 0x4952_4953; // "IRIS"
-    private static final int FILE_VERSION = 1;
+    public static final int FILE_MAGIC = 0x4952_4953; // "IRIS"
+    public static final int FILE_VERSION = 2;
     private static final int HEADER_BYTES = 16;
 
     private final Path cacheDirectory;
@@ -54,12 +55,28 @@ public final class ProgramBinaryCache {
         String glRenderer,
         String glVersion
     ) {
+        return computeCacheKey(preprocessedSources, defines, glVendor, glRenderer, glVersion, "");
+    }
+
+    /**
+     * Computes a deterministic 64-character SHA-256 cache key including {@code GL_SHADING_LANGUAGE_VERSION}.
+     * Safe to call without an OpenGL context.
+     */
+    public static String computeCacheKey(
+        List<String> preprocessedSources,
+        Map<String, String> defines,
+        String glVendor,
+        String glRenderer,
+        String glVersion,
+        String glShadingLanguageVersion
+    ) {
         Objects.requireNonNull(preprocessedSources, "preprocessedSources");
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             updateLengthPrefixed(md, glVendor != null ? glVendor : "");
             updateLengthPrefixed(md, glRenderer != null ? glRenderer : "");
             updateLengthPrefixed(md, glVersion != null ? glVersion : "");
+            updateLengthPrefixed(md, glShadingLanguageVersion != null ? glShadingLanguageVersion : "");
 
             TreeMap<String, String> sortedDefines = new TreeMap<>();
             if (defines != null) {
@@ -95,11 +112,13 @@ public final class ProgramBinaryCache {
         String vendor = GL11C.glGetString(GL11C.GL_VENDOR);
         String renderer = GL11C.glGetString(GL11C.GL_RENDERER);
         String version = GL11C.glGetString(GL11C.GL_VERSION);
-        return computeCacheKey(preprocessedSources, defines, vendor, renderer, version);
+        String shadingLanguageVersion = GL11C.glGetString(GL20C.GL_SHADING_LANGUAGE_VERSION);
+        return computeCacheKey(preprocessedSources, defines, vendor, renderer, version, shadingLanguageVersion);
     }
 
     /**
      * Attempts to load and link a cached OpenGL program binary via {@code glProgramBinary}.
+     * Deletes corrupt or driver-rejected {@code .glbin} entries and drains GL errors cleanly.
      *
      * @return valid linked OpenGL program handle, or {@code 0} on cache miss, corrupt file, or rejected binary.
      */
@@ -118,6 +137,7 @@ public final class ProgramBinaryCache {
             return 0;
         }
         if (allBytes.length < HEADER_BYTES) {
+            deleteQuietly(file);
             return 0;
         }
         ByteBuffer header = ByteBuffer.wrap(allBytes, 0, HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN);
@@ -127,6 +147,7 @@ public final class ProgramBinaryCache {
         int binaryLength = header.getInt();
         if (magic != FILE_MAGIC || version != FILE_VERSION || binaryLength <= 0
             || allBytes.length != HEADER_BYTES + binaryLength) {
+            deleteQuietly(file);
             return 0;
         }
 
@@ -135,17 +156,37 @@ public final class ProgramBinaryCache {
             return 0;
         }
         ByteBuffer nativePayload = MemoryUtil.memAlloc(binaryLength);
+        boolean returnedProgram = false;
         try {
             nativePayload.put(allBytes, HEADER_BYTES, binaryLength).flip();
             GL41C.glProgramParameteri(program, GL41C.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL11C.GL_TRUE);
+            drainGlErrors();
             GL41C.glProgramBinary(program, binaryFormat, nativePayload);
+            drainGlErrors();
             if (GL20C.glGetProgrami(program, GL20C.GL_LINK_STATUS) == GL11C.GL_TRUE) {
+                returnedProgram = true;
                 return program;
             }
-            GL20C.glDeleteProgram(program);
+            deleteQuietly(file);
             return 0;
         } finally {
             MemoryUtil.memFree(nativePayload);
+            if (!returnedProgram) {
+                GL20C.glDeleteProgram(program);
+            }
+        }
+    }
+
+    private static void drainGlErrors() {
+        while (GL11C.glGetError() != GL11C.GL_NO_ERROR) {
+            // Clear errors around glProgramBinary rejection.
+        }
+    }
+
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
         }
     }
 

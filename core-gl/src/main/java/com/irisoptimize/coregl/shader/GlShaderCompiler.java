@@ -133,13 +133,13 @@ public final class GlShaderCompiler {
             subgroup
         );
         String expanded = preprocessor.preprocess(rootPath, source);
-        String key = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(expanded), effectiveDefines);
+        String finalSource = injectDefinesAfterVersion(expanded, effectiveDefines);
+        String key = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(finalSource), effectiveDefines);
 
         int cached = cache.tryLoad(key);
         if (cached != 0) {
             return cached;
         }
-        String finalSource = injectDefinesAfterVersion(expanded, effectiveDefines);
         int program = linkComputeProgram(rootPath, finalSource);
         cache.save(key, program);
         return program;
@@ -185,8 +185,10 @@ public final class GlShaderCompiler {
         Map<String, String> effectiveDefines = buildEffectiveDefines(defines, requestFp16, fp16);
         String vertExpanded = preprocessor.preprocess(vertPath, vertSource);
         String fragExpanded = preprocessor.preprocess(fragPath, fragSource);
+        String vertFinal = injectDefinesAfterVersion(vertExpanded, effectiveDefines);
+        String fragFinal = injectDefinesAfterVersion(fragExpanded, effectiveDefines);
         String key = ProgramBinaryCache.computeCacheKeyForCurrentContext(
-            List.of(vertExpanded, fragExpanded),
+            List.of(vertFinal, fragFinal),
             effectiveDefines
         );
 
@@ -194,8 +196,6 @@ public final class GlShaderCompiler {
         if (cached != 0) {
             return cached;
         }
-        String vertFinal = injectDefinesAfterVersion(vertExpanded, effectiveDefines);
-        String fragFinal = injectDefinesAfterVersion(fragExpanded, effectiveDefines);
         int program = linkGraphicsProgram(vertPath, vertFinal, fragPath, fragFinal);
         cache.save(key, program);
         return program;

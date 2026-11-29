@@ -37,10 +37,14 @@ class ProgramBinaryCacheKeyTest {
         );
         String diffBoundary1 = ProgramBinaryCache.computeCacheKey(List.of("a", "bc"), Map.of(), "V", "R", "1");
         String diffBoundary2 = ProgramBinaryCache.computeCacheKey(List.of("ab", "c"), Map.of(), "V", "R", "1");
+        String diffGlslVerA = ProgramBinaryCache.computeCacheKey(sources, definesA, "Vendor", "GPU", "4.6.0", "4.60");
+        String diffGlslVerB = ProgramBinaryCache.computeCacheKey(sources, definesA, "Vendor", "GPU", "4.6.0", "4.60.1");
 
+        assertEquals(2, ProgramBinaryCache.FILE_VERSION);
         assertNotEquals(keyA, diffDriver);
         assertNotEquals(keyA, diffSource);
         assertNotEquals(diffBoundary1, diffBoundary2);
+        assertNotEquals(diffGlslVerA, diffGlslVerB);
     }
 
     @Test

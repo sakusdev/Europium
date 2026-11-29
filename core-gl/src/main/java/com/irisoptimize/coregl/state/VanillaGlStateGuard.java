@@ -7,6 +7,7 @@ import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL40C;
+import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.GL45C;
 import org.lwjgl.opengl.GL46C;
 
@@ -43,7 +44,9 @@ public final class VanillaGlStateGuard {
     private int elementArrayBufferBinding;
     private int drawIndirectBufferBinding;
     private int parameterBufferBinding;
+    private int dispatchIndirectBufferBinding;
     private boolean framebufferSrgb;
+    private final GlPixelUnpackState.Snapshot pixelUnpackSnapshot = new GlPixelUnpackState.Snapshot();
 
     private boolean fastMode;
     private int fastFboId;
@@ -61,6 +64,7 @@ public final class VanillaGlStateGuard {
         fastHeight = height;
         captured = true;
         GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+        GlPixelUnpackState.restoreDefaultUnpackState();
         if (tracker != null) {
             tracker.invalidateAll();
         }
@@ -97,9 +101,12 @@ public final class VanillaGlStateGuard {
         elementArrayBufferBinding = GL11C.glGetInteger(GL15C.GL_ELEMENT_ARRAY_BUFFER_BINDING);
         drawIndirectBufferBinding = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
         parameterBufferBinding = GL11C.glGetInteger(GL46C.GL_PARAMETER_BUFFER_BINDING);
+        dispatchIndirectBufferBinding = GL11C.glGetInteger(GL43C.GL_DISPATCH_INDIRECT_BUFFER_BINDING);
         framebufferSrgb = GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB);
+        pixelUnpackSnapshot.capture();
 
         GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+        GlPixelUnpackState.restoreDefaultUnpackState();
         captured = true;
         if (tracker != null) {
             tracker.invalidateAll();
@@ -133,6 +140,9 @@ public final class VanillaGlStateGuard {
             GL11C.glColorMask(true, true, true, true);
             GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
             GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
+            GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
+            GlPixelUnpackState.restoreDefaultUnpackState();
         } else {
             GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawFramebufferBinding);
             GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebufferBinding);
@@ -161,7 +171,9 @@ public final class VanillaGlStateGuard {
             GL15C.glBindBuffer(GL15C.GL_ELEMENT_ARRAY_BUFFER, elementArrayBufferBinding);
             GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBufferBinding);
             GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, parameterBufferBinding);
+            GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, dispatchIndirectBufferBinding);
             setCapability(GL30C.GL_FRAMEBUFFER_SRGB, framebufferSrgb);
+            pixelUnpackSnapshot.restore();
         }
 
         if (tracker != null) {

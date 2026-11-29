@@ -42,6 +42,19 @@ public final class StagingDmaTransfer {
         if (dstBuffer == null) {
             throw new IllegalArgumentException("dstBuffer must not be null");
         }
+        if (dstOffset < 0 || byteLength < 0) {
+            throw new IllegalArgumentException(
+                "Negative DMA copy parameter: srcOffset=" + srcOffset
+                    + ", dstOffset=" + dstOffset + ", byteLength=" + byteLength
+            );
+        }
+        long dstCap = dstBuffer.sizeBytes();
+        if (dstOffset > dstCap || byteLength > dstCap - dstOffset) {
+            throw new IndexOutOfBoundsException(
+                "DMA dst range [" + dstOffset + ", " + (dstOffset + byteLength)
+                    + ") exceeds dstBuffer capacity " + dstCap
+            );
+        }
         queueCopy(srcOffset, dstBuffer.id(), dstOffset, byteLength);
     }
 
@@ -50,6 +63,13 @@ public final class StagingDmaTransfer {
             throw new IllegalArgumentException(
                 "Negative DMA copy parameter: srcOffset=" + srcOffset
                     + ", dstOffset=" + dstOffset + ", byteLength=" + byteLength
+            );
+        }
+        long srcCap = stagingRing.totalCapacityBytes();
+        if (srcOffset > srcCap || byteLength > srcCap - srcOffset) {
+            throw new IndexOutOfBoundsException(
+                "DMA src range [" + srcOffset + ", " + (srcOffset + byteLength)
+                    + ") exceeds stagingRing capacity " + srcCap
             );
         }
         if (dstBufferId <= 0) {

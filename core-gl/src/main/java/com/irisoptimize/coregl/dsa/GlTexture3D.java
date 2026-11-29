@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
 import org.lwjgl.opengl.GL45C;
@@ -65,9 +66,20 @@ public final class GlTexture3D implements AutoCloseable {
             throw new IllegalArgumentException("pixels must not be null");
         }
         validateSubRegion(level, xOffset, yOffset, zOffset, width, height, depth);
-        GL45C.glTextureSubImage3D(
-            id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixels
-        );
+        long requiredBytes = GlPixelUnpackState.minimumTightBytes(width, height, depth, format, type);
+        if (pixels.remaining() < requiredBytes) {
+            throw new IllegalArgumentException(
+                "pixels buffer remaining (" + pixels.remaining() + ") < required " + requiredBytes + " bytes"
+            );
+        }
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.glTextureSubImage3D(
+                id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixels
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadSubImage(
@@ -87,9 +99,21 @@ public final class GlTexture3D implements AutoCloseable {
             throw new IllegalArgumentException("pixels must not be null");
         }
         validateSubRegion(level, xOffset, yOffset, zOffset, width, height, depth);
-        GL45C.glTextureSubImage3D(
-            id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixels
-        );
+        long requiredBytes = GlPixelUnpackState.minimumTightBytes(width, height, depth, format, type);
+        long availableBytes = (long) pixels.remaining() * Integer.BYTES;
+        if (availableBytes < requiredBytes) {
+            throw new IllegalArgumentException(
+                "pixels IntBuffer remaining bytes (" + availableBytes + ") < required " + requiredBytes + " bytes"
+            );
+        }
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.glTextureSubImage3D(
+                id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixels
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadSubImage(
@@ -109,9 +133,14 @@ public final class GlTexture3D implements AutoCloseable {
             throw new IllegalArgumentException("pixelsPtr must be non-null");
         }
         validateSubRegion(level, xOffset, yOffset, zOffset, width, height, depth);
-        GL45C.nglTextureSubImage3D(
-            id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixelsPtr
-        );
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.nglTextureSubImage3D(
+                id, level, xOffset, yOffset, zOffset, width, height, depth, format, type, pixelsPtr
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void setParameter(int pname, int param) {

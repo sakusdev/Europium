@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL45C;
 
@@ -58,7 +59,18 @@ public final class GlTexture2D implements AutoCloseable {
             throw new IllegalArgumentException("pixels must not be null");
         }
         validateSubRegion(level, xOffset, yOffset, width, height);
-        GL45C.glTextureSubImage2D(id, level, xOffset, yOffset, width, height, format, type, pixels);
+        long requiredBytes = GlPixelUnpackState.minimumTightBytes(width, height, 1, format, type);
+        if (pixels.remaining() < requiredBytes) {
+            throw new IllegalArgumentException(
+                "pixels buffer remaining (" + pixels.remaining() + ") < required " + requiredBytes + " bytes"
+            );
+        }
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.glTextureSubImage2D(id, level, xOffset, yOffset, width, height, format, type, pixels);
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadSubImage(
@@ -72,8 +84,16 @@ public final class GlTexture2D implements AutoCloseable {
         long pixelsPtr
     ) {
         ensureAllocated();
+        if (pixelsPtr == 0L) {
+            throw new IllegalArgumentException("pixelsPtr must be non-null");
+        }
         validateSubRegion(level, xOffset, yOffset, width, height);
-        GL45C.nglTextureSubImage2D(id, level, xOffset, yOffset, width, height, format, type, pixelsPtr);
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.nglTextureSubImage2D(id, level, xOffset, yOffset, width, height, format, type, pixelsPtr);
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void setParameter(int pname, int param) {

@@ -145,7 +145,8 @@ class CoreGlHeadlessIntegrationTest {
                     assertTrue(computeProgram > 0);
 
                     String expanded = preprocessor.preprocess("test_double.comp", computeSrc);
-                    String cacheKey = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(expanded), defines);
+                    String finalSource = GlShaderCompiler.injectDefinesAfterVersion(expanded, defines);
+                    String cacheKey = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(finalSource), defines);
                     int numFormats = GL11C.glGetInteger(GL41C.GL_NUM_PROGRAM_BINARY_FORMATS);
                     int reloadedProgram = 0;
                     if (numFormats > 0) {

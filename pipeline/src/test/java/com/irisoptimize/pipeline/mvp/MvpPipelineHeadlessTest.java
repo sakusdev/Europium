@@ -3,6 +3,7 @@ package com.irisoptimize.pipeline.mvp;
 import com.irisoptimize.coregl.GlCapabilityLimits;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
+import com.irisoptimize.coregl.dsa.GlBuffer;
 import com.irisoptimize.coregl.dsa.GlFramebuffer;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
@@ -13,6 +14,8 @@ import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import com.irisoptimize.coregl.math.ReversedZMath;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
+import com.irisoptimize.coregl.shader.ProgramBinaryCache;
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
 import com.irisoptimize.pipeline.light.SparseLightPoolManager;
@@ -20,13 +23,17 @@ import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWErrorCallback;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
+import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL20C;
+import org.lwjgl.opengl.GL21C;
 import org.lwjgl.opengl.GL30C;
+import org.lwjgl.opengl.GL41C;
 import org.lwjgl.opengl.GL45C;
 import org.lwjgl.system.MemoryUtil;
 
@@ -35,6 +42,8 @@ import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -3223,6 +3232,273 @@ class MvpPipelineHeadlessTest {
             GLFW.glfwTerminate();
             errorCallback.free();
         }
+    }
+
+    @Test
+    void survivesPollutedUnpackStateWithBoundTinyPboMultiBandIndirectSpdHiZAndProgramCache(@TempDir Path tempDir)
+        throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-amd-unpack-repro-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                Path pipelineCacheDir = tempDir.resolve("pipeline-cache");
+                Path customCacheDir = tempDir.resolve("custom-cache");
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    64, 64, 512, 512, 128, 64L * 1024L, pipelineCacheDir, false
+                );
+
+                try (
+                    GlBuffer tinyPbo = new GlBuffer();
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer()
+                ) {
+                    tinyPbo.allocateImmutable(16L, 0);
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+
+                    // Pollute GL context state with exact hs_err_pid9788.log Unifont/GUI unpack state + tiny bound PBO
+                    polluteUnpackState(tinyPbo.id());
+
+                    try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)) {
+                        assertPollutedUnpackStatePreserved(tinyPbo.id());
+
+                        // Host NIO buffer validation must reject undersized ByteBuffers cleanly
+                        ByteBuffer undersized = MemoryUtil.memAlloc(4);
+                        try {
+                            assertThrows(
+                                IllegalArgumentException.class,
+                                () -> blockAtlas.uploadSubImage(
+                                    0, 0, 0, 2, 2, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, undersized
+                                )
+                            );
+                        } finally {
+                            MemoryUtil.memFree(undersized);
+                        }
+
+                        // Upload 16x16 RGBA8 and 64x64 BC7-compressed texture array layers under polluted state
+                        TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                        int layer16 = buckets.allocateLayers(0, 1);
+                        int layer64 = buckets.allocateLayers(2, 1);
+                        ByteBuffer img16 = makeSolidRgba(16, 16, 220, 40, 40, 255);
+                        ByteBuffer img64 = makeCutoutBorderRgba(64, 64, 40, 220, 180);
+                        try {
+                            buckets.uploadLayerRgba8(0, layer16, img16, true);
+                            assertDefaultUnpackState();
+
+                            // Re-pollute before compressed BC7 bucket upload: staging upload + compressStagingToLayer must survive cleanly
+                            polluteUnpackState(tinyPbo.id());
+                            buckets.uploadLayerRgba8(2, layer64, img64, true);
+                            assertDefaultUnpackState();
+                        } finally {
+                            MemoryUtil.memFree(img16);
+                            MemoryUtil.memFree(img64);
+                        }
+
+                        // Re-pollute before renderFrame so Pass 1 BiomeColorMapManager + SectionGrid 3D sync + VanillaGlStateGuard
+                        // execute under polluted state and restore the exact polluted vanilla unpack state + PBO binding.
+                        polluteUnpackState(tinyPbo.id());
+
+                        int matOpaque16 = pipeline.materialRegistry().registerOrUpdate(
+                            "test:repro_16", 0, layer16, 1, 0.0f,
+                            MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                            0.0f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                        );
+                        int matCutout64 = pipeline.materialRegistry().registerOrUpdate(
+                            "test:repro_64", 2, layer64, 1, 0.0f,
+                            MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED
+                                | (buckets.isBucketCompressed(2) ? MaterialEntryLayout.PBR_FLAG_BC7 : 0),
+                            0.5f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                        );
+
+                        // Queue BiomeColorMapManager dirty upload + load multi-band sections for SectionGrid 3D sync
+                        int[] grass = new int[256];
+                        int[] foliage = new int[256];
+                        java.util.Arrays.fill(grass, 0xFF40D050);
+                        java.util.Arrays.fill(foliage, 0xFF30B040);
+                        pipeline.biomeColorMap().queueChunkColorsArgb(0, 0, grass, foliage);
+
+                        int secNear = pipeline.sectionTable().loadSection(
+                            0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                        );
+                        int secFar = pipeline.sectionTable().loadSection(
+                            0, 4, -6, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                        );
+
+                        long axPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                        long subPtr = MemoryUtil.nmemAlloc(SubVoxelQuadLayout.SIZE_BYTES);
+                        try {
+                            // Band 2 near opaque quad (z = 5)
+                            PackedAxisQuadLayout.write(axPtr, 4, 4, 4, 4, 4, 3, false, 0, matOpaque16, 0, secNear, 0);
+                            pipeline.uploadAxisQuads(secNear, axPtr, 1, false);
+
+                            // Band 5 far opaque quad (z = -91) -> ensures opaqueDraws > 1
+                            PackedAxisQuadLayout.write(axPtr, 10, 4, 4, 4, 4, 3, false, 0, matOpaque16, 0, secFar, 0);
+                            pipeline.uploadAxisQuads(secFar, axPtr, 1, false);
+
+                            // Cutout quad in Pass 3b -> ensures Pass 3b + End-Hi-Z SPD pyramid execute
+                            SubVoxelQuadLayout.write(
+                                subPtr,
+                                9.0f, 4.0f, 5.0f,
+                                3.0f, 0.0f, 0.0f,
+                                0.0f, 3.0f, 0.0f,
+                                matCutout64,
+                                0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                                0, secNear, SubVoxelQuadLayout.FLAG_CUTOUT
+                            );
+                            pipeline.uploadSubVoxelQuads(secNear, subPtr, 1, true);
+                        } finally {
+                            MemoryUtil.nmemFree(axPtr);
+                            MemoryUtil.nmemFree(subPtr);
+                        }
+
+                        float[] view = new float[16];
+                        float[] proj = new float[16];
+                        CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                        CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                            (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                        );
+
+                        FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                        FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                        IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
+                        clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                        clearDepthBuf.put(0, 1.0f);
+                        try {
+                            for (int frame = 0; frame < 2; frame++) {
+                                clearColorBuf.position(0).limit(4);
+                                clearDepthBuf.position(0).limit(1);
+                                GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                                GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+
+                                pipeline.frameState().updateFromMatrices(
+                                    8.0, 70.0, 16.0, 8.0, 70.0, 16.0, view, view, proj
+                                );
+                                pipeline.frameState().setLightingAndTiming(
+                                    0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, frame, 0.0f, 1.0f, frame
+                                );
+                                pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                                assertPollutedUnpackStatePreserved(tinyPbo.id());
+                            }
+                            GL11C.glFinish();
+
+                            cntBuf.clear();
+                            GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+                            int opaqueDraws = cntBuf.get(0);
+                            assertTrue(opaqueDraws > 1, "Expected multi-band opaqueDraws > 1, got " + opaqueDraws);
+                        } finally {
+                            MemoryUtil.memFree(clearColorBuf);
+                            MemoryUtil.memFree(clearDepthBuf);
+                            MemoryUtil.memFree(cntBuf);
+                        }
+                    } finally {
+                        GlPixelUnpackState.restoreDefaultUnpackState();
+                    }
+
+                    // Verify ProgramBinaryCache save/load, define change invalidation, and corrupt .glbin auto-recovery
+                    GlShaderCompiler compiler = new GlShaderCompiler(new GlslPreprocessor((c, inc) -> null));
+                    ProgramBinaryCache cache = new ProgramBinaryCache(customCacheDir);
+                    String compSrc = """
+                        #version 460 core
+                        layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+                        layout(std430, binding = 0) writeonly buffer OutBuf { uint v; };
+                        void main() {
+                            v = uint(TEST_VAL);
+                        }
+                        """;
+                    Map<String, String> defs1 = Map.of("TEST_VAL", "7");
+                    Map<String, String> defs2 = Map.of("TEST_VAL", "13");
+
+                    int prog1 = compiler.compileComputeCached(cache, "repro_cache.comp", compSrc, defs1, false);
+                    int prog1Reloaded = compiler.compileComputeCached(cache, "repro_cache.comp", compSrc, defs1, false);
+                    int prog2 = compiler.compileComputeCached(cache, "repro_cache.comp", compSrc, defs2, false);
+                    assertTrue(prog1 > 0 && prog1Reloaded > 0 && prog2 > 0);
+                    GL20C.glDeleteProgram(prog1);
+                    GL20C.glDeleteProgram(prog1Reloaded);
+                    GL20C.glDeleteProgram(prog2);
+
+                    String final1 = GlShaderCompiler.injectDefinesAfterVersion(compSrc, defs1);
+                    String final2 = GlShaderCompiler.injectDefinesAfterVersion(compSrc, defs2);
+                    String key1 = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(final1), defs1);
+                    String key2 = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(final2), defs2);
+                    assertNotEquals(key1, key2);
+
+                    if (GL11C.glGetInteger(GL41C.GL_NUM_PROGRAM_BINARY_FORMATS) > 0) {
+                        Path bin1 = cache.cacheFileForKey(key1);
+                        assertTrue(Files.isRegularFile(bin1));
+
+                        // Corrupt header/truncated .glbin -> tryLoad deletes corrupt file and recompile auto-recovers
+                        Files.write(bin1, new byte[]{0x01, 0x02, 0x03, 0x04});
+                        assertEquals(0, cache.tryLoad(key1));
+                        assertFalse(Files.exists(bin1), "Corrupt .glbin must be deleted on tryLoad failure");
+
+                        int recovered = compiler.compileComputeCached(cache, "repro_cache.comp", compSrc, defs1, false);
+                        assertTrue(recovered > 0);
+                        assertTrue(Files.isRegularFile(bin1), "Auto-recovery must persist fresh valid .glbin");
+                        GL20C.glDeleteProgram(recovered);
+                    }
+                }
+
+                assertEquals(
+                    0,
+                    debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages()
+                );
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    private static void polluteUnpackState(int pboId) {
+        GL15C.glBindBuffer(GL21C.GL_PIXEL_UNPACK_BUFFER, pboId);
+        GL11C.glPixelStorei(GL11C.GL_UNPACK_ROW_LENGTH, 256);
+        GL11C.glPixelStorei(GL11C.GL_UNPACK_SKIP_ROWS, 8);
+        GL11C.glPixelStorei(GL11C.GL_UNPACK_SKIP_PIXELS, 96);
+        GL11C.glPixelStorei(GL12C.GL_UNPACK_IMAGE_HEIGHT, 16);
+        GL11C.glPixelStorei(GL12C.GL_UNPACK_SKIP_IMAGES, 2);
+        GL11C.glPixelStorei(GL11C.GL_UNPACK_ALIGNMENT, 8);
+    }
+
+    private static void assertDefaultUnpackState() {
+        assertEquals(0, GL11C.glGetInteger(GL21C.GL_PIXEL_UNPACK_BUFFER_BINDING));
+        assertEquals(0, GL11C.glGetInteger(GL11C.GL_UNPACK_ROW_LENGTH));
+        assertEquals(0, GL11C.glGetInteger(GL11C.GL_UNPACK_SKIP_ROWS));
+        assertEquals(0, GL11C.glGetInteger(GL11C.GL_UNPACK_SKIP_PIXELS));
+        assertEquals(0, GL11C.glGetInteger(GL12C.GL_UNPACK_IMAGE_HEIGHT));
+        assertEquals(0, GL11C.glGetInteger(GL12C.GL_UNPACK_SKIP_IMAGES));
+        assertEquals(4, GL11C.glGetInteger(GL11C.GL_UNPACK_ALIGNMENT));
+    }
+
+    private static void assertPollutedUnpackStatePreserved(int expectedPboId) {
+        assertEquals(expectedPboId, GL11C.glGetInteger(GL21C.GL_PIXEL_UNPACK_BUFFER_BINDING));
+        assertEquals(256, GL11C.glGetInteger(GL11C.GL_UNPACK_ROW_LENGTH));
+        assertEquals(8, GL11C.glGetInteger(GL11C.GL_UNPACK_SKIP_ROWS));
+        assertEquals(96, GL11C.glGetInteger(GL11C.GL_UNPACK_SKIP_PIXELS));
+        assertEquals(16, GL11C.glGetInteger(GL12C.GL_UNPACK_IMAGE_HEIGHT));
+        assertEquals(2, GL11C.glGetInteger(GL12C.GL_UNPACK_SKIP_IMAGES));
+        assertEquals(8, GL11C.glGetInteger(GL11C.GL_UNPACK_ALIGNMENT));
     }
 
     private static ByteBuffer makeSolidRgba(int w, int h, int r, int g, int b, int a) {

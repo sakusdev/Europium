@@ -633,7 +633,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
                         stagingSliceScratch.slotCycle,
                         maskedSecId
                     );
-                    return 0L;
+                    return copyExact(srcBuf, byteLength);
                 } finally {
                     pool.finishWrite(stagingSliceScratch);
                 }

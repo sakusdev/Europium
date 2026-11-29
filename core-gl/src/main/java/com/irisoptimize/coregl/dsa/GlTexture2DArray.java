@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL45C;
@@ -64,9 +65,20 @@ public final class GlTexture2DArray implements AutoCloseable {
             throw new IllegalArgumentException("pixels must not be null");
         }
         validateSubRegion(level, xOffset, yOffset, layerOffset, width, height, depthLayers);
-        GL45C.glTextureSubImage3D(
-            id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, format, type, pixels
-        );
+        long requiredBytes = GlPixelUnpackState.minimumTightBytes(width, height, depthLayers, format, type);
+        if (pixels.remaining() < requiredBytes) {
+            throw new IllegalArgumentException(
+                "pixels buffer remaining (" + pixels.remaining() + ") < required " + requiredBytes + " bytes"
+            );
+        }
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.glTextureSubImage3D(
+                id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, format, type, pixels
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadLayerSubImage(
@@ -86,9 +98,14 @@ public final class GlTexture2DArray implements AutoCloseable {
             throw new IllegalArgumentException("pixelsPtr must be non-null");
         }
         validateSubRegion(level, xOffset, yOffset, layerOffset, width, height, depthLayers);
-        GL45C.nglTextureSubImage3D(
-            id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, format, type, pixelsPtr
-        );
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.nglTextureSubImage3D(
+                id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, format, type, pixelsPtr
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadCompressedLayer(
@@ -107,9 +124,20 @@ public final class GlTexture2DArray implements AutoCloseable {
             throw new IllegalArgumentException("compressed data must be non-null and non-empty");
         }
         validateSubRegion(level, xOffset, yOffset, layerOffset, width, height, depthLayers);
-        GL45C.glCompressedTextureSubImage3D(
-            id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, compressedFormat, data
-        );
+        long knownMinBytes = GlPixelUnpackState.minimumKnownCompressedBytes(width, height, depthLayers, compressedFormat);
+        if (knownMinBytes > 0L && data.remaining() < knownMinBytes) {
+            throw new IllegalArgumentException(
+                "compressed data remaining (" + data.remaining() + ") < required " + knownMinBytes + " bytes"
+            );
+        }
+        GlPixelUnpackState.prepareTightHostUnpack();
+        try {
+            GL45C.glCompressedTextureSubImage3D(
+                id, level, xOffset, yOffset, layerOffset, width, height, depthLayers, compressedFormat, data
+            );
+        } finally {
+            GlPixelUnpackState.restoreDefaultUnpackState();
+        }
     }
 
     public void uploadCompressedLayer(
@@ -129,6 +157,7 @@ public final class GlTexture2DArray implements AutoCloseable {
             throw new IllegalArgumentException("imageSize must be > 0, got " + imageSize);
         }
         validateSubRegion(level, xOffset, yOffset, layerOffset, width, height, depthLayers);
+        GlPixelUnpackState.resetCompressedUnpackParams();
         GL45C.nglCompressedTextureSubImage3D(
             id,
             level,

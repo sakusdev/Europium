@@ -8,6 +8,7 @@ import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
@@ -71,6 +72,7 @@ public final class IrisOptimizeWorldRenderer {
     private final boolean[] biomeRingValid = new boolean[BIOME_RING_SLOTS];
     private final long[] biomeRingKeys = new long[BIOME_RING_SLOTS];
     private final int[] spriteUploadScratchBytesBox = new int[1];
+    private final GlPixelUnpackState.Snapshot spriteUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private long spriteUploadScratchPtr;
     private Object mcBridgeHelper;
 
@@ -998,15 +1000,20 @@ public final class IrisOptimizeWorldRenderer {
         if (!MC_RUNTIME_AVAILABLE) {
             return;
         }
-        spriteUploadScratchPtr = getOrCreateMcBridgeHelper().syncSpritesToTextureArrays(
-            active,
-            materialMapper,
-            uploadedSprites,
-            spriteUploadScratchPtr,
-            spriteUploadScratchBytesBox,
-            startId,
-            endId
-        );
+        spriteUnpackSnapshot.capture();
+        try {
+            spriteUploadScratchPtr = getOrCreateMcBridgeHelper().syncSpritesToTextureArrays(
+                active,
+                materialMapper,
+                uploadedSprites,
+                spriteUploadScratchPtr,
+                spriteUploadScratchBytesBox,
+                startId,
+                endId
+            );
+        } finally {
+            spriteUnpackSnapshot.restore();
+        }
     }
 
     private void destroyPipeline() {

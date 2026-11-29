@@ -314,10 +314,19 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
         if (!sliceMath.prepareSingleFlush()) {
             return false;
         }
+        long offset = sliceMath.lastFlushOffset();
+        long length = sliceMath.lastFlushLength();
+        long totalCap = sliceMath.totalCapacityBytes();
+        if (offset < 0L || length <= 0L || length > totalCap - offset) {
+            throw new IndexOutOfBoundsException(
+                "ExplicitFlushRingBuffer flush range [" + offset + ", " + (offset + length)
+                    + ") exceeds capacity " + totalCap
+            );
+        }
         GL45C.glFlushMappedNamedBufferRange(
             buffer.id(),
-            sliceMath.lastFlushOffset(),
-            sliceMath.lastFlushLength()
+            offset,
+            length
         );
         return true;
     }

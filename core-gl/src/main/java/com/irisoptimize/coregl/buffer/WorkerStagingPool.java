@@ -479,6 +479,13 @@ public final class WorkerStagingPool implements AutoCloseable {
         ensureOpen();
         ringMath.rotateAndWaitWriters(fenceWaitCallback, out);
         if (out.flushed) {
+            long totalCap = totalCapacityBytes();
+            if (out.bufferOffset < 0L || out.byteLength <= 0L || out.byteLength > totalCap - out.bufferOffset) {
+                throw new IndexOutOfBoundsException(
+                    "WorkerStagingPool flush range [" + out.bufferOffset + ", " + (out.bufferOffset + out.byteLength)
+                        + ") exceeds capacity " + totalCap
+                );
+            }
             GL45C.glFlushMappedNamedBufferRange(buffer.id(), out.bufferOffset, out.byteLength);
         }
     }

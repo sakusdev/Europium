@@ -5,6 +5,7 @@ import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlTexture2DArray;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
@@ -57,6 +58,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
 
     private final int bcCompressProgram;
     private final GlBuffer bcScratchSsbo;
+    private final GlPixelUnpackState.Snapshot unpackSnapshot = new GlPixelUnpackState.Snapshot();
     private boolean closed;
 
     public TextureArrayBucketManager() throws IOException {
@@ -423,7 +425,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
         int prevTex2D = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
         int prevSsbo0 = GL30C.glGetIntegeri(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING, 0);
-        int prevPbo = GL11C.glGetInteger(GL21C.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        unpackSnapshot.capture();
         try {
             GL20C.glUseProgram(bcCompressProgram);
             GL45C.glBindTextureUnit(0, staging.id());
@@ -436,6 +438,12 @@ public final class TextureArrayBucketManager implements AutoCloseable {
                 int blocksX = (mipW + 3) >>> 2;
                 int blocksY = (mipH + 3) >>> 2;
                 int imageSize = blocksX * blocksY * 16;
+                if (imageSize > bcScratchSsbo.sizeBytes()) {
+                    throw new IllegalStateException(
+                        "BC7 compressed imageSize " + imageSize
+                            + " exceeds bcScratchSsbo capacity " + bcScratchSsbo.sizeBytes()
+                    );
+                }
 
                 GL41C.glProgramUniform1ui(bcCompressProgram, 1, blocksX);
                 GL41C.glProgramUniform1ui(bcCompressProgram, 2, blocksY);
@@ -444,7 +452,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
                 GL43C.glDispatchCompute((blocksX + 7) >>> 3, (blocksY + 7) >>> 3, 1);
                 GL42C.glMemoryBarrier(GL42C.GL_PIXEL_BUFFER_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
 
-                GL15C.glBindBuffer(GL21C.GL_PIXEL_UNPACK_BUFFER, bcScratchSsbo.id());
+                GlPixelUnpackState.prepareTightPboUnpack(bcScratchSsbo.id());
                 dstTex.uploadCompressedLayer(
                     mip,
                     0,
@@ -460,7 +468,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
                 GL15C.glBindBuffer(GL21C.GL_PIXEL_UNPACK_BUFFER, 0);
             }
         } finally {
-            GL15C.glBindBuffer(GL21C.GL_PIXEL_UNPACK_BUFFER, prevPbo);
+            unpackSnapshot.restore();
             GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 0, prevSsbo0);
             GL45C.glBindTextureUnit(0, prevTex2D);
             GL13C.glActiveTexture(prevActiveTex);

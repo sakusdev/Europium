@@ -51,6 +51,11 @@ subprojects {
 
         tasks.withType(Test).configureEach {
             useJUnitPlatform()
+            System.properties.each { k, v ->
+                if (k.toString().startsWith('irisoptimize.')) {
+                    systemProperty(k.toString(), v.toString())
+                }
+            }
             testLogging {
                 events 'passed', 'skipped', 'failed'
                 exceptionFormat = 'full'

@@ -19,6 +19,7 @@ import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
 import com.irisoptimize.coregl.shader.ProgramBinaryCache;
+import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.coregl.state.GlStateTracker;
 import com.irisoptimize.coregl.state.VanillaGlStateGuard;
 import com.irisoptimize.pipeline.VBufferWord;
@@ -128,6 +129,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private static final int MAX_DIRTY_SPANS = 4096;
     private static final int DEFAULT_IDLE_DEFRAG_MAX_MOVES = 16;
     private static final int WORKER_STAGED_AABB_EXTENT_PACK = ClusterMetaLayout.packAabbExtent(18.0f, 18.0f, 18.0f);
+    private static final int DRAW_INDIRECT_COMMAND_STRIDE = 16;
+    private static final int DISPATCH_INDIRECT_COMMAND_BYTES = 12;
 
     public record Config(
         int maxSections,
@@ -246,6 +249,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private GlTexture2D prevHiZTex;
     private GlTexture2D currHiZTex;
+    private final GlTexture2D dummyHiZImageTex;
     private int hiZMipLevels;
     private boolean hasPrevHiZ;
     private boolean hiZCullingEnabled = true;
@@ -355,6 +359,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
     private final FloatBuffer clearHdrZeroScratch = MemoryUtil.memAllocFloat(4);
     private final IntBuffer counterReadbackScratch = MemoryUtil.memAllocInt(14);
+    private final GlPixelUnpackState.Snapshot prologueUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private boolean closed;
 
     public MvpRenderPipeline(int initialWidth, int initialHeight) throws IOException {
@@ -367,202 +372,216 @@ public final class MvpRenderPipeline implements AutoCloseable {
             throw new IllegalArgumentException("Dimensions must be > 0, got " + initialWidth + "x" + initialHeight);
         }
 
-        this.stagingRing = new ExplicitFlushRingBuffer(config.stagingSlotBytes());
-        this.dmaTransfer = new StagingDmaTransfer(this.stagingRing);
-        long workerSlotBytes = config.workerStagingSlotBytes() > 0L
-            ? config.workerStagingSlotBytes()
-            : WorkerStagingPool.DEFAULT_SLOT_BYTES;
-        this.workerStagingPool = new WorkerStagingPool(workerSlotBytes);
-        this.profiler = new GlTimestampProfiler();
+        GlPixelUnpackState.Snapshot initUnpackSnapshot = new GlPixelUnpackState.Snapshot();
+        initUnpackSnapshot.capture();
+        try {
+            GlPixelUnpackState.restoreDefaultUnpackState();
 
-        this.sectionTable = new SectionTableManager(
-            config.maxSections(),
-            SectionTableManager.DEFAULT_GRID_SIZE_XZ,
-            SectionTableManager.DEFAULT_GRID_SIZE_Y,
-            SectionTableManager.DEFAULT_GRID_SIZE_XZ
-        );
-        this.sectionTable.setEvictionListener(this::removeSectionGeometry);
-        int configuredMaxLightPages = config.maxLightPages() > 0
-            ? config.maxLightPages()
-            : SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES;
-        this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
-        this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
-        this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
-        this.textureArrayManager = new TextureArrayBucketManager();
-        this.biomeColorMap = new BiomeColorMapManager();
+            this.stagingRing = new ExplicitFlushRingBuffer(config.stagingSlotBytes());
+            this.dmaTransfer = new StagingDmaTransfer(this.stagingRing);
+            long workerSlotBytes = config.workerStagingSlotBytes() > 0L
+                ? config.workerStagingSlotBytes()
+                : WorkerStagingPool.DEFAULT_SLOT_BYTES;
+            this.workerStagingPool = new WorkerStagingPool(workerSlotBytes);
+            this.profiler = new GlTimestampProfiler();
 
-        this.axisQuadCapacity = config.maxAxisQuads();
-        this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
-        this.clusterCapacity = config.maxClusters();
-        int maxBucketBySsbo = (int) (MAX_SSBO_BYTES / 16L);
-        this.bucketCapacity = Math.min(maxBucketBySsbo, Math.max(1024, Math.max(axisQuadCapacity, subVoxelQuadCapacity)));
-        this.compactedPrimCapacity = this.bucketCapacity * 4;
-        this.sectionVisWordCapacity = Math.max(4, (sectionTable.maxSections() + 1 + 31) >>> 5);
+            this.sectionTable = new SectionTableManager(
+                config.maxSections(),
+                SectionTableManager.DEFAULT_GRID_SIZE_XZ,
+                SectionTableManager.DEFAULT_GRID_SIZE_Y,
+                SectionTableManager.DEFAULT_GRID_SIZE_XZ
+            );
+            this.sectionTable.setEvictionListener(this::removeSectionGeometry);
+            int configuredMaxLightPages = config.maxLightPages() > 0
+                ? config.maxLightPages()
+                : SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES;
+            this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
+            this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
+            this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
+            this.textureArrayManager = new TextureArrayBucketManager();
+            this.biomeColorMap = new BiomeColorMapManager();
 
-        this.axisQuadAllocator = new RangeFreeListAllocator(this.axisQuadCapacity);
-        this.subVoxelQuadAllocator = new RangeFreeListAllocator(this.subVoxelQuadCapacity);
-        this.clusterSlotAllocator = new GpuFreeListAllocator(this.clusterCapacity);
+            this.axisQuadCapacity = config.maxAxisQuads();
+            this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
+            this.clusterCapacity = config.maxClusters();
+            int maxBucketBySsbo = (int) (MAX_SSBO_BYTES / 16L);
+            this.bucketCapacity = Math.min(maxBucketBySsbo, Math.max(1024, Math.max(axisQuadCapacity, subVoxelQuadCapacity)));
+            this.compactedPrimCapacity = this.bucketCapacity * 4;
+            this.sectionVisWordCapacity = Math.max(4, (sectionTable.maxSections() + 1 + 31) >>> 5);
 
-        this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
-        this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
-        this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
-        this.sectionGridTex.allocateImmutable(
-            1,
-            GL30C.GL_R32UI,
-            sectionTable.gridSizeX(),
-            sectionTable.gridSizeY(),
-            sectionTable.gridSizeZ()
-        );
-        this.sectionGridTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
-        this.sectionGridTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
-        clearUIntScratch.put(0, 0).position(0).limit(1);
-        GL45C.glClearTexImage(sectionGridTex.id(), 0, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch);
-        clearUIntScratch.limit(4);
-        this.axisQuadBuffer.allocateImmutable((long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES, 0);
-        this.subVoxelQuadBuffer.allocateImmutable((long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES, 0);
-        this.clusterMetaBuffer.allocateImmutable((long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES, 0);
-        this.visibleClusterBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
-        this.disoccludedCandidatesBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
-        this.workQueueBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
-        this.compactedPrimBuffer.allocateImmutable((long) compactedPrimCapacity * 4L, 0);
-        this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
-        this.drawIndirectBuffer.allocateImmutable(INDIRECT_COMMAND_BUFFER_BYTES, 0);
-        this.indirectCountBuffer.allocateImmutable(INDIRECT_COUNT_BUFFER_BYTES, 0);
-        this.spdCounterBuffer.allocateImmutable(SPD_COUNTER_BUFFER_BYTES, 0);
-        this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
-        this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-        this.tileDispatchIndirectBuffer.allocateImmutable(TILE_DISPATCH_INDIRECT_BYTES, 0);
-        int initTilesX = Math.max(1, (initialWidth + 7) >>> 3);
-        int initTilesY = Math.max(1, (initialHeight + 7) >>> 3);
-        this.tileListCapacityUints = Math.max(1024, initTilesX * initTilesY * 6);
-        this.tileListBuffer.allocateImmutable((long) this.tileListCapacityUints * 4L, 0);
+            this.axisQuadAllocator = new RangeFreeListAllocator(this.axisQuadCapacity);
+            this.subVoxelQuadAllocator = new RangeFreeListAllocator(this.subVoxelQuadCapacity);
+            this.clusterSlotAllocator = new GpuFreeListAllocator(this.clusterCapacity);
 
-        this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
-        this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
-        this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, ClusterMetaLayout.SIZE_BYTES);
-        this.sectionVisMirrorPtr = MemoryUtil.nmemCalloc(sectionVisWordCapacity, 4L);
+            this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
+            this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
+            this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
+            this.sectionGridTex.allocateImmutable(
+                1,
+                GL30C.GL_R32UI,
+                sectionTable.gridSizeX(),
+                sectionTable.gridSizeY(),
+                sectionTable.gridSizeZ()
+            );
+            this.sectionGridTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+            this.sectionGridTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            clearUIntScratch.put(0, 0).position(0).limit(1);
+            GL45C.glClearTexImage(sectionGridTex.id(), 0, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch);
+            clearUIntScratch.limit(4);
 
-        this.clusterSectionIds = new int[clusterCapacity];
-        this.clusterLayerKinds = new int[clusterCapacity];
-        this.clusterPrimOffsets = new int[clusterCapacity];
-        this.clusterPrimCounts = new int[clusterCapacity];
-        this.clusterCutoutFlags = new boolean[clusterCapacity];
-        this.clusterLeafCutoutFlags = new boolean[clusterCapacity];
-        this.clusterActiveFlags = new boolean[clusterCapacity];
+            this.dummyHiZImageTex = new GlTexture2D();
+            this.dummyHiZImageTex.allocateImmutable(1, GL30C.GL_R32F, 1, 1);
+            this.dummyHiZImageTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+            this.dummyHiZImageTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
 
-        clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
-        clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
-        clearHdrZeroScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 1.0f);
+            this.axisQuadBuffer.allocateImmutable((long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES, 0);
+            this.subVoxelQuadBuffer.allocateImmutable((long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES, 0);
+            this.clusterMetaBuffer.allocateImmutable((long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES, 0);
+            this.visibleClusterBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.disoccludedCandidatesBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.workQueueBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.compactedPrimBuffer.allocateImmutable((long) compactedPrimCapacity * 4L, 0);
+            this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
+            this.drawIndirectBuffer.allocateImmutable(INDIRECT_COMMAND_BUFFER_BYTES, 0);
+            this.indirectCountBuffer.allocateImmutable(INDIRECT_COUNT_BUFFER_BYTES, 0);
+            this.spdCounterBuffer.allocateImmutable(SPD_COUNTER_BUFFER_BYTES, 0);
+            this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
+            this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            this.tileDispatchIndirectBuffer.allocateImmutable(TILE_DISPATCH_INDIRECT_BYTES, 0);
+            int initTilesX = Math.max(1, (initialWidth + 7) >>> 3);
+            int initTilesY = Math.max(1, (initialHeight + 7) >>> 3);
+            this.tileListCapacityUints = Math.max(1024, initTilesX * initTilesY * 6);
+            this.tileListBuffer.allocateImmutable((long) this.tileListCapacityUints * 4L, 0);
 
-        GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
-        ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
-        this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
+            this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
+            this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
+            this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, ClusterMetaLayout.SIZE_BYTES);
+            this.sectionVisMirrorPtr = MemoryUtil.nmemCalloc(sectionVisWordCapacity, 4L);
 
-        this.depthCopyHiZProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/depth_copy_hiz.comp",
-            false,
-            false
-        );
-        this.spdHiZProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/spd_hiz.comp",
-            false,
-            false
-        );
-        this.pass2aCullProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/pass2a_cull.comp",
-            false,
-            false
-        );
-        this.pass2bCullProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/pass2b_cull.comp",
-            false,
-            false
-        );
-        this.prepareCompactProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/prepare_compact.comp",
-            false,
-            false
-        );
-        this.compactPrimsProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/compact_prims.comp",
-            false,
-            true
-        );
-        this.finalizeIndirectProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/cull/finalize_indirect.comp",
-            false,
-            false
-        );
+            this.clusterSectionIds = new int[clusterCapacity];
+            this.clusterLayerKinds = new int[clusterCapacity];
+            this.clusterPrimOffsets = new int[clusterCapacity];
+            this.clusterPrimCounts = new int[clusterCapacity];
+            this.clusterCutoutFlags = new boolean[clusterCapacity];
+            this.clusterLeafCutoutFlags = new boolean[clusterCapacity];
+            this.clusterActiveFlags = new boolean[clusterCapacity];
 
-        this.vbufferOpaqueProgram = compileGraphicsShader(
-            compiler,
-            cache,
-            "shaders/vbuffer/vbuffer_opaque.vert",
-            "shaders/vbuffer/vbuffer_opaque.frag",
-            false
-        );
-        this.vbufferCutoutProgram = compileGraphicsShader(
-            compiler,
-            cache,
-            "shaders/vbuffer/vbuffer_cutout.vert",
-            "shaders/vbuffer/vbuffer_cutout.frag",
-            false
-        );
-        this.tileClassifyProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/resolve/tile_classify_mvp.comp",
-            false,
-            false
-        );
-        this.resolveMvpProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/resolve/resolve_mvp.comp",
-            config.enableFp16(),
-            false
-        );
-        this.resolveTileMultiBucketProgram = compileComputeShader(
-            compiler,
-            cache,
-            "shaders/resolve/resolve_mvp.comp",
-            Map.of("USE_TILE_LIST", "1"),
-            config.enableFp16(),
-            false
-        );
-        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-            this.resolveSingleBucketPrograms[b] = compileComputeShader(
+            clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
+            clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+            clearHdrZeroScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 1.0f);
+
+            GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
+            ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
+            this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
+
+            this.depthCopyHiZProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/depth_copy_hiz.comp",
+                false,
+                false
+            );
+            this.spdHiZProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/spd_hiz.comp",
+                false,
+                false
+            );
+            this.pass2aCullProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/pass2a_cull.comp",
+                false,
+                false
+            );
+            this.pass2bCullProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/pass2b_cull.comp",
+                false,
+                false
+            );
+            this.prepareCompactProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/prepare_compact.comp",
+                false,
+                false
+            );
+            this.compactPrimsProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/compact_prims.comp",
+                false,
+                true
+            );
+            this.finalizeIndirectProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/cull/finalize_indirect.comp",
+                false,
+                false
+            );
+
+            this.vbufferOpaqueProgram = compileGraphicsShader(
+                compiler,
+                cache,
+                "shaders/vbuffer/vbuffer_opaque.vert",
+                "shaders/vbuffer/vbuffer_opaque.frag",
+                false
+            );
+            this.vbufferCutoutProgram = compileGraphicsShader(
+                compiler,
+                cache,
+                "shaders/vbuffer/vbuffer_cutout.vert",
+                "shaders/vbuffer/vbuffer_cutout.frag",
+                false
+            );
+            this.tileClassifyProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/resolve/tile_classify_mvp.comp",
+                false,
+                false
+            );
+            this.resolveMvpProgram = compileComputeShader(
                 compiler,
                 cache,
                 "shaders/resolve/resolve_mvp.comp",
-                Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1"),
                 config.enableFp16(),
                 false
             );
-        }
-        this.compositeProgram = compileGraphicsShader(
-            compiler,
-            cache,
-            "shaders/composite/composite_to_vanilla.vert",
-            "shaders/composite/composite_to_vanilla.frag",
-            false
-        );
+            this.resolveTileMultiBucketProgram = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/resolve/resolve_mvp.comp",
+                Map.of("USE_TILE_LIST", "1"),
+                config.enableFp16(),
+                false
+            );
+            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                this.resolveSingleBucketPrograms[b] = compileComputeShader(
+                    compiler,
+                    cache,
+                    "shaders/resolve/resolve_mvp.comp",
+                    Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1"),
+                    config.enableFp16(),
+                    false
+                );
+            }
+            this.compositeProgram = compileGraphicsShader(
+                compiler,
+                cache,
+                "shaders/composite/composite_to_vanilla.vert",
+                "shaders/composite/composite_to_vanilla.frag",
+                false
+            );
 
-        rebuildGraphForResolution(initialWidth, initialHeight);
+            rebuildGraphForResolution(initialWidth, initialHeight);
+        } finally {
+            initUnpackSnapshot.restore();
+        }
     }
 
     public void setResizeListener(ResizeListener listener) {
@@ -1171,119 +1190,115 @@ public final class MvpRenderPipeline implements AutoCloseable {
         profiler.beginFrame();
         stagingRing.beginFrame();
 
-        // Pass 1 (Frame Prologue): FrameUBO + GPU-side clear of Indirect/Count/SpdCounter + dirty SectionTable / MaterialTable / BiomeMap / exact-span geometry DMA
-        drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-        indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-        spdCounterBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-        tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-        biomeColorMap.flushDirtyUploads();
-
-        long dmaBytes = 0L;
-        stagingRing.allocate(FrameUboLayout.SIZE_BYTES, FrameUboLayout.ALIGNMENT, stagingAlloc);
-        externalFrameState.writeToFrameUbo(stagingAlloc.writePtr);
-        dmaTransfer.queueCopy(stagingAlloc.bufferOffset, frameUboBuffer, 0L, FrameUboLayout.SIZE_BYTES);
-        dmaBytes += FrameUboLayout.SIZE_BYTES;
-
-        int dirtySecCount = sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
-        dmaBytes += (long) dirtySecCount * SectionInfoLayout.SIZE_BYTES;
-        int dirtyGridCells = sectionTable.syncDirtyGridCellsToTexture(sectionGridTex);
-        dmaBytes += (long) dirtyGridCells * 4L;
-        dmaBytes += lightPool.queueDirtyUploads(stagingRing, dmaTransfer, sparseLightPoolBuffer);
-        int dirtyMatCount = materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
-        dmaBytes += (long) dirtyMatCount * MaterialEntryLayout.SIZE_BYTES;
-
-        if (useSectionVisMask && sectionVisDirty) {
-            long visBytes = (long) sectionVisWordCapacity * 4L;
-            stageAndQueue(sectionVisMirrorPtr, sectionVisBitsetBuffer, 0L, visBytes, 4);
-            dmaBytes += visBytes;
-            sectionVisDirty = false;
-        }
-
-        dmaBytes += queueDirtyGeometryUploads();
-
-        // Execute any previously-flushed copies targeting the incoming slot before rotating workers into it,
-        // then rotate & flush the retiring worker staging slot ONCE, then execute remaining worker DMA copies.
-        int incomingWorkerSlot = workerStagingPool.peekNextSlot();
-        int workerCopied = 0;
-        if (workerCopyCount > 0) {
-            boolean copiedIncoming = false;
-            for (int i = 0; i < workerCopyCount; i++) {
-                if (workerCopySlots[i] == incomingWorkerSlot) {
-                    int dstBufId = workerCopyLayerKinds[i] == LAYER_1A_AXIS
-                        ? axisQuadBuffer.id()
-                        : subVoxelQuadBuffer.id();
-                    GL45C.glCopyNamedBufferSubData(
-                        workerStagingPool.bufferId(),
-                        dstBufId,
-                        workerCopySrcOffsets[i],
-                        workerCopyDstOffsets[i],
-                        workerCopyByteLengths[i]
-                    );
-                    dmaBytes += workerCopyByteLengths[i];
-                    workerCopied++;
-                    copiedIncoming = true;
-                }
-            }
-            if (copiedIncoming) {
-                workerStagingPool.markSlotSubmitted(incomingWorkerSlot);
-            }
-        }
-
-        WorkerStagingPool.FlushedSlot flushedWorkerSlot = workerStagingPool.rotateAndFlushActiveSlot();
-        while (workerStagingPool.pollCompletion() != null) {
-            // Drain worker completion tokens each frame so completionQueue never grows unboundedly.
-        }
-        int copiedWorkerSlotMask = flushedWorkerSlot.flushed ? (1 << flushedWorkerSlot.slot) : 0;
-        if (workerCopyCount > 0) {
-            for (int i = 0; i < workerCopyCount; i++) {
-                int slot = workerCopySlots[i];
-                if (slot != incomingWorkerSlot) {
-                    int dstBufId = workerCopyLayerKinds[i] == LAYER_1A_AXIS
-                        ? axisQuadBuffer.id()
-                        : subVoxelQuadBuffer.id();
-                    GL45C.glCopyNamedBufferSubData(
-                        workerStagingPool.bufferId(),
-                        dstBufId,
-                        workerCopySrcOffsets[i],
-                        workerCopyDstOffsets[i],
-                        workerCopyByteLengths[i]
-                    );
-                    dmaBytes += workerCopyByteLengths[i];
-                    workerCopied++;
-                    copiedWorkerSlotMask |= (1 << slot);
-                }
-            }
-            workerCopyCount = 0;
-        }
-        int framesInFlight = workerStagingPool.framesInFlight();
-        for (int s = 0; s < framesInFlight; s++) {
-            if ((copiedWorkerSlotMask & (1 << s)) != 0) {
-                workerStagingPool.markSlotSubmitted(s);
-            }
-        }
-
-        this.lastFrameDmaBytes = dmaBytes;
-
-        int copiedCount = dmaTransfer.executePrologueCopies();
-        if (copiedCount > 0 || workerCopied > 0 || lastIdleDefragMoves > 0 || dirtyGridCells > 0) {
-            GL42C.glMemoryBarrier(
-                GL42C.GL_UNIFORM_BARRIER_BIT
-                    | GL42C.GL_BUFFER_UPDATE_BARRIER_BIT
-                    | GL43C.GL_SHADER_STORAGE_BARRIER_BIT
-                    | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT
-            );
-        }
-
-        if (fastStateGuard) {
-            stateGuard.enterKnownVanillaState(tracker, vanillaFboId, width, height);
-        } else {
-            stateGuard.capture(tracker);
+        boolean restorePrologueUnpack = !fastStateGuard;
+        if (restorePrologueUnpack) {
+            prologueUnpackSnapshot.capture();
         }
         try {
-            tracker.bindUboBase(0, frameUboBuffer.id());
-            graphExecutor.executeFrame(profiler);
+            // Pass 1 (Frame Prologue): Reset pixel unpack state, clear Indirect/Count/SpdCounter, and run dirty DMA uploads
+            GlPixelUnpackState.restoreDefaultUnpackState();
+            drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            spdCounterBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            biomeColorMap.flushDirtyUploads();
+
+            long dmaBytes = 0L;
+            stagingRing.allocate(FrameUboLayout.SIZE_BYTES, FrameUboLayout.ALIGNMENT, stagingAlloc);
+            externalFrameState.writeToFrameUbo(stagingAlloc.writePtr);
+            dmaTransfer.queueCopy(stagingAlloc.bufferOffset, frameUboBuffer, 0L, FrameUboLayout.SIZE_BYTES);
+            dmaBytes += FrameUboLayout.SIZE_BYTES;
+
+            int dirtySecCount = sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
+            dmaBytes += (long) dirtySecCount * SectionInfoLayout.SIZE_BYTES;
+            int dirtyGridCells = sectionTable.syncDirtyGridCellsToTexture(sectionGridTex);
+            dmaBytes += (long) dirtyGridCells * 4L;
+            dmaBytes += lightPool.queueDirtyUploads(stagingRing, dmaTransfer, sparseLightPoolBuffer);
+            int dirtyMatCount = materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
+            dmaBytes += (long) dirtyMatCount * MaterialEntryLayout.SIZE_BYTES;
+
+            if (useSectionVisMask && sectionVisDirty) {
+                long visBytes = (long) sectionVisWordCapacity * 4L;
+                stageAndQueue(sectionVisMirrorPtr, sectionVisBitsetBuffer, 0L, visBytes, 4);
+                dmaBytes += visBytes;
+                sectionVisDirty = false;
+            }
+
+            dmaBytes += queueDirtyGeometryUploads();
+
+            // Execute any previously-flushed copies targeting the incoming slot before rotating workers into it,
+            // then rotate & flush the retiring worker staging slot ONCE, then execute remaining worker DMA copies.
+            int incomingWorkerSlot = workerStagingPool.peekNextSlot();
+            int workerCopied = 0;
+            if (workerCopyCount > 0) {
+                boolean copiedIncoming = false;
+                for (int i = 0; i < workerCopyCount; i++) {
+                    if (workerCopySlots[i] == incomingWorkerSlot) {
+                        dmaBytes += copyWorkerStagingSlice(i);
+                        workerCopied++;
+                        copiedIncoming = true;
+                    }
+                }
+                if (copiedIncoming) {
+                    workerStagingPool.markSlotSubmitted(incomingWorkerSlot);
+                }
+            }
+
+            WorkerStagingPool.FlushedSlot flushedWorkerSlot = workerStagingPool.rotateAndFlushActiveSlot();
+            while (workerStagingPool.pollCompletion() != null) {
+                // Drain worker completion tokens each frame so completionQueue never grows unboundedly.
+            }
+            int copiedWorkerSlotMask = flushedWorkerSlot.flushed ? (1 << flushedWorkerSlot.slot) : 0;
+            if (workerCopyCount > 0) {
+                for (int i = 0; i < workerCopyCount; i++) {
+                    int slot = workerCopySlots[i];
+                    if (slot != incomingWorkerSlot) {
+                        dmaBytes += copyWorkerStagingSlice(i);
+                        workerCopied++;
+                        copiedWorkerSlotMask |= (1 << slot);
+                    }
+                }
+                workerCopyCount = 0;
+            }
+            int framesInFlight = workerStagingPool.framesInFlight();
+            for (int s = 0; s < framesInFlight; s++) {
+                if ((copiedWorkerSlotMask & (1 << s)) != 0) {
+                    workerStagingPool.markSlotSubmitted(s);
+                }
+            }
+
+            this.lastFrameDmaBytes = dmaBytes;
+
+            int copiedCount = dmaTransfer.executePrologueCopies();
+            if (copiedCount > 0 || workerCopied > 0 || lastIdleDefragMoves > 0 || dirtyGridCells > 0) {
+                GL42C.glMemoryBarrier(
+                    GL42C.GL_UNIFORM_BARRIER_BIT
+                        | GL42C.GL_BUFFER_UPDATE_BARRIER_BIT
+                        | GL43C.GL_SHADER_STORAGE_BARRIER_BIT
+                        | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT
+                );
+            }
+
+            if (restorePrologueUnpack) {
+                prologueUnpackSnapshot.restore();
+                restorePrologueUnpack = false;
+            }
+
+            if (fastStateGuard) {
+                stateGuard.enterKnownVanillaState(tracker, vanillaFboId, width, height);
+            } else {
+                stateGuard.capture(tracker);
+            }
+            try {
+                tracker.bindUboBase(0, frameUboBuffer.id());
+                graphExecutor.executeFrame(profiler);
+            } finally {
+                stateGuard.restore(tracker);
+            }
         } finally {
-            stateGuard.restore(tracker);
+            if (restorePrologueUnpack) {
+                prologueUnpackSnapshot.restore();
+            }
         }
 
         // Swap prevHiZ <-> currHiZ at frame end (currHiZ becomes next frame's prevHiZ)
@@ -1364,6 +1379,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(5, clusterMetaBuffer.id());
         GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
 
+        validateIndirectMultiDraw(
+            drawIndirectBuffer,
+            CMD_OFFSET_OPAQUE_2A,
+            indirectCountBuffer,
+            CNT_OFFSET_OPAQUE_2A,
+            16,
+            DRAW_INDIRECT_COMMAND_STRIDE
+        );
         GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
         GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, indirectCountBuffer.id());
         try {
@@ -1372,7 +1395,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 CMD_OFFSET_OPAQUE_2A,
                 CNT_OFFSET_OPAQUE_2A,
                 16,
-                0
+                DRAW_INDIRECT_COMMAND_STRIDE
             );
         } finally {
             GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
@@ -1404,6 +1427,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         GL41C.glProgramUniform2ui(pass2bCullProgram, 0, clusterCapacity, hiZCullingEnabled ? 1 : 0);
         GL41C.glProgramUniform1f(pass2bCullProgram, 1, leafSolidifyDistance);
 
+        validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_PASS2B_CULL_DISPATCH);
         GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
         try {
             GL43C.glDispatchComputeIndirect(CMD_OFFSET_PASS2B_CULL_DISPATCH);
@@ -1448,12 +1472,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
                 tracker.bindSsboBase(5, clusterMetaBuffer.id());
                 GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
+                validateIndirectMultiDraw(
+                    drawIndirectBuffer,
+                    CMD_OFFSET_OPAQUE_2B,
+                    indirectCountBuffer,
+                    CNT_OFFSET_OPAQUE_2B,
+                    16,
+                    DRAW_INDIRECT_COMMAND_STRIDE
+                );
                 GL46C.glMultiDrawArraysIndirectCount(
                     GL11C.GL_TRIANGLES,
                     CMD_OFFSET_OPAQUE_2B,
                     CNT_OFFSET_OPAQUE_2B,
                     16,
-                    0
+                    DRAW_INDIRECT_COMMAND_STRIDE
                 );
             }
 
@@ -1475,19 +1507,35 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, 0);
                 GL41C.glProgramUniform1ui(vbufferCutoutProgram, 2, stochasticAlphaEnabled ? 1 : 0);
 
+                validateIndirectMultiDraw(
+                    drawIndirectBuffer,
+                    CMD_OFFSET_CUTOUT_2A,
+                    indirectCountBuffer,
+                    CNT_OFFSET_CUTOUT_2A,
+                    2,
+                    DRAW_INDIRECT_COMMAND_STRIDE
+                );
                 GL46C.glMultiDrawArraysIndirectCount(
                     GL11C.GL_TRIANGLES,
                     CMD_OFFSET_CUTOUT_2A,
                     CNT_OFFSET_CUTOUT_2A,
                     2,
-                    0
+                    DRAW_INDIRECT_COMMAND_STRIDE
+                );
+                validateIndirectMultiDraw(
+                    drawIndirectBuffer,
+                    CMD_OFFSET_CUTOUT_2B,
+                    indirectCountBuffer,
+                    CNT_OFFSET_CUTOUT_2B,
+                    2,
+                    DRAW_INDIRECT_COMMAND_STRIDE
                 );
                 GL46C.glMultiDrawArraysIndirectCount(
                     GL11C.GL_TRIANGLES,
                     CMD_OFFSET_CUTOUT_2B,
                     CNT_OFFSET_CUTOUT_2B,
                     2,
-                    0
+                    DRAW_INDIRECT_COMMAND_STRIDE
                 );
             }
         } finally {
@@ -1541,6 +1589,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(5, indirectCountBuffer.id());
         GL41C.glProgramUniform1ui(compactPrimsProgram, 0, passIdx == 0 ? 0 : 18);
 
+        validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_COMPACT_DISPATCH);
         GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
         try {
             GL43C.glDispatchComputeIndirect(CMD_OFFSET_COMPACT_DISPATCH);
@@ -1569,6 +1618,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindTextureUnit(0, depthTex);
         tracker.bindImageTexture(1, hiZTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F);
         if (indirect) {
+            validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_END_HIZ_COPY_DISPATCH);
             GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
             try {
                 GL43C.glDispatchComputeIndirect(CMD_OFFSET_END_HIZ_COPY_DISPATCH);
@@ -1583,36 +1633,54 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
         GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
 
-        for (int s = 0; s < spdStepCount; s++) {
-            int srcLvl = spdStepSrcLevels[s];
-            int numOut = spdStepNumOutMips[s];
-            int srcW = spdStepSrcWidths[s];
-            int srcH = spdStepSrcHeights[s];
+        try {
+            for (int s = 0; s < spdStepCount; s++) {
+                int srcLvl = spdStepSrcLevels[s];
+                int numOut = spdStepNumOutMips[s];
+                int srcW = spdStepSrcWidths[s];
+                int srcH = spdStepSrcHeights[s];
 
-            tracker.useProgram(spdHiZProgram);
-            tracker.bindSsboBase(0, spdCounterBuffer.id());
-            tracker.bindTextureUnit(0, hiZTex.id());
-            for (int m = 0; m < 6; m++) {
-                int targetMip = Math.min(srcLvl + 1 + m, hiZMipLevels - 1);
-                tracker.bindImageTexture(1 + m, hiZTex.id(), targetMip, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F);
-            }
-            GL41C.glProgramUniform1ui(spdHiZProgram, 0, srcLvl);
-            GL41C.glProgramUniform1ui(spdHiZProgram, 1, numOut);
-            GL41C.glProgramUniform2ui(spdHiZProgram, 2, srcW, srcH);
+                GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_BASE_LEVEL, srcLvl);
+                GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_MAX_LEVEL, srcLvl);
 
-            if (indirect) {
-                GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
-                try {
-                    GL43C.glDispatchComputeIndirect(CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE + (long) s * 16L);
-                } finally {
-                    GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
+                tracker.useProgram(spdHiZProgram);
+                tracker.bindSsboBase(0, spdCounterBuffer.id());
+                tracker.bindTextureUnit(0, hiZTex.id());
+                for (int m = 0; m < 6; m++) {
+                    if (m < numOut) {
+                        int targetMip = srcLvl + 1 + m;
+                        tracker.bindImageTexture(
+                            1 + m, hiZTex.id(), targetMip, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F
+                        );
+                    } else {
+                        tracker.bindImageTexture(
+                            1 + m, dummyHiZImageTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F
+                        );
+                    }
                 }
-            } else {
-                GL43C.glDispatchCompute((srcW + 63) >>> 6, (srcH + 63) >>> 6, 1);
+                GL41C.glProgramUniform1ui(spdHiZProgram, 0, 0);
+                GL41C.glProgramUniform1ui(spdHiZProgram, 1, numOut);
+                GL41C.glProgramUniform2ui(spdHiZProgram, 2, srcW, srcH);
+
+                if (indirect) {
+                    long dispatchOffset = CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE + (long) s * 16L;
+                    validateIndirectDispatch(drawIndirectBuffer, dispatchOffset);
+                    GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
+                    try {
+                        GL43C.glDispatchComputeIndirect(dispatchOffset);
+                    } finally {
+                        GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
+                    }
+                } else {
+                    GL43C.glDispatchCompute((srcW + 63) >>> 6, (srcH + 63) >>> 6, 1);
+                }
+                if (s + 1 < spdStepCount) {
+                    GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+                }
             }
-            if (s + 1 < spdStepCount) {
-                GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
-            }
+        } finally {
+            GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_BASE_LEVEL, 0);
+            GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_MAX_LEVEL, hiZMipLevels - 1);
         }
     }
 
@@ -1694,7 +1762,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                     GL41C.glProgramUniform1ui(prog, 1, b * maxTilesPerList);
                     GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
-                    GL43C.glDispatchComputeIndirect((long) b * 16L);
+                    long singleDispatchOffset = (long) b * 16L;
+                    validateIndirectDispatch(tileDispatchIndirectBuffer, singleDispatchOffset);
+                    GL43C.glDispatchComputeIndirect(singleDispatchOffset);
                 }
 
                 // Pass 6b: multi-bucket / legacy-atlas tile dispatch (11 tex/img units <= 16, C4 constant switch)
@@ -1705,6 +1775,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                 GL41C.glProgramUniform1ui(resolveTileMultiBucketProgram, 1, 5 * maxTilesPerList);
                 GL41C.glProgramUniform4i(resolveTileMultiBucketProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
+                validateIndirectDispatch(tileDispatchIndirectBuffer, 5L * 16L);
                 GL43C.glDispatchComputeIndirect(5L * 16L);
             } finally {
                 GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
@@ -2854,6 +2925,86 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return text;
     }
 
+    private long copyWorkerStagingSlice(int idx) {
+        long srcOffset = workerCopySrcOffsets[idx];
+        long dstOffset = workerCopyDstOffsets[idx];
+        long byteLength = workerCopyByteLengths[idx];
+        GlBuffer dstBuf = workerCopyLayerKinds[idx] == LAYER_1A_AXIS ? axisQuadBuffer : subVoxelQuadBuffer;
+        long srcCap = workerStagingPool.totalCapacityBytes();
+        long dstCap = dstBuf.sizeBytes();
+        if (srcOffset < 0L || byteLength < 0L || srcOffset > srcCap || byteLength > srcCap - srcOffset) {
+            throw new IndexOutOfBoundsException(
+                "Worker staging copy source [" + srcOffset + ", " + (srcOffset + byteLength)
+                    + ") exceeds WorkerStagingPool capacity " + srcCap
+            );
+        }
+        if (dstOffset < 0L || dstOffset > dstCap || byteLength > dstCap - dstOffset) {
+            throw new IndexOutOfBoundsException(
+                "Worker staging copy destination [" + dstOffset + ", " + (dstOffset + byteLength)
+                    + ") exceeds destination buffer capacity " + dstCap
+            );
+        }
+        if (byteLength > 0L) {
+            GL45C.glCopyNamedBufferSubData(
+                workerStagingPool.bufferId(),
+                dstBuf.id(),
+                srcOffset,
+                dstOffset,
+                byteLength
+            );
+        }
+        return byteLength;
+    }
+
+    private static void validateIndirectMultiDraw(
+        GlBuffer cmdBuffer,
+        long indirectOffset,
+        GlBuffer countBuffer,
+        long drawCountOffset,
+        int maxDrawCount,
+        int stride
+    ) {
+        if (maxDrawCount <= 0 || stride < DRAW_INDIRECT_COMMAND_STRIDE || (stride & 3) != 0) {
+            throw new IllegalArgumentException(
+                "Invalid indirect multi-draw parameters: maxDrawCount=" + maxDrawCount + ", stride=" + stride
+            );
+        }
+        if (indirectOffset < 0L || (indirectOffset & 3L) != 0L) {
+            throw new IllegalArgumentException("Invalid indirectOffset: " + indirectOffset);
+        }
+        if (drawCountOffset < 0L || (drawCountOffset & 3L) != 0L) {
+            throw new IllegalArgumentException("Invalid drawCountOffset: " + drawCountOffset);
+        }
+        long cmdSpanBytes = (long) maxDrawCount * stride;
+        long cmdCap = cmdBuffer.sizeBytes();
+        if (indirectOffset > cmdCap || cmdSpanBytes > cmdCap - indirectOffset) {
+            throw new IndexOutOfBoundsException(
+                "Indirect draw command span [" + indirectOffset + ", " + (indirectOffset + cmdSpanBytes)
+                    + ") exceeds buffer capacity " + cmdCap
+            );
+        }
+        long cntCap = countBuffer.sizeBytes();
+        if (drawCountOffset > cntCap || 4L > cntCap - drawCountOffset) {
+            throw new IndexOutOfBoundsException(
+                "Indirect draw count offset [" + drawCountOffset + ", " + (drawCountOffset + 4L)
+                    + ") exceeds buffer capacity " + cntCap
+            );
+        }
+    }
+
+    private static void validateIndirectDispatch(GlBuffer cmdBuffer, long indirectOffset) {
+        if (indirectOffset < 0L || (indirectOffset & 3L) != 0L) {
+            throw new IllegalArgumentException("Invalid indirect dispatch offset: " + indirectOffset);
+        }
+        long cmdCap = cmdBuffer.sizeBytes();
+        if (indirectOffset > cmdCap || DISPATCH_INDIRECT_COMMAND_BYTES > cmdCap - indirectOffset) {
+            throw new IndexOutOfBoundsException(
+                "Indirect dispatch command [" + indirectOffset + ", " + (indirectOffset + DISPATCH_INDIRECT_COMMAND_BYTES)
+                    + ") exceeds buffer capacity " + cmdCap
+            );
+        }
+    }
+
     private void ensureOpen() {
         if (closed) {
             throw new IllegalStateException("MvpRenderPipeline is already closed");
@@ -2887,6 +3038,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             if (currHiZTex != null) {
                 currHiZTex.close();
             }
+            dummyHiZImageTex.close();
 
             resourcePool.close();
             profiler.close();
