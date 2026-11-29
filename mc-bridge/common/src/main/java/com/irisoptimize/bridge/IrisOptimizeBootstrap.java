@@ -26,6 +26,11 @@ public final class IrisOptimizeBootstrap {
     public static final String GL_DEBUG_ENV = "IRISOPTIMIZE_GL_DEBUG";
     public static final String PROFILE_LOG_PROPERTY = "irisoptimize.profileLog";
     public static final String PROFILE_LOG_ENV = "IRISOPTIMIZE_PROFILE_LOG";
+    public static final String LEAF_SOLIDIFY_DISTANCE_PROPERTY = "irisoptimize.leafSolidifyDistance";
+    public static final String LEAF_SOLIDIFY_DISTANCE_ENV = "IRISOPTIMIZE_LEAF_SOLIDIFY_DISTANCE";
+    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
+    public static final String STOCHASTIC_ALPHA_PROPERTY = "irisoptimize.stochasticAlpha";
+    public static final String STOCHASTIC_ALPHA_ENV = "IRISOPTIMIZE_STOCHASTIC_ALPHA";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -84,6 +89,38 @@ public final class IrisOptimizeBootstrap {
     }
 
     public static boolean isProfileLogEnabled(String propertyValue, String envValue) {
+        return isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static float getLeafSolidifyDistance() {
+        return parseLeafSolidifyDistance(
+            System.getProperty(LEAF_SOLIDIFY_DISTANCE_PROPERTY),
+            System.getenv(LEAF_SOLIDIFY_DISTANCE_ENV)
+        );
+    }
+
+    public static float parseLeafSolidifyDistance(String propertyValue, String envValue) {
+        String candidate = (propertyValue != null && !propertyValue.isBlank()) ? propertyValue : envValue;
+        if (candidate != null && !candidate.isBlank()) {
+            try {
+                float parsed = Float.parseFloat(candidate.trim());
+                if (Float.isFinite(parsed)) {
+                    return Math.max(0.0f, parsed);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return DEFAULT_LEAF_SOLIDIFY_DISTANCE;
+    }
+
+    public static boolean isStochasticAlphaEnabled() {
+        return isStochasticAlphaEnabled(
+            System.getProperty(STOCHASTIC_ALPHA_PROPERTY, "false"),
+            System.getenv(STOCHASTIC_ALPHA_ENV)
+        );
+    }
+
+    public static boolean isStochasticAlphaEnabled(String propertyValue, String envValue) {
         return isFlagConfigured(propertyValue, envValue);
     }
 

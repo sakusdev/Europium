@@ -6,6 +6,7 @@ import com.irisoptimize.bridge.meshing.IrisOptSectionPayloadHolder;
 import com.irisoptimize.bridge.meshing.SectionMeshPayload;
 import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
+import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
@@ -63,6 +64,8 @@ public final class IrisOptimizeWorldRenderer {
     private int profileFrameCount;
     private long profileCpuSumNs;
     private long profileDmaBytesSum;
+    private long profileRawAxisQuadsSum;
+    private long profileGreedyAxisQuadsSum;
 
     IrisOptimizeWorldRenderer() {
     }
@@ -213,24 +216,66 @@ public final class IrisOptimizeWorldRenderer {
 
         active.removeSectionGeometry(sectionId);
         payload.patchSectionId(sectionId);
-        uploadBucket(
-            active,
-            sectionId,
-            MvpRenderPipeline.LAYER_1A_AXIS,
-            false,
-            payload.axisOpaqueStaged(),
-            payload.axisOpaquePtr(),
-            payload.axisOpaqueCount()
-        );
-        uploadBucket(
-            active,
-            sectionId,
-            MvpRenderPipeline.LAYER_1A_AXIS,
-            true,
-            payload.axisCutoutStaged(),
-            payload.axisCutoutPtr(),
-            payload.axisCutoutCount()
-        );
+        profileRawAxisQuadsSum += payload.rawAxisQuadCount();
+        profileGreedyAxisQuadsSum += payload.greedyAxisQuadCount();
+
+        if (payload.hasDirectionalAxisBuckets()) {
+            uploadDirectionalAxisBuckets(
+                active,
+                sectionId,
+                false,
+                false,
+                SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE,
+                0,
+                payload,
+                payload.axisOpaqueStaged(),
+                payload.axisOpaquePtr(),
+                payload.axisOpaqueCount()
+            );
+            int nonLeafOffset = uploadDirectionalAxisBuckets(
+                active,
+                sectionId,
+                true,
+                false,
+                SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE,
+                0,
+                payload,
+                payload.axisCutoutStaged(),
+                payload.axisCutoutPtr(),
+                payload.axisCutoutCount()
+            );
+            uploadDirectionalAxisBuckets(
+                active,
+                sectionId,
+                true,
+                true,
+                SectionMeshPayload.AXIS_BUCKET_LEAF_CUTOUT_BASE,
+                nonLeafOffset,
+                payload,
+                payload.axisCutoutStaged(),
+                payload.axisCutoutPtr(),
+                payload.axisCutoutCount()
+            );
+        } else {
+            uploadBucket(
+                active,
+                sectionId,
+                MvpRenderPipeline.LAYER_1A_AXIS,
+                false,
+                payload.axisOpaqueStaged(),
+                payload.axisOpaquePtr(),
+                payload.axisOpaqueCount()
+            );
+            uploadBucket(
+                active,
+                sectionId,
+                MvpRenderPipeline.LAYER_1A_AXIS,
+                true,
+                payload.axisCutoutStaged(),
+                payload.axisCutoutPtr(),
+                payload.axisCutoutCount()
+            );
+        }
         uploadBucket(
             active,
             sectionId,
@@ -249,6 +294,78 @@ public final class IrisOptimizeWorldRenderer {
             payload.subVoxelCutoutPtr(),
             payload.subVoxelCutoutCount()
         );
+    }
+
+    private static int uploadDirectionalAxisBuckets(
+        MvpRenderPipeline active,
+        int sectionId,
+        boolean cutout,
+        boolean leafCutout,
+        int bucketBase,
+        int startQuadOffset,
+        SectionMeshPayload payload,
+        SectionMeshPayload.StagedSlice staged,
+        long hostPtr,
+        int totalBucketQuads
+    ) {
+        if (totalBucketQuads <= 0) {
+            return startQuadOffset;
+        }
+        boolean useStaged = staged != null
+            && staged.isValid()
+            && staged.epoch() == active.stagingEpoch()
+            && staged.sectionId() == sectionId
+            && active.workerStagingPool().isSlotCycleValid(staged.slot(), staged.slotCycle());
+        int cursor = startQuadOffset;
+        for (int dir = 0; dir < 6; dir++) {
+            int bIdx = bucketBase + dir;
+            int count = payload.axisBucketCount(bIdx);
+            if (count <= 0) {
+                continue;
+            }
+            long byteOffset = (long) cursor * PackedAxisQuadLayout.SIZE_BYTES;
+            float minX = payload.axisBucketMinX(bIdx);
+            float minY = payload.axisBucketMinY(bIdx);
+            float minZ = payload.axisBucketMinZ(bIdx);
+            float maxX = payload.axisBucketMaxX(bIdx);
+            float maxY = payload.axisBucketMaxY(bIdx);
+            float maxZ = payload.axisBucketMaxZ(bIdx);
+            if (useStaged) {
+                active.uploadQuadsFromWorkerStaging(
+                    sectionId,
+                    MvpRenderPipeline.LAYER_1A_AXIS,
+                    cutout,
+                    dir,
+                    leafCutout,
+                    staged.slot(),
+                    staged.bufferOffset() + byteOffset,
+                    count,
+                    minX,
+                    minY,
+                    minZ,
+                    maxX,
+                    maxY,
+                    maxZ
+                );
+            } else if (hostPtr != 0L) {
+                active.uploadAxisQuads(
+                    sectionId,
+                    hostPtr + byteOffset,
+                    count,
+                    cutout,
+                    dir,
+                    leafCutout,
+                    minX,
+                    minY,
+                    minZ,
+                    maxX,
+                    maxY,
+                    maxZ
+                );
+            }
+            cursor += count;
+        }
+        return cursor;
     }
 
     private static void uploadBucket(
@@ -603,6 +720,8 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
             this.pipeline.setFastStateGuard(true);
             this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled());
+            this.pipeline.setLeafSolidifyDistance(IrisOptimizeBootstrap.getLeafSolidifyDistance());
+            this.pipeline.setStochasticAlphaEnabled(IrisOptimizeBootstrap.isStochasticAlphaEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
                 LOGGER.info("Resized GPU buffer {} ({} -> {} bytes)", bufferName, oldBytes, newBytes)
             );
@@ -634,6 +753,8 @@ public final class IrisOptimizeWorldRenderer {
         profileFrameCount = 0;
         profileCpuSumNs = 0L;
         profileDmaBytesSum = 0L;
+        profileRawAxisQuadsSum = 0L;
+        profileGreedyAxisQuadsSum = 0L;
     }
 
     private void recordProfileSample(MvpRenderPipeline active, long cpuNs) {
@@ -650,10 +771,16 @@ public final class IrisOptimizeWorldRenderer {
             double fps = profileFrameCount * (1_000_000_000.0 / elapsedNs);
             double avgCpuMs = (profileCpuSumNs / (double) profileFrameCount) / 1_000_000.0;
             double avgDmaKb = (profileDmaBytesSum / (double) profileFrameCount) / 1024.0;
+            double greedyPct = profileRawAxisQuadsSum > 0L
+                ? (100.0 * profileGreedyAxisQuadsSum) / profileRawAxisQuadsSum
+                : 100.0;
+            int promotedLeaves = active.lastPromotedLeafQuadCount();
+            int totalLeaves = active.lastTotalLeafQuadCount();
+            double leafSolidPct = totalLeaves > 0 ? (100.0 * promotedLeaves) / totalLeaves : 0.0;
             var prof = active.profiler();
             LOGGER.info(
                 String.format(
-                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] clusters=%d gpuMs=[cull=%.3f p3a=%.3f p3b=%.3f res=%.3f comp=%.3f]",
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d gpuMs=[cull=%.3f p3a=%.3f p3b=%.3f res=%.3f comp=%.3f]",
                     fps,
                     avgCpuMs,
                     avgDmaKb,
@@ -663,6 +790,13 @@ public final class IrisOptimizeWorldRenderer {
                     active.opaqueSubVoxelQuadCount(),
                     active.cutoutAxisQuadCount(),
                     active.cutoutSubVoxelQuadCount(),
+                    profileGreedyAxisQuadsSum,
+                    profileRawAxisQuadsSum,
+                    greedyPct,
+                    active.lastCulledBackfaceCount(),
+                    promotedLeaves,
+                    totalLeaves,
+                    leafSolidPct,
                     active.allocatedClusterCount(),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2_CULL),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3A_OPAQUE),

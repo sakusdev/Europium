@@ -15,6 +15,7 @@ import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.Material;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.parameters.AlphaCutoffParameter;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.system.MemoryUtil;
 
@@ -51,6 +52,21 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private int axisCutoutCap;
     private int axisCutoutCount;
 
+    private long axisLeafCutoutBuf;
+    private int axisLeafCutoutCap;
+    private int axisLeafCutoutCount;
+
+    private long greedyOpaqueBuf;
+    private int greedyOpaqueCap;
+
+    private long greedyCutoutBuf;
+    private int greedyCutoutCap;
+
+    private final GreedyAxisMesher greedyMesher = new GreedyAxisMesher();
+    private final GreedyAxisMesher.MergeResult opaqueMergeResult = new GreedyAxisMesher.MergeResult();
+    private final GreedyAxisMesher.MergeResult cutoutMergeResult = new GreedyAxisMesher.MergeResult();
+    private final GreedyAxisMesher.MergeResult leafMergeResult = new GreedyAxisMesher.MergeResult();
+
     private long subOpaqueBuf;
     private int subOpaqueCap;
     private int subOpaqueCount;
@@ -63,8 +79,6 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private int clusterScratchCap;
     private int clusterScratchCount;
 
-    private final ClusterAccumulator axisOpaqueCluster = new ClusterAccumulator();
-    private final ClusterAccumulator axisCutoutCluster = new ClusterAccumulator();
     private final ClusterAccumulator subOpaqueCluster = new ClusterAccumulator();
     private final ClusterAccumulator subCutoutCluster = new ClusterAccumulator();
 
@@ -191,6 +205,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         float nv3 = (vtx3.v - vMin) / safeVSpan;
 
         boolean emissive = state != null && state.getLightEmission() > 0;
+        boolean leaf = state != null && state.getBlock() instanceof LeavesBlock;
         SectionQuadClassifier.classifyAndEmit(
             vtx0.x, vtx0.y, vtx0.z, nu0, nv0,
             vtx1.x, vtx1.y, vtx1.z, nu1, nv1,
@@ -206,6 +221,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             avgSky,
             avgBlock,
             true,
+            leaf,
             this
         );
     }
@@ -224,18 +240,22 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int faceDir,
         boolean cutout
     ) {
-        if (cutout) {
-            int idx = axisCutoutCount++;
-            ensureAxisCutoutCapacity(axisCutoutCount);
-            long addr = axisCutoutBuf + (long) idx * PackedAxisQuadLayout.SIZE_BYTES;
-            PackedAxisQuadLayout.write(addr, posAndSize, materialAndUv, sectionAndMeta);
-            appendQuadToCluster(axisCutoutCluster, LAYER_1A_AXIS, idx, true, minX, minY, minZ, maxX, maxY, maxZ);
-        } else {
+        boolean leaf = (posAndSize & (PackedAxisQuadLayout.FLAG_LEAF << 24)) != 0;
+        if (!cutout) {
             int idx = axisOpaqueCount++;
             ensureAxisOpaqueCapacity(axisOpaqueCount);
             long addr = axisOpaqueBuf + (long) idx * PackedAxisQuadLayout.SIZE_BYTES;
             PackedAxisQuadLayout.write(addr, posAndSize, materialAndUv, sectionAndMeta);
-            appendQuadToCluster(axisOpaqueCluster, LAYER_1A_AXIS, idx, false, minX, minY, minZ, maxX, maxY, maxZ);
+        } else if (!leaf) {
+            int idx = axisCutoutCount++;
+            ensureAxisCutoutCapacity(axisCutoutCount);
+            long addr = axisCutoutBuf + (long) idx * PackedAxisQuadLayout.SIZE_BYTES;
+            PackedAxisQuadLayout.write(addr, posAndSize, materialAndUv, sectionAndMeta);
+        } else {
+            int idx = axisLeafCutoutCount++;
+            ensureAxisLeafCutoutCapacity(axisLeafCutoutCount);
+            long addr = axisLeafCutoutBuf + (long) idx * PackedAxisQuadLayout.SIZE_BYTES;
+            PackedAxisQuadLayout.write(addr, posAndSize, materialAndUv, sectionAndMeta);
         }
     }
 
@@ -283,26 +303,67 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         }
         active = false;
 
-        flushCluster(axisOpaqueCluster, LAYER_1A_AXIS, false);
-        flushCluster(axisCutoutCluster, LAYER_1A_AXIS, true);
-        flushCluster(subOpaqueCluster, LAYER_1B_SUBVOXEL, false);
-        flushCluster(subCutoutCluster, LAYER_1B_SUBVOXEL, true);
-
-        int aoCount = axisOpaqueCount;
-        int acCount = axisCutoutCount;
+        int rawAxisCount = axisOpaqueCount + axisCutoutCount + axisLeafCutoutCount;
         int soCount = subOpaqueCount;
         int scCount = subCutoutCount;
-        int clCount = clusterScratchCount;
 
         int secX = currentSecX;
         int secY = currentSecY;
         int secZ = currentSecZ;
         int secLightEntry = computeSectionLightEntry();
 
-        if (aoCount == 0 && acCount == 0 && soCount == 0 && scCount == 0) {
+        if (rawAxisCount == 0 && soCount == 0 && scCount == 0) {
             resetCursors();
             return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, secLightEntry);
         }
+
+        int aoCount = 0;
+        if (axisOpaqueCount > 0) {
+            ensureGreedyOpaqueCapacity(axisOpaqueCount);
+            aoCount = greedyMesher.mergeAndBucket(axisOpaqueBuf, axisOpaqueCount, greedyOpaqueBuf, opaqueMergeResult);
+        } else {
+            opaqueMergeResult.reset(0);
+        }
+
+        int rawCutoutTotal = axisCutoutCount + axisLeafCutoutCount;
+        int acNonLeafCount = 0;
+        int acLeafCount = 0;
+        if (rawCutoutTotal > 0) {
+            ensureGreedyCutoutCapacity(rawCutoutTotal);
+            if (axisCutoutCount > 0) {
+                acNonLeafCount = greedyMesher.mergeAndBucket(axisCutoutBuf, axisCutoutCount, greedyCutoutBuf, cutoutMergeResult);
+            } else {
+                cutoutMergeResult.reset(0);
+            }
+            if (axisLeafCutoutCount > 0) {
+                long leafDst = greedyCutoutBuf + (long) acNonLeafCount * PackedAxisQuadLayout.SIZE_BYTES;
+                acLeafCount = greedyMesher.mergeAndBucket(axisLeafCutoutBuf, axisLeafCutoutCount, leafDst, leafMergeResult);
+            } else {
+                leafMergeResult.reset(0);
+            }
+        } else {
+            cutoutMergeResult.reset(0);
+            leafMergeResult.reset(0);
+        }
+        int acCount = acNonLeafCount + acLeafCount;
+
+        int[] bucketCounts = null;
+        float[] bucketBounds = null;
+        if (aoCount + acCount > 0) {
+            bucketCounts = new int[SectionMeshPayload.TOTAL_AXIS_DIR_BUCKETS];
+            bucketBounds = new float[SectionMeshPayload.TOTAL_AXIS_DIR_BUCKETS * 6];
+            copyDirBuckets(opaqueMergeResult, SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE, bucketCounts, bucketBounds);
+            copyDirBuckets(cutoutMergeResult, SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE, bucketCounts, bucketBounds);
+            copyDirBuckets(leafMergeResult, SectionMeshPayload.AXIS_BUCKET_LEAF_CUTOUT_BASE, bucketCounts, bucketBounds);
+        }
+
+        emitMergedAxisClusters(opaqueMergeResult, 0, false, false);
+        emitMergedAxisClusters(cutoutMergeResult, 0, true, false);
+        emitMergedAxisClusters(leafMergeResult, acNonLeafCount, true, true);
+        flushCluster(subOpaqueCluster, LAYER_1B_SUBVOXEL, false);
+        flushCluster(subCutoutCluster, LAYER_1B_SUBVOXEL, true);
+
+        int clCount = clusterScratchCount;
 
         WorkerStagingPool pool = workerStagingSupplier != null ? workerStagingSupplier.get() : null;
         int preRegSecId = (pool != null && !pool.isClosed() && sectionIdLookup != null)
@@ -310,13 +371,13 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             : 0;
 
         long aoPtr = stageOrCopyBucket(
-            pool, preRegSecId, axisOpaqueBuf, aoCount,
+            pool, preRegSecId, greedyOpaqueBuf, aoCount,
             PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, LAYER_1A_AXIS, true
         );
         SectionMeshPayload.StagedSlice aoStaged = lastStagedSlice;
 
         long acPtr = stageOrCopyBucket(
-            pool, preRegSecId, axisCutoutBuf, acCount,
+            pool, preRegSecId, greedyCutoutBuf, acCount,
             PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, LAYER_1A_AXIS, true
         );
         SectionMeshPayload.StagedSlice acStaged = lastStagedSlice;
@@ -347,8 +408,72 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             soPtr, soCount, soStaged,
             scPtr, scCount, scStaged,
             clPtr, outClCount,
-            secLightEntry
+            secLightEntry,
+            rawAxisCount,
+            aoCount + acCount,
+            acLeafCount,
+            bucketCounts,
+            bucketBounds
         );
+    }
+
+    private static void copyDirBuckets(
+        GreedyAxisMesher.MergeResult src,
+        int baseBucket,
+        int[] dstCounts,
+        float[] dstBounds
+    ) {
+        for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
+            int count = src.dirCounts[dir];
+            int bIdx = baseBucket + dir;
+            dstCounts[bIdx] = count;
+            if (count > 0) {
+                int fBase = bIdx * 6;
+                dstBounds[fBase] = src.dirMinX[dir];
+                dstBounds[fBase + 1] = src.dirMinY[dir];
+                dstBounds[fBase + 2] = src.dirMinZ[dir];
+                dstBounds[fBase + 3] = src.dirMaxX[dir];
+                dstBounds[fBase + 4] = src.dirMaxY[dir];
+                dstBounds[fBase + 5] = src.dirMaxZ[dir];
+            }
+        }
+    }
+
+    private void emitMergedAxisClusters(
+        GreedyAxisMesher.MergeResult res,
+        int baseOffsetInBuffer,
+        boolean cutout,
+        boolean leafCutout
+    ) {
+        int baseFlags = ClusterMetaLayout.FLAG_ACTIVE
+            | ClusterMetaLayout.FLAG_HAS_FACE_DIR
+            | (cutout ? ClusterMetaLayout.FLAG_CUTOUT : 0)
+            | (leafCutout ? ClusterMetaLayout.FLAG_LEAF_CUTOUT : 0);
+        for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
+            int remaining = res.dirCounts[dir];
+            if (remaining <= 0) {
+                continue;
+            }
+            int cursor = baseOffsetInBuffer + res.dirOffsets[dir];
+            int extentPack = ClusterMetaLayout.packAabbExtent(
+                res.dirMaxX[dir] - res.dirMinX[dir],
+                res.dirMaxY[dir] - res.dirMinY[dir],
+                res.dirMaxZ[dir] - res.dirMinZ[dir]
+            );
+            float minX = res.dirMinX[dir];
+            float minY = res.dirMinY[dir];
+            float minZ = res.dirMinZ[dir];
+            while (remaining > 0) {
+                int slice = Math.min(remaining, VBufferWord.MAX_LOCAL_PRIMS);
+                int idx = clusterScratchCount++;
+                ensureClusterCapacity(clusterScratchCount);
+                long addr = clusterScratchBuf + (long) idx * ClusterMetaLayout.SIZE_BYTES;
+                int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(LAYER_1A_AXIS, dir, slice, baseFlags);
+                ClusterMetaLayout.write(addr, layerAndFlags, cursor, 0, 0, minX, minY, minZ, extentPack);
+                cursor += slice;
+                remaining -= slice;
+            }
+        }
     }
 
     private long stageOrCopyBucket(
@@ -423,14 +548,13 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private void resetCursors() {
         axisOpaqueCount = 0;
         axisCutoutCount = 0;
+        axisLeafCutoutCount = 0;
         subOpaqueCount = 0;
         subCutoutCount = 0;
         clusterScratchCount = 0;
         sectionSkySum = 0;
         sectionBlockSum = 0;
         sectionQuadLightCount = 0;
-        axisOpaqueCluster.reset();
-        axisCutoutCluster.reset();
         subOpaqueCluster.reset();
         subCutoutCluster.reset();
     }
@@ -460,7 +584,8 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int idx = clusterScratchCount++;
         ensureClusterCapacity(clusterScratchCount);
         long addr = clusterScratchBuf + (long) idx * ClusterMetaLayout.SIZE_BYTES;
-        int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerId, 0, acc.count, cutout ? 1 : 0);
+        int flags = ClusterMetaLayout.FLAG_ACTIVE | (cutout ? ClusterMetaLayout.FLAG_CUTOUT : 0);
+        int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerId, 0, acc.count, flags);
         int extentPack = ClusterMetaLayout.packAabbExtent(
             acc.maxX - acc.minX,
             acc.maxY - acc.minY,
@@ -527,6 +652,33 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         axisCutoutCap = newCap;
     }
 
+    private void ensureAxisLeafCutoutCapacity(int required) {
+        if (required <= axisLeafCutoutCap) {
+            return;
+        }
+        int newCap = Math.max(INITIAL_BUCKET_CAP, Math.max(axisLeafCutoutCap * 2, required));
+        axisLeafCutoutBuf = realloc(axisLeafCutoutBuf, (long) newCap * PackedAxisQuadLayout.SIZE_BYTES);
+        axisLeafCutoutCap = newCap;
+    }
+
+    private void ensureGreedyOpaqueCapacity(int required) {
+        if (required <= greedyOpaqueCap) {
+            return;
+        }
+        int newCap = Math.max(INITIAL_BUCKET_CAP, Math.max(greedyOpaqueCap * 2, required));
+        greedyOpaqueBuf = realloc(greedyOpaqueBuf, (long) newCap * PackedAxisQuadLayout.SIZE_BYTES);
+        greedyOpaqueCap = newCap;
+    }
+
+    private void ensureGreedyCutoutCapacity(int required) {
+        if (required <= greedyCutoutCap) {
+            return;
+        }
+        int newCap = Math.max(INITIAL_BUCKET_CAP, Math.max(greedyCutoutCap * 2, required));
+        greedyCutoutBuf = realloc(greedyCutoutBuf, (long) newCap * PackedAxisQuadLayout.SIZE_BYTES);
+        greedyCutoutCap = newCap;
+    }
+
     private void ensureSubOpaqueCapacity(int required) {
         if (required <= subOpaqueCap) {
             return;
@@ -582,6 +734,18 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             MemoryUtil.nmemFree(axisCutoutBuf);
             axisCutoutBuf = 0L;
         }
+        if (axisLeafCutoutBuf != 0L) {
+            MemoryUtil.nmemFree(axisLeafCutoutBuf);
+            axisLeafCutoutBuf = 0L;
+        }
+        if (greedyOpaqueBuf != 0L) {
+            MemoryUtil.nmemFree(greedyOpaqueBuf);
+            greedyOpaqueBuf = 0L;
+        }
+        if (greedyCutoutBuf != 0L) {
+            MemoryUtil.nmemFree(greedyCutoutBuf);
+            greedyCutoutBuf = 0L;
+        }
         if (subOpaqueBuf != 0L) {
             MemoryUtil.nmemFree(subOpaqueBuf);
             subOpaqueBuf = 0L;
@@ -596,6 +760,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         }
         axisOpaqueCap = 0;
         axisCutoutCap = 0;
+        axisLeafCutoutCap = 0;
+        greedyOpaqueCap = 0;
+        greedyCutoutCap = 0;
         subOpaqueCap = 0;
         subCutoutCap = 0;
         clusterScratchCap = 0;

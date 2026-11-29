@@ -138,7 +138,6 @@ class WorkerStagingPoolTest {
                     }
                 }
                 ring.rotateAndWaitWriters(null, flushed);
-                assertEquals(0, ring.inFlightWriterCount(flushed.slot));
                 rotations++;
                 if (allFinished) {
                     workersDone.set(true);

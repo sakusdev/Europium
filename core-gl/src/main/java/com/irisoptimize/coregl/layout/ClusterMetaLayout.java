@@ -34,6 +34,12 @@ public final class ClusterMetaLayout {
     public static final float EXTENT_QUANT_SCALE = 32.0f;
     public static final int EXTENT_MAX_UNITS = 1023;
 
+    /** Flag bits passed unshifted into {@link #packLayerAndFlags(int, int, int, int)} (stored at bits [31..13]). */
+    public static final int FLAG_CUTOUT = 1;           // bit 13
+    public static final int FLAG_ACTIVE = 1 << 1;      // bit 14
+    public static final int FLAG_HAS_FACE_DIR = 1 << 2; // bit 15
+    public static final int FLAG_LEAF_CUTOUT = 1 << 3; // bit 16
+
     private ClusterMetaLayout() {
     }
 

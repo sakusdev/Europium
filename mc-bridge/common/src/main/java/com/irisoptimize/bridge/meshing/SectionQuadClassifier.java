@@ -131,6 +131,51 @@ public final class SectionQuadClassifier {
         boolean hasQuadLight,
         QuadSink sink
     ) {
+        return classifyAndEmit(
+            x0, y0, z0, u0, v0,
+            x1, y1, z1, u1, v1,
+            x2, y2, z2, u2, v2,
+            x3, y3, z3, u3, v3,
+            materialId,
+            chunkSectionId,
+            tintType,
+            cutout,
+            doubleSided,
+            emissive,
+            noShade,
+            skyLight,
+            blockLight,
+            hasQuadLight,
+            false,
+            sink
+        );
+    }
+
+    /**
+     * Classifies a CCW quad {@code (v0 -> v1 -> v2 -> v3)} with normalized sprite UVs {@code [0, 1]},
+     * per-quad light, and optional leaf tag into either Layer 1a {@code PackedAxisQuad} or Layer 1b
+     * {@code SubVoxelQuad}.
+     *
+     * @return {@link #KIND_PACKED_AXIS}, {@link #KIND_SUB_VOXEL}, or {@link #KIND_SKIPPED} if degenerate.
+     */
+    public static int classifyAndEmit(
+        float x0, float y0, float z0, float u0, float v0,
+        float x1, float y1, float z1, float u1, float v1,
+        float x2, float y2, float z2, float u2, float v2,
+        float x3, float y3, float z3, float u3, float v3,
+        int materialId,
+        int chunkSectionId,
+        int tintType,
+        boolean cutout,
+        boolean doubleSided,
+        boolean emissive,
+        boolean noShade,
+        int skyLight,
+        int blockLight,
+        boolean hasQuadLight,
+        boolean leaf,
+        QuadSink sink
+    ) {
         // Compute outward normal from CCW loop v0 -> v1 -> v2 -> v3: (v1 - v0) x (v3 - v0)
         float e1x = x1 - x0;
         float e1y = y1 - y0;
@@ -182,7 +227,7 @@ public final class SectionQuadClassifier {
                 x3, y3, z3, u3, v3,
                 nx, ny, nz,
                 minX, minY, minZ, maxX, maxY, maxZ,
-                materialId, chunkSectionId, cutout,
+                materialId, chunkSectionId, cutout, leaf,
                 skyLight, blockLight, hasQuadLight, sink
             );
             if (axisResult == KIND_PACKED_AXIS) {
@@ -235,6 +280,7 @@ public final class SectionQuadClassifier {
         int materialId,
         int chunkSectionId,
         boolean cutout,
+        boolean leaf,
         int skyLight,
         int blockLight,
         boolean hasQuadLight,
@@ -387,7 +433,7 @@ public final class SectionQuadClassifier {
             return KIND_SKIPPED;
         }
 
-        int flags = PackedAxisQuadLayout.packFlags(cutout, matchedOrient);
+        int flags = PackedAxisQuadLayout.packFlags(cutout, matchedOrient, leaf);
         int subFlags = hasQuadLight ? PackedAxisQuadLayout.packQuadLightSubFlags(skyLight, blockLight) : 0;
         int posAndSize = PackedAxisQuadLayout.packPosAndSize(bx, by, bz, w, h, faceDir, false, flags);
         int materialAndUv = PackedAxisQuadLayout.packMaterialAndUv(materialId, 0);

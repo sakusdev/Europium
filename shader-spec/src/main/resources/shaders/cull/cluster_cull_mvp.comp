@@ -32,19 +32,17 @@ layout(std430, binding = 3) writeonly buffer CompactedPrimBuffer {
 layout(std430, binding = 4) buffer DrawIndirectBuffer {
     DrawArraysIndirectCommand cmds[4];
     uint visClusterCount;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
+    uint promotedLeafQuads;
+    uint culledBackfaceClusters;
+    uint totalLeafQuads;
 };
 
 layout(std430, binding = 5) readonly buffer SectionVisBitsetBuffer {
     uint b_SectionVisBits[];
 };
 
-layout(location = 0) uniform uint u_ClusterCount;
-layout(location = 1) uniform uint u_BucketCapacity;
-layout(location = 2) uniform uint u_UseSectionVisMask;
-layout(location = 3) uniform uint u_MaxVisibleClusters;
+layout(location = 0) uniform uvec4 u_CullParams; // x=clusterCount, y=bucketCapacity, z=useSectionVisMask, w=maxVisibleClusters
+layout(location = 1) uniform float u_LeafSolidifyDist;
 
 bool isAabbInsideReversedZFrustum(vec3 aabbMin, vec3 aabbMax) {
     mat4 m = u_Frame.currViewProj;
@@ -78,7 +76,7 @@ bool isAabbInsideReversedZFrustum(vec3 aabbMin, vec3 aabbMax) {
 
 void main() {
     uint clusterIdx = gl_GlobalInvocationID.x;
-    if (clusterIdx >= u_ClusterCount) {
+    if (clusterIdx >= u_CullParams.x) {
         return;
     }
 
@@ -98,7 +96,7 @@ void main() {
         return;
     }
 
-    if (u_UseSectionVisMask != 0u) {
+    if (u_CullParams.z != 0u) {
         uint wordIdx = sectionID >> 5u;
         uint bitMask = 1u << (sectionID & 31u);
         if ((b_SectionVisBits[wordIdx] & bitMask) == 0u) {
@@ -115,28 +113,55 @@ void main() {
         return;
     }
 
+    // 6-direction axis-face cluster backface culling (bit 15 = FLAG_HAS_FACE_DIR)
+    if ((meta.layerAndFlags & (1u << 15u)) != 0u) {
+        uint faceDir = (meta.layerAndFlags >> 3u) & 7u;
+        bool backfacing =
+            (faceDir == 0u && aabbMax.y <= 0.0) ||
+            (faceDir == 1u && aabbMin.y >= 0.0) ||
+            (faceDir == 2u && aabbMax.z <= 0.0) ||
+            (faceDir == 3u && aabbMin.z >= 0.0) ||
+            (faceDir == 4u && aabbMax.x <= 0.0) ||
+            (faceDir == 5u && aabbMin.x >= 0.0);
+        if (backfacing) {
+            atomicAdd(culledBackfaceClusters, 1u);
+            return;
+        }
+    }
+
     uint visClusterIdx = atomicAdd(visClusterCount, 1u);
-    if (visClusterIdx >= u_MaxVisibleClusters) {
+    if (visClusterIdx >= u_CullParams.w) {
         return;
     }
     b_VisibleClusterMeta[visClusterIdx] = clusterIdx;
 
     uint layerID = meta.layerAndFlags & 0x7u;
     uint isCutout = (meta.layerAndFlags >> 13u) & 1u;
+    // Distant leaf solidification (bit 16 = FLAG_LEAF_CUTOUT): promote into Pass 3a Opaque Early-Z
+    if ((meta.layerAndFlags & (1u << 16u)) != 0u) {
+        atomicAdd(totalLeafQuads, primCount);
+        vec3 closest = clamp(vec3(0.0), aabbMin, aabbMax);
+        float dist = length(closest);
+        if (dist >= u_LeafSolidifyDist) {
+            isCutout = 0u;
+            atomicAdd(promotedLeafQuads, primCount);
+        }
+    }
     uint bucket = (isCutout << 1u) | (layerID & 1u);
 
     uint vertexBase = atomicAdd(cmds[bucket].count, primCount * 6u);
     uint primBase = vertexBase / 6u;
-    if (primBase >= u_BucketCapacity) {
-        atomicMin(cmds[bucket].count, u_BucketCapacity * 6u);
+    uint bucketCap = u_CullParams.y;
+    if (primBase >= bucketCap) {
+        atomicMin(cmds[bucket].count, bucketCap * 6u);
         return;
     }
-    uint writablePrims = min(primCount, u_BucketCapacity - primBase);
+    uint writablePrims = min(primCount, bucketCap - primBase);
     if (writablePrims < primCount) {
-        atomicMin(cmds[bucket].count, u_BucketCapacity * 6u);
+        atomicMin(cmds[bucket].count, bucketCap * 6u);
     }
 
-    uint sliceOffset = bucket * u_BucketCapacity + primBase;
+    uint sliceOffset = bucket * bucketCap + primBase;
     uint wordHeader = (visClusterIdx << 8u) | (isCutout & 1u);
     for (uint p = 0u; p < writablePrims; p++) {
         b_CompactedPrims[sliceOffset + p] = wordHeader | ((p & 0x7Fu) << 1u);

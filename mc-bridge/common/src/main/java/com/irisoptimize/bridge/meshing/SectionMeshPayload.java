@@ -62,6 +62,11 @@ public final class SectionMeshPayload implements AutoCloseable {
         }
     }
 
+    public static final int AXIS_BUCKET_OPAQUE_BASE = 0;
+    public static final int AXIS_BUCKET_CUTOUT_BASE = 6;
+    public static final int AXIS_BUCKET_LEAF_CUTOUT_BASE = 12;
+    public static final int TOTAL_AXIS_DIR_BUCKETS = 18;
+
     private final int secX;
     private final int secY;
     private final int secZ;
@@ -85,6 +90,12 @@ public final class SectionMeshPayload implements AutoCloseable {
     private long clusterMetaPtr;
     private final int clusterMetaCount;
     private final int sectionLightEntry;
+
+    private final int rawAxisQuadCount;
+    private final int greedyAxisQuadCount;
+    private final int axisLeafCutoutCount;
+    private final int[] axisBucketCounts;
+    private final float[] axisBucketBounds;
 
     private boolean closed;
 
@@ -161,6 +172,47 @@ public final class SectionMeshPayload implements AutoCloseable {
         int clusterMetaCount,
         int sectionLightEntry
     ) {
+        this(
+            secX, secY, secZ,
+            axisOpaquePtr, axisOpaqueCount, axisOpaqueStaged,
+            axisCutoutPtr, axisCutoutCount, axisCutoutStaged,
+            subVoxelOpaquePtr, subVoxelOpaqueCount, subVoxelOpaqueStaged,
+            subVoxelCutoutPtr, subVoxelCutoutCount, subVoxelCutoutStaged,
+            clusterMetaPtr, clusterMetaCount,
+            sectionLightEntry,
+            axisOpaqueCount + axisCutoutCount,
+            axisOpaqueCount + axisCutoutCount,
+            0,
+            null,
+            null
+        );
+    }
+
+    public SectionMeshPayload(
+        int secX,
+        int secY,
+        int secZ,
+        long axisOpaquePtr,
+        int axisOpaqueCount,
+        StagedSlice axisOpaqueStaged,
+        long axisCutoutPtr,
+        int axisCutoutCount,
+        StagedSlice axisCutoutStaged,
+        long subVoxelOpaquePtr,
+        int subVoxelOpaqueCount,
+        StagedSlice subVoxelOpaqueStaged,
+        long subVoxelCutoutPtr,
+        int subVoxelCutoutCount,
+        StagedSlice subVoxelCutoutStaged,
+        long clusterMetaPtr,
+        int clusterMetaCount,
+        int sectionLightEntry,
+        int rawAxisQuadCount,
+        int greedyAxisQuadCount,
+        int axisLeafCutoutCount,
+        int[] axisBucketCounts,
+        float[] axisBucketBounds
+    ) {
         this.secX = secX;
         this.secY = secY;
         this.secZ = secZ;
@@ -179,6 +231,11 @@ public final class SectionMeshPayload implements AutoCloseable {
         this.clusterMetaPtr = clusterMetaPtr;
         this.clusterMetaCount = clusterMetaCount;
         this.sectionLightEntry = sectionLightEntry;
+        this.rawAxisQuadCount = rawAxisQuadCount;
+        this.greedyAxisQuadCount = greedyAxisQuadCount;
+        this.axisLeafCutoutCount = axisLeafCutoutCount;
+        this.axisBucketCounts = axisBucketCounts;
+        this.axisBucketBounds = axisBucketBounds;
     }
 
     /**
@@ -276,6 +333,50 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     public int sectionLightEntry() {
         return sectionLightEntry;
+    }
+
+    public int rawAxisQuadCount() {
+        return rawAxisQuadCount;
+    }
+
+    public int greedyAxisQuadCount() {
+        return greedyAxisQuadCount;
+    }
+
+    public int axisLeafCutoutCount() {
+        return axisLeafCutoutCount;
+    }
+
+    public boolean hasDirectionalAxisBuckets() {
+        return axisBucketCounts != null && axisBucketBounds != null;
+    }
+
+    public int axisBucketCount(int bucketIdx) {
+        return axisBucketCounts != null ? axisBucketCounts[bucketIdx] : 0;
+    }
+
+    public float axisBucketMinX(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6];
+    }
+
+    public float axisBucketMinY(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6 + 1];
+    }
+
+    public float axisBucketMinZ(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6 + 2];
+    }
+
+    public float axisBucketMaxX(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6 + 3];
+    }
+
+    public float axisBucketMaxY(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6 + 4];
+    }
+
+    public float axisBucketMaxZ(int bucketIdx) {
+        return axisBucketBounds[bucketIdx * 6 + 5];
     }
 
     public StagedSlice axisOpaqueStaged() {

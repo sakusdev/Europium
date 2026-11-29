@@ -6,6 +6,8 @@
 
 layout(binding = 0) uniform sampler2D u_BlockAtlas;
 
+layout(location = 2) uniform uint u_StochasticAlpha;
+
 layout(location = 0) flat in uint v_VisWord;
 layout(location = 1) in vec2 v_LocalUv;
 layout(location = 2) flat in vec4 v_AtlasUvRect;
@@ -32,8 +34,20 @@ void main() {
     vec2 atlasUv = mapAtlasUvClamped(tileUv, v_AtlasUvRect, atlasSize, lod);
 
     float alpha = textureLod(u_BlockAtlas, atlasUv, lod).a;
-    if (alpha < v_AlphaCutoff) {
-        discard;
+    if (u_StochasticAlpha != 0u) {
+        if (alpha < 0.05) {
+            discard;
+        }
+        vec2 seed = gl_FragCoord.xy + vec2(float(u_Frame.frameIndex & 63u) * 5.588238);
+        float ign = fract(52.9829189 * fract(dot(seed, vec2(0.06711056, 0.00583715))));
+        float threshold = mix(v_AlphaCutoff, 1.0, ign);
+        if (alpha < 0.99 && alpha < threshold) {
+            discard;
+        }
+    } else {
+        if (alpha < v_AlphaCutoff) {
+            discard;
+        }
     }
     o_VBuffer = v_VisWord;
 }

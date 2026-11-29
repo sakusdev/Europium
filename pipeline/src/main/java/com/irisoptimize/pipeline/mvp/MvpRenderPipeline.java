@@ -88,6 +88,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public static final int LAYER_1A_AXIS = 0;
     public static final int LAYER_1B_SUBVOXEL = 1;
+    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
     private static final long DRAW_INDIRECT_BUFFER_BYTES = 80L;
     private static final int MAX_DIRTY_SPANS = 4096;
     private static final int DEFAULT_IDLE_DEFRAG_MAX_MOVES = 16;
@@ -189,6 +190,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int[] clusterPrimOffsets;
     private int[] clusterPrimCounts;
     private boolean[] clusterCutoutFlags;
+    private boolean[] clusterLeafCutoutFlags;
     private boolean[] clusterActiveFlags;
     private int clusterHighWaterMark;
 
@@ -220,6 +222,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int opaqueSubVoxelCount;
     private int cutoutAxisCount;
     private int cutoutSubVoxelCount;
+    private int leafCutoutAxisCount;
+
+    private float leafSolidifyDistance = DEFAULT_LEAF_SOLIDIFY_DISTANCE;
+    private boolean stochasticAlphaEnabled;
+    private boolean gpuCounterReadbackEnabled;
+    private boolean hasSubmittedCounterFrame;
+    private int lastCulledBackfaceCount;
+    private int lastPromotedLeafQuadCount;
+    private int lastTotalLeafQuadCount;
 
     private final int clusterCullProgram;
     private final int vbufferOpaqueProgram;
@@ -240,6 +251,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
+    private final IntBuffer counterReadbackScratch = MemoryUtil.memAllocInt(3);
     private boolean closed;
 
     public MvpRenderPipeline(int initialWidth, int initialHeight) throws IOException {
@@ -307,6 +319,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.clusterPrimOffsets = new int[clusterCapacity];
         this.clusterPrimCounts = new int[clusterCapacity];
         this.clusterCutoutFlags = new boolean[clusterCapacity];
+        this.clusterLeafCutoutFlags = new boolean[clusterCapacity];
         this.clusterActiveFlags = new boolean[clusterCapacity];
 
         clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
@@ -363,6 +376,29 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public void setProfilingEnabled(boolean enabled) {
         profiler.setEnabled(enabled);
+        this.gpuCounterReadbackEnabled = enabled;
+        if (!enabled) {
+            hasSubmittedCounterFrame = false;
+            lastCulledBackfaceCount = 0;
+            lastPromotedLeafQuadCount = 0;
+            lastTotalLeafQuadCount = 0;
+        }
+    }
+
+    public void setLeafSolidifyDistance(float meters) {
+        this.leafSolidifyDistance = Float.isFinite(meters) ? Math.max(0.0f, meters) : DEFAULT_LEAF_SOLIDIFY_DISTANCE;
+    }
+
+    public float leafSolidifyDistance() {
+        return leafSolidifyDistance;
+    }
+
+    public void setStochasticAlphaEnabled(boolean enabled) {
+        this.stochasticAlphaEnabled = enabled;
+    }
+
+    public boolean isStochasticAlphaEnabled() {
+        return stochasticAlphaEnabled;
     }
 
     /**
@@ -402,6 +438,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
      * Uploads Layer 1a {@code PackedAxisQuad} primitives for {@code sectionId} from off-heap memory.
      */
     public void uploadAxisQuads(int sectionId, long quadsPtr, int quadCount, boolean cutout) {
+        uploadAxisQuads(sectionId, quadsPtr, quadCount, cutout, -1, false, 0.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f);
+    }
+
+    /**
+     * Uploads Layer 1a {@code PackedAxisQuad} primitives with optional directional bucket and leaf metadata.
+     */
+    public void uploadAxisQuads(
+        int sectionId,
+        long quadsPtr,
+        int quadCount,
+        boolean cutout,
+        int faceDir,
+        boolean leafCutout,
+        float aabbMinX,
+        float aabbMinY,
+        float aabbMinZ,
+        float aabbMaxX,
+        float aabbMaxY,
+        float aabbMaxZ
+    ) {
         ensureOpen();
         if (quadCount <= 0) {
             return;
@@ -419,7 +475,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
         MemoryUtil.memCopy(quadsPtr, axisQuadMirrorPtr + byteOffset, byteLength);
         dirtyAxisQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
-        allocateClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout, true);
+        allocateClusters(
+            sectionId,
+            LAYER_1A_AXIS,
+            baseQuadOffset,
+            quadCount,
+            cutout,
+            faceDir,
+            leafCutout,
+            true,
+            faceDir >= 0 && faceDir <= 5,
+            aabbMinX,
+            aabbMinY,
+            aabbMinZ,
+            aabbMaxX,
+            aabbMaxY,
+            aabbMaxZ
+        );
     }
 
     /**
@@ -443,7 +515,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
         MemoryUtil.memCopy(quadsPtr, subVoxelQuadMirrorPtr + byteOffset, byteLength);
         dirtySubVoxelQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
-        allocateClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout, true);
+        allocateClusters(
+            sectionId,
+            LAYER_1B_SUBVOXEL,
+            baseQuadOffset,
+            quadCount,
+            cutout,
+            -1,
+            false,
+            true,
+            false,
+            0.0f,
+            0.0f,
+            0.0f,
+            16.0f,
+            16.0f,
+            16.0f
+        );
     }
 
     /**
@@ -457,6 +545,81 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int stagedSlot,
         long stagedBufOffset,
         int quadCount
+    ) {
+        uploadQuadsFromWorkerStagingInternal(
+            sectionId,
+            layerKind,
+            cutout,
+            -1,
+            false,
+            stagedSlot,
+            stagedBufOffset,
+            quadCount,
+            false,
+            -1.0f,
+            -1.0f,
+            -1.0f,
+            17.0f,
+            17.0f,
+            17.0f
+        );
+    }
+
+    /**
+     * Queues a direct GPU-to-GPU DMA copy from {@link #workerStagingPool()} with directional bucket
+     * and leaf metadata plus tight section-local AABB bounds.
+     */
+    public void uploadQuadsFromWorkerStaging(
+        int sectionId,
+        int layerKind,
+        boolean cutout,
+        int faceDir,
+        boolean leafCutout,
+        int stagedSlot,
+        long stagedBufOffset,
+        int quadCount,
+        float aabbMinX,
+        float aabbMinY,
+        float aabbMinZ,
+        float aabbMaxX,
+        float aabbMaxY,
+        float aabbMaxZ
+    ) {
+        uploadQuadsFromWorkerStagingInternal(
+            sectionId,
+            layerKind,
+            cutout,
+            faceDir,
+            leafCutout,
+            stagedSlot,
+            stagedBufOffset,
+            quadCount,
+            true,
+            aabbMinX,
+            aabbMinY,
+            aabbMinZ,
+            aabbMaxX,
+            aabbMaxY,
+            aabbMaxZ
+        );
+    }
+
+    private void uploadQuadsFromWorkerStagingInternal(
+        int sectionId,
+        int layerKind,
+        boolean cutout,
+        int faceDir,
+        boolean leafCutout,
+        int stagedSlot,
+        long stagedBufOffset,
+        int quadCount,
+        boolean hasExplicitAabb,
+        float aabbMinX,
+        float aabbMinY,
+        float aabbMinZ,
+        float aabbMaxX,
+        float aabbMaxY,
+        float aabbMaxZ
     ) {
         ensureOpen();
         if (quadCount <= 0) {
@@ -485,7 +648,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long dstByteOffset = (long) baseQuadOffset * strideBytes;
         queueWorkerStagingCopy(stagedSlot, layerKind, stagedBufOffset, dstByteOffset, byteLength);
 
-        allocateClusters(sectionId, layerKind, baseQuadOffset, quadCount, cutout, false);
+        allocateClusters(
+            sectionId,
+            layerKind,
+            baseQuadOffset,
+            quadCount,
+            cutout,
+            faceDir,
+            leafCutout,
+            false,
+            hasExplicitAabb,
+            aabbMinX,
+            aabbMinY,
+            aabbMinZ,
+            aabbMaxX,
+            aabbMaxY,
+            aabbMaxZ
+        );
     }
 
     private int allocateQuadRange(int layerKind, int quadCount) {
@@ -610,12 +789,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 int primOffset = clusterPrimOffsets[i];
                 int primCount = clusterPrimCounts[i];
                 boolean cutout = clusterCutoutFlags[i];
+                boolean leafCutout = clusterLeafCutoutFlags[i];
+                clusterLeafCutoutFlags[i] = false;
                 if (clusterLayerKinds[i] == LAYER_1A_AXIS) {
                     axisQuadAllocator.free(primOffset, primCount);
                     if (cutout) {
                         cutoutAxisCount -= primCount;
                     } else {
                         opaqueAxisCount -= primCount;
+                    }
+                    if (leafCutout) {
+                        leafCutoutAxisCount -= primCount;
                     }
                 } else {
                     subVoxelQuadAllocator.free(primOffset, primCount);
@@ -691,6 +875,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
 
         ensureStagingRingCapacity();
+
+        if (gpuCounterReadbackEnabled && hasSubmittedCounterFrame) {
+            counterReadbackScratch.clear();
+            GL45C.glGetNamedBufferSubData(drawIndirectBuffer.id(), 68L, counterReadbackScratch);
+            lastPromotedLeafQuadCount = counterReadbackScratch.get(0);
+            lastCulledBackfaceCount = counterReadbackScratch.get(1);
+            lastTotalLeafQuadCount = counterReadbackScratch.get(2);
+        }
 
         profiler.beginFrame();
         stagingRing.beginFrame();
@@ -805,6 +997,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         stagingRing.endFrame();
         profiler.endFrame();
+        hasSubmittedCounterFrame = gpuCounterReadbackEnabled;
     }
 
     private void executePass2Cull(RenderGraphExecutor.PassContext ctx) {
@@ -819,10 +1012,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(4, drawIndirectBuffer.id());
         tracker.bindSsboBase(5, sectionVisBitsetBuffer.id());
 
-        GL41C.glProgramUniform1ui(clusterCullProgram, 0, clusterHighWaterMark);
-        GL41C.glProgramUniform1ui(clusterCullProgram, 1, bucketCapacity);
-        GL41C.glProgramUniform1ui(clusterCullProgram, 2, useSectionVisMask ? 1 : 0);
-        GL41C.glProgramUniform1ui(clusterCullProgram, 3, clusterCapacity);
+        GL41C.glProgramUniform4ui(
+            clusterCullProgram,
+            0,
+            clusterHighWaterMark,
+            bucketCapacity,
+            useSectionVisMask ? 1 : 0,
+            clusterCapacity
+        );
+        GL41C.glProgramUniform1f(clusterCullProgram, 1, leafSolidifyDistance);
 
         int groups = (clusterHighWaterMark + 63) >>> 6;
         GL43C.glDispatchCompute(groups, 1, 1);
@@ -847,7 +1045,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         GL45C.glClearNamedFramebufferuiv(vbufFbo, GL11C.GL_COLOR, 0, clearUIntScratch);
         GL45C.glClearNamedFramebufferfv(vbufFbo, GL11C.GL_DEPTH, 0, clearFloatScratch);
 
-        if (opaqueAxisCount == 0 && opaqueSubVoxelCount == 0) {
+        boolean hasOpaqueAxisBucket = opaqueAxisCount > 0 || leafCutoutAxisCount > 0;
+        if (!hasOpaqueAxisBucket && opaqueSubVoxelCount == 0) {
             return;
         }
 
@@ -862,7 +1061,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
         try {
-            if (opaqueAxisCount > 0) {
+            if (hasOpaqueAxisBucket) {
                 GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
                 GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 1, LAYER_1A_AXIS);
                 GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 0L);
@@ -903,6 +1102,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
         tracker.bindSsboBase(5, clusterMetaBuffer.id());
         tracker.bindSsboBase(6, materialTableBuffer.id());
+        GL41C.glProgramUniform1ui(vbufferCutoutProgram, 2, stochasticAlphaEnabled ? 1 : 0);
 
         GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
         try {
@@ -972,8 +1172,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int baseQuadOffset,
         int quadCount,
         boolean cutout,
-        boolean computeAabbFromMirror
+        int faceDir,
+        boolean leafCutout,
+        boolean computeAabbFromMirror,
+        boolean hasExplicitAabb,
+        float explicitMinX,
+        float explicitMinY,
+        float explicitMinZ,
+        float explicitMaxX,
+        float explicitMaxY,
+        float explicitMaxZ
     ) {
+        boolean validFaceDir = layerKind == LAYER_1A_AXIS && faceDir >= 0 && faceDir <= 5;
+        int clusterFaceDir = validFaceDir ? faceDir : 0;
+        int clusterFlags = ClusterMetaLayout.FLAG_ACTIVE
+            | (cutout ? ClusterMetaLayout.FLAG_CUTOUT : 0)
+            | (validFaceDir ? ClusterMetaLayout.FLAG_HAS_FACE_DIR : 0)
+            | (leafCutout ? ClusterMetaLayout.FLAG_LEAF_CUTOUT : 0);
+
         int remaining = quadCount;
         int cursor = baseQuadOffset;
         while (remaining > 0) {
@@ -985,10 +1201,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
             float minZ;
             int extentPack;
             if (!computeAabbFromMirror) {
-                minX = -1.0f;
-                minY = -1.0f;
-                minZ = -1.0f;
-                extentPack = WORKER_STAGED_AABB_EXTENT_PACK;
+                if (hasExplicitAabb) {
+                    minX = explicitMinX;
+                    minY = explicitMinY;
+                    minZ = explicitMinZ;
+                    extentPack = ClusterMetaLayout.packAabbExtent(
+                        explicitMaxX - explicitMinX,
+                        explicitMaxY - explicitMinY,
+                        explicitMaxZ - explicitMinZ
+                    );
+                } else {
+                    minX = -1.0f;
+                    minY = -1.0f;
+                    minZ = -1.0f;
+                    extentPack = WORKER_STAGED_AABB_EXTENT_PACK;
+                }
             } else {
                 minX = Float.POSITIVE_INFINITY;
                 minY = Float.POSITIVE_INFINITY;
@@ -1064,8 +1291,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             }
 
             long metaAddr = clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES;
-            // Bit 1 of flags (bit 14 of layerAndFlags) marks cluster active for GPU culling
-            int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerKind, 0, slice, (cutout ? 1 : 0) | 0x2);
+            int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerKind, clusterFaceDir, slice, clusterFlags);
             ClusterMetaLayout.write(metaAddr, layerAndFlags, cursor, sectionId, 0, minX, minY, minZ, extentPack);
 
             clusterSectionIds[clusterIdx] = sectionId;
@@ -1073,6 +1299,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clusterPrimOffsets[clusterIdx] = cursor;
             clusterPrimCounts[clusterIdx] = slice;
             clusterCutoutFlags[clusterIdx] = cutout;
+            clusterLeafCutoutFlags[clusterIdx] = leafCutout;
             clusterActiveFlags[clusterIdx] = true;
 
             if (layerKind == LAYER_1A_AXIS) {
@@ -1080,6 +1307,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     cutoutAxisCount += slice;
                 } else {
                     opaqueAxisCount += slice;
+                }
+                if (leafCutout) {
+                    leafCutoutAxisCount += slice;
                 }
             } else {
                 if (cutout) {
@@ -1200,6 +1430,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         clusterPrimOffsets = Arrays.copyOf(clusterPrimOffsets, newCap);
         clusterPrimCounts = Arrays.copyOf(clusterPrimCounts, newCap);
         clusterCutoutFlags = Arrays.copyOf(clusterCutoutFlags, newCap);
+        clusterLeafCutoutFlags = Arrays.copyOf(clusterLeafCutoutFlags, newCap);
         clusterActiveFlags = Arrays.copyOf(clusterActiveFlags, newCap);
 
         clusterSlotAllocator.growCapacity(newCap);
@@ -1506,6 +1737,22 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return subVoxelQuadAllocator.freeSegmentCount();
     }
 
+    public int leafCutoutAxisQuadCount() {
+        return leafCutoutAxisCount;
+    }
+
+    public int lastCulledBackfaceCount() {
+        return lastCulledBackfaceCount;
+    }
+
+    public int lastPromotedLeafQuadCount() {
+        return lastPromotedLeafQuadCount;
+    }
+
+    public int lastTotalLeafQuadCount() {
+        return lastTotalLeafQuadCount;
+    }
+
     private static final class DirtySpanList {
         private final int[] starts = new int[MAX_DIRTY_SPANS];
         private final int[] ends = new int[MAX_DIRTY_SPANS];
@@ -1705,6 +1952,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(sectionVisMirrorPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
+            MemoryUtil.memFree(counterReadbackScratch);
         }
     }
 }

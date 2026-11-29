@@ -25,12 +25,17 @@ public final class PackedAxisQuadLayout {
     public static final int UV_ORIENT_FLIP_U = 1;
     public static final int UV_ORIENT_FLIP_V = 2;
     public static final int UV_ORIENT_SWAP_UV = 4;
+    public static final int FLAG_LEAF = 1 << 4;
 
     private PackedAxisQuadLayout() {
     }
 
     public static int packFlags(boolean cutout, int uvOrient) {
-        return (cutout ? FLAG_CUTOUT : 0) | ((uvOrient & 0x7) << 1);
+        return packFlags(cutout, uvOrient, false);
+    }
+
+    public static int packFlags(boolean cutout, int uvOrient, boolean leaf) {
+        return (cutout ? FLAG_CUTOUT : 0) | ((uvOrient & 0x7) << 1) | (leaf ? FLAG_LEAF : 0);
     }
 
     public static int unpackUvOrient(int posAndSize) {

@@ -151,21 +151,23 @@ class SectionQuadClassifierTest {
     void payloadBuildsClustersUnder128LimitPatchesSectionIdAndClosesCleanly() {
         SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
         int matOpaque = mapper.getOrRegister(0.0f, 0.0f, 0.25f, 0.25f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+        int matOpaqueAlt = mapper.getOrRegister(0.5f, 0.0f, 0.25f, 0.25f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
         int matCutout = mapper.getOrRegister(0.25f, 0.0f, 0.25f, 0.25f, 0.5f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
 
         try (MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)) {
             ctx.beginSection(3, -1, 7);
 
-            // Emit 130 opaque axis quads (should produce 2 clusters: 128 + 2) and 1 cutout sub-voxel quad
+            // Emit 130 alternating-material opaque axis quads (unmergeable -> 2 clusters: 128 + 2) and 1 cutout sub-voxel quad
             for (int i = 0; i < 130; i++) {
                 int bx = i & 15;
                 int by = (i >>> 4) & 15;
+                int mat = ((bx + by) & 1) == 0 ? matOpaque : matOpaqueAlt;
                 SectionQuadClassifier.classifyAndEmit(
                     bx, by, 1.0f, 0.0f, 0.0f,
                     bx + 1.0f, by, 1.0f, 1.0f, 0.0f,
                     bx + 1.0f, by + 1.0f, 1.0f, 1.0f, 1.0f,
                     bx, by + 1.0f, 1.0f, 0.0f, 1.0f,
-                    matOpaque,
+                    mat,
                     0,
                     0,
                     false,
