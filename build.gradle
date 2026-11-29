@@ -1,0 +1,292 @@
+plugins {
+    id 'base'
+}
+
+allprojects {
+    group = property('maven_group')
+    version = property('mod_version')
+
+    repositories {
+        mavenCentral()
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        maven {
+            name = 'NeoForged'
+            url = 'https://maven.neoforged.net/releases'
+        }
+        maven {
+            name = 'Modrinth'
+            url = 'https://api.modrinth.com/maven'
+            content {
+                includeGroup 'maven.modrinth'
+            }
+        }
+        maven {
+            name = 'CreateMod'
+            url = 'https://maven.createmod.net/'
+        }
+        maven {
+            name = 'SpongePowered'
+            url = 'https://repo.spongepowered.org/repository/maven-public/'
+        }
+    }
+}
+
+subprojects {
+    int javaVer = project.property('java_version').toInteger()
+    plugins.withType(JavaPlugin).configureEach {
+        java {
+            toolchain {
+                languageVersion = JavaLanguageVersion.of(javaVer)
+            }
+            withSourcesJar()
+        }
+
+        tasks.withType(JavaCompile).configureEach {
+            options.encoding = 'UTF-8'
+            options.release = javaVer
+        }
+
+        tasks.withType(Test).configureEach {
+            useJUnitPlatform()
+            System.properties.each { k, v ->
+                if (k.toString().startsWith('irisoptimize.')) {
+                    systemProperty(k.toString(), v.toString())
+                }
+            }
+            testLogging {
+                events 'passed', 'skipped', 'failed'
+                exceptionFormat = 'full'
+            }
+        }
+    }
+}
+
+def shaderSourceDir = file("${project(':shader-spec').projectDir}/src/main/resources/shaders")
+def validatedShaderDir = layout.buildDirectory.dir('validated-shaders')
+def glslangVersion = property('glslang_version').toString()
+def glslangCacheDir = file("${rootDir}/.gradle/tools/glslang-${glslangVersion}")
+
+tasks.register('preprocessShaders', JavaExec) {
+    group = 'verification'
+    description = 'Expands #include directives in GLSL shaders using GlslPreprocessor into build/validated-shaders/.'
+    dependsOn project(':tools').tasks.named('classes')
+    classpath = project(':tools').sourceSets.main.runtimeClasspath
+    mainClass = 'com.irisoptimize.tools.ShaderPreprocessCli'
+    inputs.dir(shaderSourceDir)
+    outputs.dir(validatedShaderDir)
+    doFirst {
+        args(shaderSourceDir.absolutePath, validatedShaderDir.get().asFile.absolutePath)
+    }
+}
+
+def glslangStampFile = layout.buildDirectory.file('glslang-stamp.txt')
+
+tasks.register('validateShaders') {
+    group = 'verification'
+    description = 'Preprocesses GLSL shaders and validates them with glslangValidator -G --target-env opengl.'
+    dependsOn tasks.named('preprocessShaders')
+    inputs.dir(validatedShaderDir)
+    outputs.file(glslangStampFile)
+
+    doLast {
+        def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+        boolean isWindows = osName.contains('win')
+        boolean isMac = osName.contains('mac')
+        List<String> exeNames = isWindows
+            ? ['glslangValidator.exe', 'glslang.exe']
+            : ['glslangValidator', 'glslang']
+
+        File validatorBin = null
+        String pathEnv = System.getenv('PATH') ?: ''
+        for (String entry : pathEnv.split(File.pathSeparator)) {
+            if (!entry) continue
+            for (String exeName : exeNames) {
+                File candidate = new File(entry, exeName)
+                if (candidate.isFile() && candidate.canExecute()) {
+                    validatorBin = candidate
+                    break
+                }
+            }
+            if (validatorBin != null) break
+        }
+
+        if (validatorBin == null) {
+            File binDir = new File(glslangCacheDir, 'bin')
+            validatorBin = exeNames.collect { new File(binDir, it) }.find { it.isFile() }
+            if (validatorBin == null) {
+                glslangCacheDir.mkdirs()
+                String osTag
+                if (isWindows) {
+                    osTag = 'windows-x86_64'
+                } else if (isMac) {
+                    osTag = 'osx-universal'
+                } else {
+                    osTag = 'linux-x86_64'
+                }
+                String archiveName = "glslang-${glslangVersion}-${osTag}-release.zip"
+                String downloadUrl = "https://github.com/KhronosGroup/glslang/releases/download/${glslangVersion}/${archiveName}"
+                File zipFile = new File(glslangCacheDir, archiveName)
+                if (!zipFile.isFile()) {
+                    logger.lifecycle("Downloading glslangValidator ${glslangVersion} from ${downloadUrl}")
+                    new URL(downloadUrl).withInputStream { input ->
+                        zipFile.withOutputStream { output -> output << input }
+                    }
+                }
+                copy {
+                    from zipTree(zipFile)
+                    into glslangCacheDir
+                }
+                validatorBin = exeNames.collect { new File(binDir, it) }.find { it.isFile() }
+                if (!isWindows && validatorBin != null) {
+                    validatorBin.setExecutable(true)
+                }
+            }
+            if (validatorBin == null || !validatorBin.isFile()) {
+                throw new GradleException("Failed to locate glslangValidator/glslang in PATH or cached archive at ${binDir.absolutePath}")
+            }
+        }
+
+        File outDir = validatedShaderDir.get().asFile
+        File spvOutDir = new File(outDir.parentFile, 'validated-shaders-spv')
+        spvOutDir.mkdirs()
+        List<File> stageShaders = fileTree(outDir) {
+            include '**/*.vert', '**/*.frag', '**/*.comp'
+        }.files.sort { a, b -> a.absolutePath <=> b.absolutePath }
+
+        if (stageShaders.isEmpty()) {
+            throw new GradleException("No stage shaders (.vert, .frag, .comp) found in ${outDir}")
+        }
+
+        int validatedCount = 0
+        for (File shader : stageShaders) {
+            String relName = outDir.toPath().relativize(shader.toPath()).toString().replace('\\', '_').replace('/', '_')
+            File spvOut = new File(spvOutDir, "${relName}.spv")
+            def proc = new ProcessBuilder(
+                validatorBin.absolutePath,
+                '-G',
+                '--target-env', 'opengl',
+                '-o', spvOut.absolutePath,
+                shader.absolutePath
+            ).redirectErrorStream(true).start()
+            String output = proc.inputStream.getText('UTF-8').trim()
+            int exitCode = proc.waitFor()
+            if (exitCode != 0 || output.toUpperCase(Locale.ROOT).contains('WARNING:') || output.toUpperCase(Locale.ROOT).contains('ERROR:')) {
+                throw new GradleException("glslangValidator failed for ${shader.name} (exit=${exitCode}):\n${output}")
+            }
+            logger.lifecycle("glslangValidator OK: ${outDir.toPath().relativize(shader.toPath())}")
+            validatedCount++
+        }
+        logger.lifecycle("Validated ${validatedCount} GLSL stage shader(s) with 0 errors and 0 warnings.")
+        File stamp = glslangStampFile.get().asFile
+        stamp.parentFile.mkdirs()
+        stamp.text = "validated=${validatedCount}\n"
+    }
+}
+
+tasks.register('lintShaders', JavaExec) {
+    group = 'verification'
+    description = 'Runs C4 static GLSL sampler-array constant-indexing lint over all shaders.'
+    dependsOn project(':tools').tasks.named('classes'), tasks.named('preprocessShaders')
+    classpath = project(':tools').sourceSets.main.runtimeClasspath
+    mainClass = 'com.irisoptimize.tools.GlslSamplerArrayLinterCli'
+    inputs.dir(shaderSourceDir)
+    inputs.dir(validatedShaderDir)
+    doFirst {
+        args(shaderSourceDir.absolutePath, validatedShaderDir.get().asFile.absolutePath)
+    }
+}
+
+tasks.register('checkModuleBoundaries') {
+    group = 'verification'
+    description = 'Verifies :core-gl and :pipeline have zero Minecraft/Sodium/Loader/Flywheel/Mixin/JOML references.'
+    dependsOn project(':core-gl').tasks.named('classes'), project(':pipeline').tasks.named('classes')
+
+    doLast {
+        List<String> forbiddenPrefixes = [
+            'net.minecraft',
+            'com.mojang',
+            'net.caffeinemc',
+            'me.jellysquid',
+            'net.fabricmc',
+            'net.neoforged',
+            'dev.engine_room.flywheel',
+            'dev.engine-room.flywheel',
+            'org.spongepowered.asm',
+            'org.joml'
+        ]
+        List<String> forbiddenPaths = forbiddenPrefixes.collect { it.replace('.', '/') + '/' }
+        List<String> violations = []
+
+        [':core-gl', ':pipeline'].each { String modPath ->
+            Project mod = project(modPath)
+
+            fileTree("${mod.projectDir}/src") {
+                include '**/*.java'
+            }.each { File javaFile ->
+                int lineNo = 0
+                javaFile.eachLine('UTF-8') { String line ->
+                    lineNo++
+                    for (String prefix : forbiddenPrefixes) {
+                        if (line.contains(prefix)) {
+                            violations << "${modPath} source ${javaFile.name}:${lineNo} references forbidden '${prefix}'"
+                        }
+                    }
+                }
+            }
+
+            ['compileClasspath', 'runtimeClasspath', 'testCompileClasspath', 'testRuntimeClasspath'].each { String cfgName ->
+                Configuration cfg = mod.configurations.findByName(cfgName)
+                if (cfg != null && cfg.canBeResolved) {
+                    cfg.resolvedConfiguration.resolvedArtifacts.each { ResolvedArtifact art ->
+                        String coord = "${art.moduleVersion.id.group}:${art.moduleVersion.id.name}"
+                        for (String prefix : forbiddenPrefixes) {
+                            if (coord.startsWith(prefix)) {
+                                violations << "${modPath} ${cfgName} includes forbidden artifact '${coord}'"
+                            }
+                        }
+                        if (art.file.isFile() && art.file.name.endsWith('.jar')) {
+                            def jar = new java.util.jar.JarFile(art.file)
+                            try {
+                                def entries = jar.entries()
+                                while (entries.hasMoreElements()) {
+                                    String entryName = entries.nextElement().name
+                                    for (String fp : forbiddenPaths) {
+                                        if (entryName.startsWith(fp)) {
+                                            violations << "${modPath} ${cfgName} jar ${art.file.name} contains forbidden class '${entryName}'"
+                                            break
+                                        }
+                                    }
+                                }
+                            } finally {
+                                jar.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!violations.isEmpty()) {
+            throw new GradleException("Module boundary violations detected:\n - " + violations.unique().join('\n - '))
+        }
+        logger.lifecycle('Module boundary check PASSED for :core-gl and :pipeline (0 forbidden references).')
+    }
+}
+
+tasks.named('check').configure {
+    dependsOn tasks.named('validateShaders')
+    dependsOn tasks.named('lintShaders')
+    dependsOn tasks.named('checkModuleBoundaries')
+}
+
+subprojects {
+    plugins.withType(LifecycleBasePlugin).configureEach {
+        def subCheck = tasks.named('check')
+        rootProject.tasks.named('check').configure {
+            dependsOn subCheck
+        }
+    }
+}

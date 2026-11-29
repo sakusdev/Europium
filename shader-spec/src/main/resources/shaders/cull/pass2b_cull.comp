@@ -1,0 +1,94 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/cull_common.glsl"
+
+// Pass 2b Culling: Re-tests DisoccludedCandidatesBuffer against currViewProj + newly built currHiZ (SPEC §6 + §7.2 + C2)
+// Pass-local bindings: 6 SSBOs (0..5 <= 8), 1 sampler2D u_CurrHiZ (1 <= 16 compute tex/img units).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_CurrHiZ;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer ClusterMetaBuffer {
+    ClusterMeta b_Clusters[];
+};
+
+layout(std430, binding = 2) readonly buffer DisoccludedCandidatesBuffer {
+    uint b_DisoccludedCandidates[];
+};
+
+layout(std430, binding = 3) writeonly buffer VisibleClusterBuffer {
+    uint b_VisibleClusterMeta[];
+};
+
+layout(std430, binding = 4) writeonly buffer WorkQueueBuffer {
+    uint b_WorkQueue[];
+};
+
+layout(std430, binding = 5) buffer IndirectCountBuffer {
+    uint b_IndirectCounts[];
+};
+
+layout(location = 0) uniform uvec2 u_CullParams; // x=maxVisibleClusters, y=enableHiZ
+layout(location = 1) uniform float u_LeafSolidifyDist;
+
+void main() {
+    uint candIdx = gl_GlobalInvocationID.x;
+    uint candCount = b_IndirectCounts[CNT_DISOCCLUDED_CANDS];
+    if (candIdx >= candCount) {
+        return;
+    }
+
+    uint clusterIdx = b_DisoccludedCandidates[candIdx];
+    ClusterMeta meta = b_Clusters[clusterIdx];
+    uint primCount = ((meta.layerAndFlags >> 6u) & 0x7Fu) + 1u;
+    uint sectionID = meta.instanceOrChunk & 0xFFFFFu;
+
+    SectionInfo sec = b_Sections[sectionID];
+    vec3 secOriginRel = vec3(sec.origin - u_Frame.camBlock) - u_Frame.camFrac;
+    vec3 aabbMin = secOriginRel + vec3(meta.aabbMinX, meta.aabbMinY, meta.aabbMinZ);
+    vec3 aabbMax = aabbMin + decodeClusterAabbExtent(meta.aabbExtentPack);
+
+    if (u_CullParams.y != 0u) {
+        if (!testAabbAgainstHiZ(u_CurrHiZ, u_Frame.currViewProj, aabbMin, aabbMax, true)) {
+            return;
+        }
+    }
+
+    // Share the exact totalVisCount atomic counter and 2^24 guard with Pass 2a -> [N1, N1 + N2)
+    uint maxVis = min(u_CullParams.x, MAX_VISIBLE_CLUSTER_LIMIT);
+    uint visClusterIdx = atomicAdd(b_IndirectCounts[CNT_TOTAL_VIS_CLUSTERS], 1u);
+    if (visClusterIdx >= maxVis) {
+        atomicAdd(b_IndirectCounts[CNT_VISIBLE_OVERFLOW], 1u);
+        return;
+    }
+    b_VisibleClusterMeta[visClusterIdx] = clusterIdx;
+    uint qIdx = atomicAdd(b_IndirectCounts[CNT_PASS2B_VIS], 1u);
+
+    uint layerID = meta.layerAndFlags & 0x7u;
+    uint isCutout = (meta.layerAndFlags >> 13u) & 1u;
+    vec3 closest = clamp(vec3(0.0), aabbMin, aabbMax);
+    float dist = length(closest);
+
+    if ((meta.layerAndFlags & (1u << 16u)) != 0u) {
+        atomicAdd(b_IndirectCounts[CNT_TOTAL_LEAVES], primCount);
+        if (dist >= u_LeafSolidifyDist) {
+            isCutout = 0u;
+            atomicAdd(b_IndirectCounts[CNT_PROMOTED_LEAVES], primCount);
+        }
+    }
+
+    uint slot = computeIndirectSlot(layerID, isCutout, dist);
+    atomicAdd(b_IndirectCounts[CNT_PASS2B_SLOT_BASE + slot], primCount);
+    if (isCutout != 0u) {
+        atomicAdd(b_IndirectCounts[CNT_PASS2B_CUTOUT_PRIM], primCount);
+    } else {
+        atomicAdd(b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM], primCount);
+    }
+
+    b_WorkQueue[qIdx] = (visClusterIdx << 6u) | ((slot & 0x1Fu) << 1u) | (isCutout & 1u);
+}

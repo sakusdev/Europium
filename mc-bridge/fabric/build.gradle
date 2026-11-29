@@ -1,0 +1,117 @@
+plugins {
+    id 'fabric-loom' version "${fabric_loom_version}"
+}
+
+def modId = property('mod_id')
+
+base {
+    archivesName = "${modId}-fabric"
+}
+
+sourceSets {
+    main {
+        java {
+            srcDir project(':mc-bridge:common').file('src/main/java')
+        }
+        resources {
+            srcDir project(':mc-bridge:common').file('src/main/resources')
+        }
+    }
+}
+
+def minecraftVersion = property('minecraft_version')
+def fabricLoaderVersion = property('fabric_loader_version')
+def fabricApiVersion = property('fabric_api_version')
+def sodiumFabricVersion = property('sodium_fabric_version')
+def flywheelVersion = property('flywheel_version')
+def junitVersion = property('junit_version')
+
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraftVersion}"
+    mappings loom.officialMojangMappings()
+    modImplementation "net.fabricmc:fabric-loader:${fabricLoaderVersion}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
+    modImplementation "maven.modrinth:sodium:${sodiumFabricVersion}"
+    modImplementation "dev.engine-room.flywheel:flywheel-fabric-api-${minecraftVersion}:${flywheelVersion}"
+
+    implementation project(':core-gl')
+    implementation project(':pipeline')
+    implementation project(':shader-spec')
+    compileOnly "io.github.llamalad7:mixinextras-common:0.4.1"
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+loom {
+    runs {
+        named('client') {
+            Map<String, String> forwarded = new LinkedHashMap<>()
+            project.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('irisoptimize.') && v != null) {
+                    forwarded.put(key, v.toString())
+                }
+            }
+            System.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('irisoptimize.') && v != null) {
+                    forwarded.put(key, v.toString())
+                }
+            }
+            forwarded.each { k, v ->
+                property(k, v)
+            }
+            String gcFlag = forwarded.get('irisoptimize.gcLog') ?: System.getenv('IRISOPTIMIZE_GC_LOG')
+            if (gcFlag != null && (gcFlag.equalsIgnoreCase('true') || gcFlag == '1')) {
+                vmArg('-Xlog:gc*:stdout:time,uptime,level,tags')
+            }
+        }
+    }
+}
+
+tasks.withType(JavaExec).configureEach {
+    doFirst {
+        Map<String, String> forwarded = new LinkedHashMap<>()
+        project.properties.each { k, v ->
+            String key = k.toString()
+            if (key.startsWith('irisoptimize.') && v != null) {
+                forwarded.put(key, v.toString())
+            }
+        }
+        System.properties.each { k, v ->
+            String key = k.toString()
+            if (key.startsWith('irisoptimize.') && v != null) {
+                forwarded.put(key, v.toString())
+            }
+        }
+        forwarded.each { k, v ->
+            systemProperty(k, v)
+        }
+        String gcFlag = forwarded.get('irisoptimize.gcLog') ?: System.getenv('IRISOPTIMIZE_GC_LOG')
+        if (gcFlag != null && (gcFlag.equalsIgnoreCase('true') || gcFlag == '1')) {
+            String gcArg = '-Xlog:gc*:stdout:time,uptime,level,tags'
+            def currentArgs = jvmArgs ?: []
+            if (!currentArgs.contains(gcArg)) {
+                jvmArgs(gcArg)
+            }
+        }
+    }
+}
+
+processResources {
+    inputs.property 'version', project.version
+    inputs.property 'mod_id', modId
+    inputs.property 'minecraft_version', minecraftVersion
+    inputs.property 'fabric_loader_version', fabricLoaderVersion
+
+    filesMatching('fabric.mod.json') {
+        expand(
+            version: project.version,
+            mod_id: modId,
+            minecraft_version: minecraftVersion,
+            fabric_loader_version: fabricLoaderVersion
+        )
+    }
+}

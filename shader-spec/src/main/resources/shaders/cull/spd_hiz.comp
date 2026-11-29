@@ -1,0 +1,226 @@
+#version 460 core
+
+// Pass 2b / End-of-Frame Shared-Memory SPD Hi-Z Downsampler (SPEC §6 + §7.2 Pass 2b-1)
+// Pass-local bindings: 1 SSBO (binding=0 <= 8), 1 sampler2D + up to 6 image2D (7 <= 16 tex/img units).
+// Generates up to 6 Reversed-Z conservative min() mips (GL_R32F) per dispatch, supporting NPOT / odd sizes.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer SpdCounterBuffer {
+    uint b_SpdCounter;
+};
+
+layout(binding = 0) uniform sampler2D u_SrcTex;
+layout(r32f, binding = 1) writeonly uniform image2D u_OutMip0;
+layout(r32f, binding = 2) writeonly uniform image2D u_OutMip1;
+layout(r32f, binding = 3) writeonly uniform image2D u_OutMip2;
+layout(r32f, binding = 4) writeonly uniform image2D u_OutMip3;
+layout(r32f, binding = 5) writeonly uniform image2D u_OutMip4;
+layout(r32f, binding = 6) writeonly uniform image2D u_OutMip5;
+
+layout(location = 0) uniform uint u_SrcLevel;
+layout(location = 1) uniform uint u_NumOutMips;
+layout(location = 2) uniform uvec2 u_SrcSize;
+
+shared float s_Tile[32][32];
+
+float fetchSrcMinBox(ivec2 dstCoord, ivec2 dstSize, ivec2 srcSize) {
+    int sx = dstCoord.x * 2;
+    int sy = dstCoord.y * 2;
+    int endX = (srcSize.x == 1)
+        ? 0
+        : (((srcSize.x & 1) != 0 && dstCoord.x == dstSize.x - 1) ? (sx + 2) : (sx + 1));
+    int endY = (srcSize.y == 1)
+        ? 0
+        : (((srcSize.y & 1) != 0 && dstCoord.y == dstSize.y - 1) ? (sy + 2) : (sy + 1));
+    endX = min(endX, srcSize.x - 1);
+    endY = min(endY, srcSize.y - 1);
+
+    float minD = 1.0;
+    for (int y = sy; y <= endY; y++) {
+        for (int x = sx; x <= endX; x++) {
+            minD = min(minD, texelFetch(u_SrcTex, ivec2(x, y), int(u_SrcLevel)).r);
+        }
+    }
+    return minD;
+}
+
+float fetchSrcMinRect(ivec2 xRange, ivec2 yRange) {
+    float minD = 1.0;
+    for (int y = yRange.x; y < yRange.y; y++) {
+        for (int x = xRange.x; x < xRange.y; x++) {
+            minD = min(minD, texelFetch(u_SrcTex, ivec2(x, y), int(u_SrcLevel)).r);
+        }
+    }
+    return minD;
+}
+
+float reduceSharedStep(
+    uint lx,
+    uint ly,
+    ivec2 dstCoord,
+    ivec2 dstSize,
+    ivec2 prevSize,
+    uint tileW,
+    uint mipShift
+) {
+    uint bx = lx * 2u;
+    uint by = ly * 2u;
+    bool oddX = (prevSize.x & 1) != 0 && (dstCoord.x == dstSize.x - 1);
+    bool oddY = (prevSize.y & 1) != 0 && (dstCoord.y == dstSize.y - 1);
+    uint countX = (prevSize.x == 1) ? 1u : (oddX ? 3u : 2u);
+    uint countY = (prevSize.y == 1) ? 1u : (oddY ? 3u : 2u);
+
+    uint tilePrevW = tileW * 2u;
+    bool crossX = (bx + countX) > tilePrevW;
+    bool crossY = (by + countY) > tilePrevW;
+
+    float minD = 1.0;
+    uint endLocalX = min(bx + countX, tilePrevW);
+    uint endLocalY = min(by + countY, tilePrevW);
+    for (uint y = by; y < endLocalY; y++) {
+        for (uint x = bx; x < endLocalX; x++) {
+            minD = min(minD, s_Tile[y][x]);
+        }
+    }
+
+    // Rare NPOT fallback when an odd boundary texel sits in the adjacent 64x64 tile
+    if (crossX || crossY) {
+        int srcW = int(u_SrcSize.x);
+        int srcH = int(u_SrcSize.y);
+        int x0 = dstCoord.x << int(mipShift);
+        int x1 = (dstCoord.x == dstSize.x - 1) ? srcW : ((dstCoord.x + 1) << int(mipShift));
+        int y0 = dstCoord.y << int(mipShift);
+        int y1 = (dstCoord.y == dstSize.y - 1) ? srcH : ((dstCoord.y + 1) << int(mipShift));
+        int wgSrcEndX = min((int(gl_WorkGroupID.x) + 1) * 64, srcW);
+        int wgSrcEndY = min((int(gl_WorkGroupID.y) + 1) * 64, srcH);
+        if (crossX && wgSrcEndX < x1) {
+            minD = min(minD, fetchSrcMinRect(ivec2(wgSrcEndX, x1), ivec2(y0, min(y1, wgSrcEndY))));
+        }
+        if (crossY && wgSrcEndY < y1) {
+            minD = min(minD, fetchSrcMinRect(ivec2(x0, x1), ivec2(wgSrcEndY, y1)));
+        }
+    }
+    return minD;
+}
+
+void main() {
+    if (u_NumOutMips == 0u || u_SrcSize.x == 0u || u_SrcSize.y == 0u) {
+        return;
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        atomicAdd(b_SpdCounter, 1u);
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    ivec2 srcSize = ivec2(u_SrcSize);
+
+    // OutMip 0: 32x32 per workgroup (each thread reduces 2x2 texels -> 4x4 of u_SrcLevel)
+    ivec2 dstSize0 = max(ivec2(1), srcSize >> 1);
+    ivec2 wgBase0 = ivec2(gl_WorkGroupID.xy) * 32;
+    for (uint oy = 0u; oy < 2u; oy++) {
+        for (uint ox = 0u; ox < 2u; ox++) {
+            uint sx = lx * 2u + ox;
+            uint sy = ly * 2u + oy;
+            ivec2 g = wgBase0 + ivec2(int(sx), int(sy));
+            float d = 1.0;
+            if (g.x < dstSize0.x && g.y < dstSize0.y) {
+                d = fetchSrcMinBox(g, dstSize0, srcSize);
+                imageStore(u_OutMip0, g, vec4(d, 0.0, 0.0, 0.0));
+            }
+            s_Tile[sy][sx] = d;
+        }
+    }
+    barrier();
+
+    if (u_NumOutMips < 2u) {
+        return;
+    }
+
+    // OutMip 1: 16x16 per workgroup
+    ivec2 dstSize1 = max(ivec2(1), dstSize0 >> 1);
+    ivec2 g1 = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(int(lx), int(ly));
+    float val1 = 1.0;
+    if (g1.x < dstSize1.x && g1.y < dstSize1.y) {
+        val1 = reduceSharedStep(lx, ly, g1, dstSize1, dstSize0, 16u, 2u);
+        imageStore(u_OutMip1, g1, vec4(val1, 0.0, 0.0, 0.0));
+    }
+    barrier();
+    s_Tile[ly][lx] = val1;
+    barrier();
+
+    if (u_NumOutMips < 3u) {
+        return;
+    }
+
+    // OutMip 2: 8x8 per workgroup
+    ivec2 dstSize2 = max(ivec2(1), dstSize1 >> 1);
+    float val2 = 1.0;
+    if (lx < 8u && ly < 8u) {
+        ivec2 g2 = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(int(lx), int(ly));
+        if (g2.x < dstSize2.x && g2.y < dstSize2.y) {
+            val2 = reduceSharedStep(lx, ly, g2, dstSize2, dstSize1, 8u, 3u);
+            imageStore(u_OutMip2, g2, vec4(val2, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+    if (lx < 8u && ly < 8u) {
+        s_Tile[ly][lx] = val2;
+    }
+    barrier();
+
+    if (u_NumOutMips < 4u) {
+        return;
+    }
+
+    // OutMip 3: 4x4 per workgroup
+    ivec2 dstSize3 = max(ivec2(1), dstSize2 >> 1);
+    float val3 = 1.0;
+    if (lx < 4u && ly < 4u) {
+        ivec2 g3 = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(int(lx), int(ly));
+        if (g3.x < dstSize3.x && g3.y < dstSize3.y) {
+            val3 = reduceSharedStep(lx, ly, g3, dstSize3, dstSize2, 4u, 4u);
+            imageStore(u_OutMip3, g3, vec4(val3, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+    if (lx < 4u && ly < 4u) {
+        s_Tile[ly][lx] = val3;
+    }
+    barrier();
+
+    if (u_NumOutMips < 5u) {
+        return;
+    }
+
+    // OutMip 4: 2x2 per workgroup
+    ivec2 dstSize4 = max(ivec2(1), dstSize3 >> 1);
+    float val4 = 1.0;
+    if (lx < 2u && ly < 2u) {
+        ivec2 g4 = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(lx), int(ly));
+        if (g4.x < dstSize4.x && g4.y < dstSize4.y) {
+            val4 = reduceSharedStep(lx, ly, g4, dstSize4, dstSize3, 2u, 5u);
+            imageStore(u_OutMip4, g4, vec4(val4, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+    if (lx < 2u && ly < 2u) {
+        s_Tile[ly][lx] = val4;
+    }
+    barrier();
+
+    if (u_NumOutMips < 6u) {
+        return;
+    }
+
+    // OutMip 5: 1x1 per workgroup
+    ivec2 dstSize5 = max(ivec2(1), dstSize4 >> 1);
+    if (lx == 0u && ly == 0u) {
+        ivec2 g5 = ivec2(gl_WorkGroupID.xy);
+        if (g5.x < dstSize5.x && g5.y < dstSize5.y) {
+            float val5 = reduceSharedStep(0u, 0u, g5, dstSize5, dstSize4, 1u, 6u);
+            imageStore(u_OutMip5, g5, vec4(val5, 0.0, 0.0, 0.0));
+        }
+    }
+}

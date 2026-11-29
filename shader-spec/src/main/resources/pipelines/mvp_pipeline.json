@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "2.2",
+  "name": "irisoptimize-mvp-pipeline",
+  "framePrologue": {
+    "id": "pass1_frame_setup",
+    "description": "Timestamp DRS evaluation, FrameUBO update, Staging explicit flush and DMA copy",
+    "uboBinding": 0
+  },
+  "resources": [
+    { "name": "vbuffer", "format": "R32UI", "scale": "drs" },
+    { "name": "depth", "format": "DEPTH_COMPONENT32F", "reversedZ": true, "scale": "drs" },
+    { "name": "hiz", "format": "R32F", "mips": 6, "scale": "drs" },
+    { "name": "motion_vectors", "format": "RG16F", "scale": "drs" },
+    { "name": "shadow_ao", "format": "RG16F", "scale": "drs" },
+    { "name": "hdr_color", "format": "R11F_G11F_B10F", "scale": "drs" },
+    { "name": "sky_lut", "format": "R11F_G11F_B10F", "size": [256, 128] },
+    { "name": "final_ldr", "format": "RGBA8", "scale": "native" }
+  ],
+  "passes": [
+    {
+      "id": "pass2a_cull_prev_hiz",
+      "stage": "compute",
+      "shaders": {
+        "cull": "shaders/cull/pass2a_cull.comp",
+        "compact": "shaders/cull/compact_prims.comp"
+      },
+      "reads": [],
+      "writes": ["visible_pass1", "disoccluded_candidates"],
+      "maxSsboBindings": 7,
+      "maxComputeTexUnits": 1
+    },
+    {
+      "id": "pass3a_vbuffer_opaque",
+      "stage": "graphics",
+      "shaders": {
+        "vertex": "shaders/vbuffer/vbuffer_opaque.vert",
+        "fragment": "shaders/vbuffer/vbuffer_opaque.frag"
+      },
+      "reads": ["visible_pass1"],
+      "writes": ["vbuffer", "depth"],
+      "maxSsboBindings": 8
+    },
+    {
+      "id": "pass2b_hiz_and_cull2",
+      "stage": "compute",
+      "shaders": {
+        "hiz": "shaders/cull/spd_hiz.comp",
+        "cull": "shaders/cull/pass2b_cull.comp",
+        "compact": "shaders/cull/compact_prims.comp"
+      },
+      "reads": ["depth", "disoccluded_candidates"],
+      "writes": ["hiz", "visible_pass2"],
+      "maxSsboBindings": 6,
+      "maxComputeTexUnits": 7
+    },
+    {
+      "id": "pass3b_vbuffer_disoccluded_cutout",
+      "stage": "graphics",
+      "reads": ["visible_pass2"],
+      "writes": ["vbuffer", "depth"],
+      "maxSsboBindings": 7
+    },
+    {
+      "id": "pass4_motion_tile_vrs",
+      "stage": "compute",
+      "reads": ["vbuffer", "depth"],
+      "writes": ["motion_vectors", "tile_lists"],
+      "maxSsboBindings": 8,
+      "maxComputeTexUnits": 4
+    },
+    {
+      "id": "pass5_hybrid_shadow_and_clusters",
+      "stage": "compute",
+      "reads": ["vbuffer", "depth"],
+      "writes": ["shadow_ao"],
+      "maxSsboBindings": 7,
+      "maxComputeTexUnits": 4
+    },
+    {
+      "id": "pass6_visibility_resolve",
+      "stage": "compute",
+      "shaders": {
+        "mvp": "shaders/resolve/resolve_mvp.comp",
+        "multiBucket": "shaders/resolve/resolve_bucket_switch.comp"
+      },
+      "reads": ["vbuffer", "depth", "shadow_ao", "tile_lists"],
+      "writes": ["hdr_color"],
+      "maxSsboBindings": 8,
+      "maxComputeTexUnits": 9
+    },
+    {
+      "id": "pass7_sky_clouds_fog",
+      "stage": "compute",
+      "reads": ["depth", "motion_vectors"],
+      "writes": ["sky_lut", "hdr_color"],
+      "maxSsboBindings": 4,
+      "maxComputeTexUnits": 6
+    },
+    {
+      "id": "pass8_water_oit_forward",
+      "stage": "graphics",
+      "reads": ["depth", "hdr_color", "sky_lut"],
+      "writes": ["hdr_color"],
+      "maxSsboBindings": 8
+    },
+    {
+      "id": "pass9_taau_post_gui",
+      "stage": "graphics",
+      "reads": ["hdr_color", "motion_vectors", "depth"],
+      "writes": ["final_ldr"],
+      "maxSsboBindings": 4
+    }
+  ]
+}
