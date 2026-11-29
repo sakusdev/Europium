@@ -399,4 +399,52 @@ class StdLayoutTest {
             MemoryUtil.nmemFree(ptr);
         }
     }
+
+    @Test
+    void materialEntryStd430LayoutAndRoundtrip() {
+        assertEquals(16, MaterialEntryLayout.ALIGNMENT);
+        assertEquals(48, MaterialEntryLayout.SIZE_BYTES);
+        assertEquals(0, MaterialEntryLayout.OFFSET_BUCKET_ID);
+        assertEquals(4, MaterialEntryLayout.OFFSET_BASE_LAYER);
+        assertEquals(8, MaterialEntryLayout.OFFSET_FRAME_COUNT);
+        assertEquals(12, MaterialEntryLayout.OFFSET_FRAME_TIME);
+        assertEquals(16, MaterialEntryLayout.OFFSET_PBR_FLAGS);
+        assertEquals(20, MaterialEntryLayout.OFFSET_ALPHA_CUTOFF);
+        assertEquals(24, MaterialEntryLayout.OFFSET_TINT_PACKED);
+        assertEquals(28, MaterialEntryLayout.OFFSET_PAD0);
+        assertEquals(32, MaterialEntryLayout.OFFSET_ATLAS_UV_RECT);
+
+        long ptr = MemoryUtil.nmemCalloc(1, MaterialEntryLayout.SIZE_BYTES);
+        try {
+            MaterialEntryLayout.write(
+                ptr,
+                2,
+                145,
+                8,
+                2.5f,
+                0x1D,
+                0.5f,
+                0xFF3A7C21,
+                0.125f,
+                0.25f,
+                0.0625f,
+                0.03125f
+            );
+
+            assertEquals(2, MaterialEntryLayout.readBucketId(ptr));
+            assertEquals(145, MaterialEntryLayout.readBaseLayer(ptr));
+            assertEquals(8, MaterialEntryLayout.readFrameCount(ptr));
+            assertEquals(2.5f, MaterialEntryLayout.readFrameTime(ptr), 1e-6f);
+            assertEquals(0x1D, MaterialEntryLayout.readPbrFlags(ptr));
+            assertEquals(0.5f, MaterialEntryLayout.readAlphaCutoff(ptr), 1e-6f);
+            assertEquals(0xFF3A7C21, MaterialEntryLayout.readTintPacked(ptr));
+            assertEquals(0, MaterialEntryLayout.readPad0(ptr));
+            assertEquals(0.125f, MaterialEntryLayout.readAtlasUMin(ptr), 1e-6f);
+            assertEquals(0.25f, MaterialEntryLayout.readAtlasVMin(ptr), 1e-6f);
+            assertEquals(0.0625f, MaterialEntryLayout.readAtlasUSpan(ptr), 1e-6f);
+            assertEquals(0.03125f, MaterialEntryLayout.readAtlasVSpan(ptr), 1e-6f);
+        } finally {
+            MemoryUtil.nmemFree(ptr);
+        }
+    }
 }
