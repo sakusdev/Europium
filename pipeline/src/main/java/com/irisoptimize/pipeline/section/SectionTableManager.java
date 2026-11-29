@@ -1,0 +1,354 @@
+package com.irisoptimize.pipeline.section;
+
+import com.irisoptimize.coregl.alloc.GpuFreeListAllocator;
+import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
+import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
+import com.irisoptimize.coregl.dsa.GlBuffer;
+import com.irisoptimize.coregl.layout.SectionInfoLayout;
+import org.lwjgl.system.MemoryUtil;
+
+import java.util.Arrays;
+import java.util.Objects;
+
+/**
+ * C5 Integer Section-Origin {@code SectionTableBuffer} manager (SPEC C3 + C5 + §7.1).
+ *
+ * <p>Maintains a power-of-2 3D ring {@code SectionGrid} mapping world section coordinates
+ * {@code (secX, secY, secZ)} to 20-bit {@code chunkSectionID}s ({@code 1..1_048_575}, {@code 0} = unloaded),
+ * an off-heap {@code SectionInfo[]} mirror (16 bytes per section: {@code ivec3 origin, uint lightEntry}),
+ * and zero-allocation dirty tracking for Pass 1 {@link StagingDmaTransfer} uploads.
+ *
+ * <p>Static sections stay in section-local coordinates and are NEVER rewritten when the camera moves.
+ */
+public final class SectionTableManager implements AutoCloseable {
+    public static final int UNLOADED_SECTION_ID = 0;
+    public static final int MAX_SECTION_ID = 0xFFFFF; // 20-bit max (1,048,575)
+    public static final int DEFAULT_MAX_SECTIONS = 16_384;
+    public static final int DEFAULT_GRID_SIZE_XZ = 64;
+    public static final int DEFAULT_GRID_SIZE_Y = 32;
+
+    private final int maxSections;
+    private final int gridSizeX;
+    private final int gridSizeY;
+    private final int gridSizeZ;
+    private final int maskX;
+    private final int maskY;
+    private final int maskZ;
+    private final int shiftX;
+    private final int shiftZ;
+
+    private final GpuFreeListAllocator idAllocator;
+    private final long sectionInfoBasePtr;
+    private final long sectionInfoBufferBytes;
+
+    private final int[] gridSectionIds;
+    private final int[] gridSecX;
+    private final int[] gridSecY;
+    private final int[] gridSecZ;
+
+    private final int[] sectionToGridCell;
+    private final int[] dirtySectionIds;
+    private final boolean[] dirtySectionFlags;
+    private int dirtySectionCount;
+
+    private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
+    private boolean closed;
+
+    public SectionTableManager() {
+        this(DEFAULT_MAX_SECTIONS, DEFAULT_GRID_SIZE_XZ, DEFAULT_GRID_SIZE_Y, DEFAULT_GRID_SIZE_XZ);
+    }
+
+    public SectionTableManager(int maxSections, int gridSizeX, int gridSizeY, int gridSizeZ) {
+        if (maxSections <= 0 || maxSections > MAX_SECTION_ID) {
+            throw new IllegalArgumentException(
+                "maxSections must be in [1, " + MAX_SECTION_ID + "], got " + maxSections
+            );
+        }
+        validatePowerOfTwo(gridSizeX, "gridSizeX");
+        validatePowerOfTwo(gridSizeY, "gridSizeY");
+        validatePowerOfTwo(gridSizeZ, "gridSizeZ");
+
+        this.maxSections = maxSections;
+        this.gridSizeX = gridSizeX;
+        this.gridSizeY = gridSizeY;
+        this.gridSizeZ = gridSizeZ;
+        this.maskX = gridSizeX - 1;
+        this.maskY = gridSizeY - 1;
+        this.maskZ = gridSizeZ - 1;
+        this.shiftX = Integer.numberOfTrailingZeros(gridSizeX);
+        this.shiftZ = Integer.numberOfTrailingZeros(gridSizeZ);
+
+        this.idAllocator = new GpuFreeListAllocator(maxSections);
+        this.sectionInfoBufferBytes = (long) (maxSections + 1) * SectionInfoLayout.SIZE_BYTES;
+        this.sectionInfoBasePtr = MemoryUtil.nmemCalloc(maxSections + 1L, SectionInfoLayout.SIZE_BYTES);
+        if (this.sectionInfoBasePtr == 0L) {
+            throw new OutOfMemoryError("Failed to allocate off-heap SectionInfo mirror buffer");
+        }
+
+        int totalCells = Math.multiplyExact(Math.multiplyExact(gridSizeX, gridSizeY), gridSizeZ);
+        this.gridSectionIds = new int[totalCells];
+        this.gridSecX = new int[totalCells];
+        this.gridSecY = new int[totalCells];
+        this.gridSecZ = new int[totalCells];
+
+        this.sectionToGridCell = new int[maxSections + 1];
+        Arrays.fill(this.sectionToGridCell, -1);
+
+        this.dirtySectionIds = new int[maxSections + 1];
+        this.dirtySectionFlags = new boolean[maxSections + 1];
+    }
+
+    /**
+     * Loads or updates a 16x16x16 section at section coordinates {@code (secX, secY, secZ)}.
+     *
+     * @return allocated 20-bit {@code chunkSectionID} in {@code [1, maxSections]}.
+     */
+    public int loadSection(int secX, int secY, int secZ, int lightEntry) {
+        ensureOpen();
+        int cell = gridCellIndex(secX, secY, secZ);
+        int existingId = gridSectionIds[cell];
+        if (existingId != UNLOADED_SECTION_ID) {
+            if (gridSecX[cell] == secX && gridSecY[cell] == secY && gridSecZ[cell] == secZ) {
+                long addr = entryAddr(existingId);
+                if (SectionInfoLayout.readLightEntry(addr) != lightEntry) {
+                    SectionInfoLayout.write(addr, secX << 4, secY << 4, secZ << 4, lightEntry);
+                    markSectionDirty(existingId);
+                }
+                return existingId;
+            }
+            // Ring-grid wrap collision: evict the displaced distant section before reusing the cell.
+            unloadSectionById(existingId);
+        }
+
+        int slot = idAllocator.allocate();
+        if (slot == GpuFreeListAllocator.INVALID_INDEX) {
+            throw new IllegalStateException("SectionTableManager exhausted all " + maxSections + " section IDs");
+        }
+        int sectionId = slot + 1;
+        gridSectionIds[cell] = sectionId;
+        gridSecX[cell] = secX;
+        gridSecY[cell] = secY;
+        gridSecZ[cell] = secZ;
+        sectionToGridCell[sectionId] = cell;
+
+        SectionInfoLayout.write(entryAddr(sectionId), secX << 4, secY << 4, secZ << 4, lightEntry);
+        markSectionDirty(sectionId);
+        return sectionId;
+    }
+
+    /**
+     * Updates only {@code lightEntry} for an already loaded section without altering its origin.
+     */
+    public void updateLightEntry(int sectionId, int lightEntry) {
+        ensureOpen();
+        validateLoadedSectionId(sectionId);
+        long addr = entryAddr(sectionId);
+        if (SectionInfoLayout.readLightEntry(addr) != lightEntry) {
+            MemoryUtil.memPutInt(addr + SectionInfoLayout.OFFSET_LIGHT_ENTRY, lightEntry);
+            markSectionDirty(sectionId);
+        }
+    }
+
+    /**
+     * Unloads the section at {@code (secX, secY, secZ)} if present.
+     *
+     * @return {@code true} if a matching loaded section was unloaded.
+     */
+    public boolean unloadSection(int secX, int secY, int secZ) {
+        ensureOpen();
+        int cell = gridCellIndex(secX, secY, secZ);
+        int sectionId = gridSectionIds[cell];
+        if (sectionId == UNLOADED_SECTION_ID) {
+            return false;
+        }
+        if (gridSecX[cell] != secX || gridSecY[cell] != secY || gridSecZ[cell] != secZ) {
+            return false;
+        }
+        unloadSectionById(sectionId);
+        return true;
+    }
+
+    /**
+     * Unloads a section by its 20-bit {@code chunkSectionID} and returns its ID to the free-list.
+     */
+    public void unloadSectionById(int sectionId) {
+        ensureOpen();
+        validateLoadedSectionId(sectionId);
+        int cell = sectionToGridCell[sectionId];
+        if (cell >= 0 && gridSectionIds[cell] == sectionId) {
+            gridSectionIds[cell] = UNLOADED_SECTION_ID;
+            gridSecX[cell] = 0;
+            gridSecY[cell] = 0;
+            gridSecZ[cell] = 0;
+        }
+        sectionToGridCell[sectionId] = -1;
+        SectionInfoLayout.write(entryAddr(sectionId), 0, 0, 0, 0);
+        markSectionDirty(sectionId);
+        idAllocator.free(sectionId - 1);
+    }
+
+    /**
+     * Looks up the loaded 20-bit {@code chunkSectionID} for {@code (secX, secY, secZ)},
+     * or {@link #UNLOADED_SECTION_ID} ({@code 0}) if not currently loaded.
+     */
+    public int getSectionId(int secX, int secY, int secZ) {
+        ensureOpen();
+        int cell = gridCellIndex(secX, secY, secZ);
+        int id = gridSectionIds[cell];
+        if (id != UNLOADED_SECTION_ID && gridSecX[cell] == secX && gridSecY[cell] == secY && gridSecZ[cell] == secZ) {
+            return id;
+        }
+        return UNLOADED_SECTION_ID;
+    }
+
+    public boolean isSectionLoaded(int sectionId) {
+        ensureOpen();
+        if (sectionId <= UNLOADED_SECTION_ID || sectionId > maxSections) {
+            return false;
+        }
+        return idAllocator.isAllocated(sectionId - 1);
+    }
+
+    public int gridCellIndex(int secX, int secY, int secZ) {
+        int gx = secX & maskX;
+        int gy = secY & maskY;
+        int gz = secZ & maskZ;
+        return (gy << (shiftX + shiftZ)) | (gz << shiftX) | gx;
+    }
+
+    /**
+     * Queues dirty 16-byte {@code SectionInfo} records into {@code staging} and {@code dma}
+     * with zero heap allocations. Does nothing when no sections changed.
+     *
+     * @return number of dirty {@code SectionInfo} entries queued for DMA transfer.
+     */
+    public int queueDirtyUploads(
+        ExplicitFlushRingBuffer staging,
+        StagingDmaTransfer dma,
+        GlBuffer sectionTableGpuBuffer
+    ) {
+        ensureOpen();
+        Objects.requireNonNull(staging, "staging");
+        Objects.requireNonNull(dma, "dma");
+        Objects.requireNonNull(sectionTableGpuBuffer, "sectionTableGpuBuffer");
+
+        int count = dirtySectionCount;
+        if (count == 0) {
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            int sectionId = dirtySectionIds[i];
+            dirtySectionFlags[sectionId] = false;
+            long byteOffset = (long) sectionId * SectionInfoLayout.SIZE_BYTES;
+            staging.allocate(SectionInfoLayout.SIZE_BYTES, SectionInfoLayout.ALIGNMENT, stagingAlloc);
+            MemoryUtil.memCopy(
+                sectionInfoBasePtr + byteOffset,
+                stagingAlloc.writePtr,
+                SectionInfoLayout.SIZE_BYTES
+            );
+            dma.queueCopy(stagingAlloc.bufferOffset, sectionTableGpuBuffer, byteOffset, SectionInfoLayout.SIZE_BYTES);
+        }
+        dirtySectionCount = 0;
+        return count;
+    }
+
+    public int originBlockX(int sectionId) {
+        ensureOpen();
+        validateSectionIdRange(sectionId);
+        return SectionInfoLayout.readOriginX(entryAddr(sectionId));
+    }
+
+    public int originBlockY(int sectionId) {
+        ensureOpen();
+        validateSectionIdRange(sectionId);
+        return SectionInfoLayout.readOriginY(entryAddr(sectionId));
+    }
+
+    public int originBlockZ(int sectionId) {
+        ensureOpen();
+        validateSectionIdRange(sectionId);
+        return SectionInfoLayout.readOriginZ(entryAddr(sectionId));
+    }
+
+    public int lightEntry(int sectionId) {
+        ensureOpen();
+        validateSectionIdRange(sectionId);
+        return SectionInfoLayout.readLightEntry(entryAddr(sectionId));
+    }
+
+    public int dirtyCount() {
+        return dirtySectionCount;
+    }
+
+    public int loadedSectionCount() {
+        return idAllocator.allocatedCount();
+    }
+
+    public int maxSections() {
+        return maxSections;
+    }
+
+    public long sectionInfoBufferBytes() {
+        return sectionInfoBufferBytes;
+    }
+
+    public long offHeapBaseAddress() {
+        return sectionInfoBasePtr;
+    }
+
+    public int gridSizeX() {
+        return gridSizeX;
+    }
+
+    public int gridSizeY() {
+        return gridSizeY;
+    }
+
+    public int gridSizeZ() {
+        return gridSizeZ;
+    }
+
+    private void markSectionDirty(int sectionId) {
+        if (!dirtySectionFlags[sectionId]) {
+            dirtySectionFlags[sectionId] = true;
+            dirtySectionIds[dirtySectionCount++] = sectionId;
+        }
+    }
+
+    private long entryAddr(int sectionId) {
+        return sectionInfoBasePtr + (long) sectionId * SectionInfoLayout.SIZE_BYTES;
+    }
+
+    private void validateSectionIdRange(int sectionId) {
+        if (sectionId <= UNLOADED_SECTION_ID || sectionId > maxSections) {
+            throw new IndexOutOfBoundsException("sectionId out of range [1, " + maxSections + "]: " + sectionId);
+        }
+    }
+
+    private void validateLoadedSectionId(int sectionId) {
+        validateSectionIdRange(sectionId);
+        if (!idAllocator.isAllocated(sectionId - 1)) {
+            throw new IllegalStateException("Section ID " + sectionId + " is not currently loaded");
+        }
+    }
+
+    private static void validatePowerOfTwo(int value, String label) {
+        if (value <= 0 || (value & (value - 1)) != 0) {
+            throw new IllegalArgumentException(label + " must be a power of 2, got " + value);
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("SectionTableManager is already closed");
+        }
+    }
+
+    @Override
+    public void close() {
+        if (!closed) {
+            closed = true;
+            MemoryUtil.nmemFree(sectionInfoBasePtr);
+        }
+    }
+}
