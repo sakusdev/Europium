@@ -31,3 +31,5 @@ replay_pid*.log
 Thumbs.db
 *.tmp
 *.log
+
+AGENT.md
