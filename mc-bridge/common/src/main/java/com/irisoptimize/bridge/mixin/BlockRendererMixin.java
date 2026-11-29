@@ -40,6 +40,21 @@ public abstract class BlockRendererMixin {
     @Unique
     private TerrainRenderPass irisOpt$resolvedPass;
 
+    @Inject(
+        method = "bufferQuad(Lnet/caffeinemc/mods/sodium/client/render/frapi/mesh/MutableQuadViewImpl;[FLnet/caffeinemc/mods/sodium/client/render/chunk/terrain/material/Material;)V",
+        at = @At("HEAD"),
+        remap = false
+    )
+    private void irisoptimize$resetQuadCaptureState(
+        MutableQuadViewImpl quad,
+        float[] brightness,
+        Material material,
+        CallbackInfo ci
+    ) {
+        this.irisOpt$capturedSprite = null;
+        this.irisOpt$resolvedPass = null;
+    }
+
     @WrapOperation(
         method = "bufferQuad(Lnet/caffeinemc/mods/sodium/client/render/frapi/mesh/MutableQuadViewImpl;[FLnet/caffeinemc/mods/sodium/client/render/chunk/terrain/material/Material;)V",
         at = @At(

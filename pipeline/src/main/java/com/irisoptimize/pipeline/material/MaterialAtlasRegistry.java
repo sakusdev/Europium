@@ -6,6 +6,7 @@ import com.irisoptimize.coregl.dsa.GlBuffer;
 import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -20,13 +21,13 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
     public static final int DEFAULT_CAPACITY = 4_096;
     public static final int DEFAULT_TINT_WHITE = 0xFFFF_FFFF;
 
-    private final int capacity;
-    private final long basePtr;
-    private final long bufferBytes;
+    private int capacity;
+    private long basePtr;
+    private long bufferBytes;
     private final Map<String, Integer> keyToId = new HashMap<>();
 
-    private final int[] dirtyIds;
-    private final boolean[] dirtyFlags;
+    private int[] dirtyIds;
+    private boolean[] dirtyFlags;
     private int dirtyCount;
     private int nextAutoId;
     private boolean closed;
@@ -111,7 +112,16 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
                 nextAutoId++;
             }
             if (nextAutoId >= capacity) {
-                throw new IllegalStateException("MaterialAtlasRegistry exhausted capacity " + capacity);
+                if (capacity >= MAX_MATERIALS) {
+                    throw new IllegalStateException("MaterialAtlasRegistry exhausted capacity " + capacity);
+                }
+                growCapacity((int) Math.min((long) MAX_MATERIALS, (long) capacity * 2L));
+                while (nextAutoId < capacity && keyToId.containsValue(nextAutoId)) {
+                    nextAutoId++;
+                }
+                if (nextAutoId >= capacity) {
+                    throw new IllegalStateException("MaterialAtlasRegistry exhausted capacity " + capacity);
+                }
             }
             id = nextAutoId++;
             keyToId.put(key, id);
@@ -270,6 +280,30 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
         ensureOpen();
         validateId(materialId);
         return MaterialEntryLayout.readFrameTime(entryAddr(materialId));
+    }
+
+    /**
+     * Dynamically grows material table capacity up to {@link #MAX_MATERIALS}.
+     */
+    public void growCapacity(int newCapacity) {
+        ensureOpen();
+        if (newCapacity <= capacity || newCapacity > MAX_MATERIALS) {
+            throw new IllegalArgumentException(
+                "newCapacity must be in (" + capacity + ", " + MAX_MATERIALS + "], got " + newCapacity
+            );
+        }
+        long oldBytes = bufferBytes;
+        long newBytes = (long) newCapacity * MaterialEntryLayout.SIZE_BYTES;
+        long newPtr = MemoryUtil.nmemRealloc(basePtr, newBytes);
+        if (newPtr == 0L) {
+            throw new OutOfMemoryError("Failed to grow MaterialTableBuffer mirror to " + newBytes + " bytes");
+        }
+        MemoryUtil.memSet(newPtr + oldBytes, 0, newBytes - oldBytes);
+        this.basePtr = newPtr;
+        this.bufferBytes = newBytes;
+        this.capacity = newCapacity;
+        this.dirtyIds = Arrays.copyOf(dirtyIds, newCapacity);
+        this.dirtyFlags = Arrays.copyOf(dirtyFlags, newCapacity);
     }
 
     public int dirtyCount() {

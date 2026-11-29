@@ -3,14 +3,15 @@ package com.irisoptimize.coregl.alloc;
 import java.util.BitSet;
 
 /**
- * O(1) fixed-slot free-stack allocator for GPU pages/clusters (e.g., SparseLightPool 4KB pages,
- * SectionTable entries) with zero per-call object allocation and double-free detection.
+ * O(1) free-stack allocator for GPU pages/clusters/sections (e.g., SparseLightPool 4KB pages,
+ * SectionTable entries, ClusterMeta slots) with zero per-call object allocation, double-free
+ * detection, and dynamic capacity growth.
  */
 public final class GpuFreeListAllocator {
     public static final int INVALID_INDEX = -1;
 
-    private final int capacity;
-    private final int[] freeStack;
+    private int capacity;
+    private int[] freeStack;
     private final BitSet allocatedMask;
     private int freeTop;
 
@@ -54,6 +55,29 @@ public final class GpuFreeListAllocator {
         }
         allocatedMask.clear(index);
         freeStack[freeTop++] = index;
+    }
+
+    /**
+     * Grows slot capacity to {@code newCapacity}, pushing new slots {@code [oldCapacity, newCapacity)}
+     * beneath existing free slots so previously freed slots remain at the top of the stack.
+     */
+    public void growCapacity(int newCapacity) {
+        if (newCapacity <= capacity) {
+            throw new IllegalArgumentException(
+                "newCapacity (" + newCapacity + ") must be > current capacity (" + capacity + ")"
+            );
+        }
+        int delta = newCapacity - capacity;
+        int[] nextStack = new int[newCapacity];
+        if (freeTop > 0) {
+            System.arraycopy(freeStack, 0, nextStack, delta, freeTop);
+        }
+        for (int i = 0; i < delta; i++) {
+            nextStack[i] = (newCapacity - 1) - i;
+        }
+        this.freeStack = nextStack;
+        this.freeTop += delta;
+        this.capacity = newCapacity;
     }
 
     public boolean isAllocated(int index) {

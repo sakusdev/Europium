@@ -235,9 +235,13 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int scCount = subCutoutCount;
         int clCount = clusterScratchCount;
 
+        int secX = currentSecX;
+        int secY = currentSecY;
+        int secZ = currentSecZ;
+
         if (aoCount == 0 && acCount == 0 && soCount == 0 && scCount == 0) {
             resetCursors();
-            return null;
+            return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0);
         }
 
         long aoPtr = copyExact(axisOpaqueBuf, (long) aoCount * PackedAxisQuadLayout.SIZE_BYTES);
@@ -246,9 +250,6 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         long scPtr = copyExact(subCutoutBuf, (long) scCount * SubVoxelQuadLayout.SIZE_BYTES);
         long clPtr = copyExact(clusterScratchBuf, (long) clCount * ClusterMetaLayout.SIZE_BYTES);
 
-        int secX = currentSecX;
-        int secY = currentSecY;
-        int secZ = currentSecZ;
         resetCursors();
 
         return new SectionMeshPayload(
@@ -264,6 +265,16 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     public void abortAndReset() {
         active = false;
         resetCursors();
+    }
+
+    /**
+     * Releases native scratch buffers without permanently closing this context, so worker thread
+     * exit or {@code ChunkBuilder.shutdown()} leaks zero native bytes while remaining safe if reused.
+     */
+    public void releaseNativeBuffers() {
+        active = false;
+        resetCursors();
+        freeNativeScratchBuffers();
     }
 
     private void resetCursors() {
@@ -413,6 +424,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         closed = true;
         active = false;
         resetCursors();
+        freeNativeScratchBuffers();
+    }
+
+    private void freeNativeScratchBuffers() {
         if (axisOpaqueBuf != 0L) {
             MemoryUtil.nmemFree(axisOpaqueBuf);
             axisOpaqueBuf = 0L;

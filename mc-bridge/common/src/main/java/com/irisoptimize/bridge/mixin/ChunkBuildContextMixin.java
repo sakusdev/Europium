@@ -28,6 +28,6 @@ public abstract class ChunkBuildContextMixin implements IrisOptBuildContextHolde
 
     @Inject(method = "cleanup()V", at = @At("HEAD"))
     private void irisoptimize$cleanupCaptureContext(CallbackInfo ci) {
-        this.irisOpt$captureContext.close();
+        this.irisOpt$captureContext.abortAndReset();
     }
 }

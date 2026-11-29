@@ -78,4 +78,42 @@ class GpuFreeListAllocatorTest {
         }
         assertTrue(pool.isEmpty());
     }
+
+    @Test
+    void growCapacityPreservesExistingFreeSlotsAndMaintainsExactCounts() {
+        GpuFreeListAllocator allocator = new GpuFreeListAllocator(4);
+        int s0 = allocator.allocate();
+        int s1 = allocator.allocate();
+        int s2 = allocator.allocate();
+        int s3 = allocator.allocate();
+        assertEquals(0, s0);
+        assertEquals(1, s1);
+        assertEquals(2, s2);
+        assertEquals(3, s3);
+        assertTrue(allocator.isExhausted());
+
+        // Free one existing slot before growing
+        allocator.free(1);
+        assertEquals(3, allocator.allocatedCount());
+        assertEquals(1, allocator.freeCount());
+
+        allocator.growCapacity(8);
+        assertEquals(8, allocator.capacity());
+        assertEquals(3, allocator.allocatedCount());
+        assertEquals(5, allocator.freeCount());
+        assertTrue(allocator.isAllocated(0));
+        assertFalse(allocator.isAllocated(1));
+        assertTrue(allocator.isAllocated(2));
+        assertTrue(allocator.isAllocated(3));
+
+        // Previously freed slot remains at top of stack, followed by new slots 4..7
+        assertEquals(1, allocator.allocate());
+        assertEquals(4, allocator.allocate());
+        assertEquals(5, allocator.allocate());
+        assertEquals(6, allocator.allocate());
+        assertEquals(7, allocator.allocate());
+        assertEquals(8, allocator.allocatedCount());
+        assertEquals(0, allocator.freeCount());
+        assertEquals(GpuFreeListAllocator.INVALID_INDEX, allocator.allocate());
+    }
 }

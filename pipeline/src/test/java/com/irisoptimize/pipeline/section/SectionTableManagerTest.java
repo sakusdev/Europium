@@ -5,6 +5,11 @@ import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class SectionTableManagerTest {
@@ -188,5 +193,76 @@ class SectionTableManagerTest {
         assertEquals(130, state.camBlockX());
         assertEquals(0.5f, state.camFracX(), 0.0f);
         assertEquals(2.25f, state.camDeltaToPrevX(), 1e-6f);
+    }
+
+    @Test
+    void supportsMultipleNegativeCoordinateSectionsAcrossOctantsWithoutCollisions() {
+        try (SectionTableManager mgr = new SectionTableManager()) {
+            int light = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+            int[][] coords = {
+                {-1, -1, -1},
+                {-21, -4, -3},
+                {-64, -4, -64},
+                {-65, -4, -64},
+                {63, 3, -1},
+                {-1, 5, 17},
+                {-127, 0, -127}
+            };
+            Set<Integer> ids = new HashSet<>();
+            for (int[] c : coords) {
+                int id = mgr.loadSection(c[0], c[1], c[2], light);
+                assertTrue(id > 0);
+                assertTrue(ids.add(id), "Duplicate sectionId for (" + c[0] + "," + c[1] + "," + c[2] + ")");
+                assertEquals(c[0] << 4, mgr.originBlockX(id));
+                assertEquals(c[1] << 4, mgr.originBlockY(id));
+                assertEquals(c[2] << 4, mgr.originBlockZ(id));
+            }
+            for (int[] c : coords) {
+                int lookedUp = mgr.getSectionId(c[0], c[1], c[2]);
+                assertTrue(lookedUp > 0);
+                assertEquals(c[0] << 4, mgr.originBlockX(lookedUp));
+                assertEquals(c[1] << 4, mgr.originBlockY(lookedUp));
+                assertEquals(c[2] << 4, mgr.originBlockZ(lookedUp));
+            }
+            assertEquals(coords.length, mgr.loadedSectionCount());
+        }
+    }
+
+    @Test
+    void invokesEvictionListenerBeforeUnloadOnRingGridWrapCollision() {
+        try (SectionTableManager mgr = new SectionTableManager(16, 4, 4, 4)) {
+            int light = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+            List<Integer> evictedWhileStillLoaded = new ArrayList<>();
+            mgr.setEvictionListener(evictedId -> {
+                assertTrue(mgr.isSectionLoaded(evictedId), "Listener must run BEFORE unloadSectionById");
+                evictedWhileStillLoaded.add(evictedId);
+            });
+
+            int firstId = mgr.loadSection(-3, -2, -1, light);
+            // Same 4x4x4 ring cell: (-3 + 4 = 1, -2, -1)
+            int secondId = mgr.loadSection(1, -2, -1, light);
+            assertEquals(List.of(firstId), evictedWhileStillLoaded);
+            assertEquals(SectionTableManager.UNLOADED_SECTION_ID, mgr.getSectionId(-3, -2, -1));
+            assertEquals(secondId, mgr.getSectionId(1, -2, -1));
+            assertEquals(1, mgr.loadedSectionCount());
+        }
+    }
+
+    @Test
+    void dynamicallyGrowsMaxSectionsWhenIdPoolIsExhausted() {
+        try (SectionTableManager mgr = new SectionTableManager(4, 64, 16, 64)) {
+            int light = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+            Set<Integer> ids = new HashSet<>();
+            for (int i = 0; i < 20; i++) {
+                int id = mgr.loadSection(i, 0, -i, light);
+                assertTrue(ids.add(id));
+                assertEquals(i << 4, mgr.originBlockX(id));
+                assertEquals((-i) << 4, mgr.originBlockZ(id));
+            }
+            assertTrue(mgr.maxSections() >= 20);
+            assertEquals(20, mgr.loadedSectionCount());
+            assertEquals(20, mgr.dirtyCount());
+            assertEquals((long) (mgr.maxSections() + 1) * SectionInfoLayout.SIZE_BYTES, mgr.sectionInfoBufferBytes());
+        }
     }
 }

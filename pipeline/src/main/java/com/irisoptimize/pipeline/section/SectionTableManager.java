@@ -9,6 +9,7 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.IntConsumer;
 
 /**
  * C5 Integer Section-Origin {@code SectionTableBuffer} manager (SPEC C3 + C5 + §7.1).
@@ -23,11 +24,11 @@ import java.util.Objects;
 public final class SectionTableManager implements AutoCloseable {
     public static final int UNLOADED_SECTION_ID = 0;
     public static final int MAX_SECTION_ID = 0xFFFFF; // 20-bit max (1,048,575)
-    public static final int DEFAULT_MAX_SECTIONS = 16_384;
-    public static final int DEFAULT_GRID_SIZE_XZ = 64;
-    public static final int DEFAULT_GRID_SIZE_Y = 32;
+    public static final int DEFAULT_MAX_SECTIONS = 32_768;
+    public static final int DEFAULT_GRID_SIZE_XZ = 128;
+    public static final int DEFAULT_GRID_SIZE_Y = 64;
 
-    private final int maxSections;
+    private int maxSections;
     private final int gridSizeX;
     private final int gridSizeY;
     private final int gridSizeZ;
@@ -38,19 +39,20 @@ public final class SectionTableManager implements AutoCloseable {
     private final int shiftZ;
 
     private final GpuFreeListAllocator idAllocator;
-    private final long sectionInfoBasePtr;
-    private final long sectionInfoBufferBytes;
+    private long sectionInfoBasePtr;
+    private long sectionInfoBufferBytes;
 
     private final int[] gridSectionIds;
     private final int[] gridSecX;
     private final int[] gridSecY;
     private final int[] gridSecZ;
 
-    private final int[] sectionToGridCell;
-    private final int[] dirtySectionIds;
-    private final boolean[] dirtySectionFlags;
+    private int[] sectionToGridCell;
+    private int[] dirtySectionIds;
+    private boolean[] dirtySectionFlags;
     private int dirtySectionCount;
 
+    private IntConsumer evictionListener;
     private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
     private boolean closed;
 
@@ -98,6 +100,10 @@ public final class SectionTableManager implements AutoCloseable {
         this.dirtySectionFlags = new boolean[maxSections + 1];
     }
 
+    public void setEvictionListener(IntConsumer listener) {
+        this.evictionListener = listener;
+    }
+
     /**
      * Loads or updates a 16x16x16 section at section coordinates {@code (secX, secY, secZ)}.
      *
@@ -116,13 +122,20 @@ public final class SectionTableManager implements AutoCloseable {
                 }
                 return existingId;
             }
-            // Ring-grid wrap collision: evict the displaced distant section before reusing the cell.
+            // Ring-grid wrap collision: notify listener to reclaim geometry BEFORE evicting section ID.
+            if (evictionListener != null) {
+                evictionListener.accept(existingId);
+            }
             unloadSectionById(existingId);
         }
 
         int slot = idAllocator.allocate();
         if (slot == GpuFreeListAllocator.INVALID_INDEX) {
-            throw new IllegalStateException("SectionTableManager exhausted all " + maxSections + " section IDs");
+            growCapacity();
+            slot = idAllocator.allocate();
+            if (slot == GpuFreeListAllocator.INVALID_INDEX) {
+                throw new IllegalStateException("SectionTableManager exhausted all " + maxSections + " section IDs");
+            }
         }
         int sectionId = slot + 1;
         gridSectionIds[cell] = sectionId;
@@ -306,6 +319,32 @@ public final class SectionTableManager implements AutoCloseable {
 
     public int gridSizeZ() {
         return gridSizeZ;
+    }
+
+    private void growCapacity() {
+        if (maxSections >= MAX_SECTION_ID) {
+            throw new IllegalStateException("SectionTableManager exhausted all " + MAX_SECTION_ID + " section IDs");
+        }
+        int oldMax = maxSections;
+        int newMax = (int) Math.min((long) MAX_SECTION_ID, (long) oldMax * 2L);
+        long oldBytes = (long) (oldMax + 1) * SectionInfoLayout.SIZE_BYTES;
+        long newBytes = (long) (newMax + 1) * SectionInfoLayout.SIZE_BYTES;
+        long newPtr = MemoryUtil.nmemRealloc(sectionInfoBasePtr, newBytes);
+        if (newPtr == 0L) {
+            throw new OutOfMemoryError("Failed to grow off-heap SectionInfo mirror buffer to " + newBytes + " bytes");
+        }
+        MemoryUtil.memSet(newPtr + oldBytes, 0, newBytes - oldBytes);
+        this.sectionInfoBasePtr = newPtr;
+        this.sectionInfoBufferBytes = newBytes;
+
+        int[] nextSectionToGridCell = Arrays.copyOf(sectionToGridCell, newMax + 1);
+        Arrays.fill(nextSectionToGridCell, oldMax + 1, newMax + 1, -1);
+        this.sectionToGridCell = nextSectionToGridCell;
+
+        this.dirtySectionIds = Arrays.copyOf(dirtySectionIds, newMax + 1);
+        this.dirtySectionFlags = Arrays.copyOf(dirtySectionFlags, newMax + 1);
+        this.idAllocator.growCapacity(newMax);
+        this.maxSections = newMax;
     }
 
     private void markSectionDirty(int sectionId) {

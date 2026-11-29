@@ -169,6 +169,20 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
             return cursorInSlot;
         }
 
+        public long remainingBytesInCurrentFrame(int align) {
+            if (align <= 0 || (align & (align - 1)) != 0) {
+                throw new IllegalArgumentException("align must be a power of 2, got " + align);
+            }
+            if (!frameActive) {
+                return slotCapacityBytes;
+            }
+            if (flushedThisFrame) {
+                return 0L;
+            }
+            long alignedRel = alignUp(cursorInSlot, align);
+            return Math.max(0L, slotCapacityBytes - alignedRel);
+        }
+
         public boolean isFlushedThisFrame() {
             return flushedThisFrame;
         }
@@ -354,6 +368,10 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
         return sliceMath.writtenBytesInCurrentFrame();
     }
 
+    public long remainingBytesInCurrentFrame(int align) {
+        return sliceMath.remainingBytesInCurrentFrame(align);
+    }
+
     public int flushCountInCurrentFrame() {
         return sliceMath.flushCountThisFrame();
     }
@@ -368,6 +386,15 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
 
     public long lastFlushLength() {
         return sliceMath.lastFlushLength();
+    }
+
+    /**
+     * Waits for and deletes every non-zero GPU fence across all ring slots {@code 0 .. framesInFlight - 1}.
+     */
+    public void waitForAllFences() {
+        for (int i = 0; i < fences.length; i++) {
+            waitAndDeleteFence(i);
+        }
     }
 
     private void waitAndDeleteFence(int slot) {
@@ -411,16 +438,20 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
-            for (int i = 0; i < fences.length; i++) {
-                if (fences[i] != 0L) {
-                    GL32C.glDeleteSync(fences[i]);
-                    fences[i] = 0L;
+            try {
+                waitForAllFences();
+            } finally {
+                for (int i = 0; i < fences.length; i++) {
+                    if (fences[i] != 0L) {
+                        GL32C.glDeleteSync(fences[i]);
+                        fences[i] = 0L;
+                    }
                 }
-            }
-            Arrays.fill(fences, 0L);
-            if (!buffer.isClosed()) {
-                GL45C.glUnmapNamedBuffer(buffer.id());
-                buffer.close();
+                Arrays.fill(fences, 0L);
+                if (!buffer.isClosed()) {
+                    GL45C.glUnmapNamedBuffer(buffer.id());
+                    buffer.close();
+                }
             }
         }
     }

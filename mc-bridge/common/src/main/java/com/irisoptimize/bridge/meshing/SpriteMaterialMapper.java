@@ -1,9 +1,13 @@
 package com.irisoptimize.bridge.meshing;
 
+import com.irisoptimize.bridge.IrisOptimizeConstants;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -18,7 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@code common_structs.glsl} ({@code R=[23..16], G=[15..8], B=[7..0]}).
  */
 public final class SpriteMaterialMapper {
-    public static final int DEFAULT_CAPACITY = 16_384;
+    private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
+    public static final int DEFAULT_CAPACITY = MaterialAtlasRegistry.MAX_MATERIALS;
     public static final int MAX_CAPACITY = MaterialAtlasRegistry.MAX_MATERIALS;
     public static final int DEFAULT_TINT_WHITE = MaterialAtlasRegistry.DEFAULT_TINT_WHITE;
 
@@ -68,6 +73,7 @@ public final class SpriteMaterialMapper {
     private final ConcurrentHashMap<MaterialKey, Integer> keyToId = new ConcurrentHashMap<>();
     private final Entry[] entries;
     private final AtomicInteger count = new AtomicInteger(0);
+    private final AtomicBoolean capacityExhaustedLogged = new AtomicBoolean(false);
     private final Object writeLock = new Object();
 
     public SpriteMaterialMapper() {
@@ -109,7 +115,20 @@ public final class SpriteMaterialMapper {
             }
             int id = count.get();
             if (id >= capacity) {
-                throw new IllegalStateException("SpriteMaterialMapper exhausted capacity " + capacity);
+                if (capacityExhaustedLogged.compareAndSet(false, true)) {
+                    LOGGER.warn(
+                        "SpriteMaterialMapper reached capacity {}; falling back to untinted/default material",
+                        capacity
+                    );
+                }
+                if (tintPacked != DEFAULT_TINT_WHITE) {
+                    MaterialKey untintedKey = MaterialKey.of(uMin, vMin, uSpan, vSpan, alphaCutoff, DEFAULT_TINT_WHITE);
+                    Integer untintedId = keyToId.get(untintedKey);
+                    if (untintedId != null) {
+                        return untintedId;
+                    }
+                }
+                return 0;
             }
             entries[id] = new Entry(id, uMin, vMin, uSpan, vSpan, alphaCutoff, tintPacked);
             count.lazySet(id + 1);

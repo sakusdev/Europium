@@ -1,5 +1,7 @@
 package com.irisoptimize.pipeline.mvp;
 
+import com.irisoptimize.coregl.alloc.GpuFreeListAllocator;
+import com.irisoptimize.coregl.alloc.RangeFreeListAllocator;
 import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
 import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
@@ -42,6 +44,7 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -55,6 +58,12 @@ import java.util.Set;
  * wrapped inside {@link VanillaGlStateGuard} {@code try/finally} with zero per-frame heap allocations.
  */
 public final class MvpRenderPipeline implements AutoCloseable {
+    public static final long MAX_SSBO_BYTES = 128L * 1024L * 1024L;
+
+    public interface ResizeListener {
+        void onBufferResized(String bufferName, long oldBytes, long newBytes);
+    }
+
     public static final String RES_VBUFFER = "vbuffer";
     public static final String RES_DEPTH = "depth";
     public static final String RES_VBUFFER_FBO = "vbuffer_fbo";
@@ -97,8 +106,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final GlStateTracker tracker = new GlStateTracker();
     private final VanillaGlStateGuard stateGuard = new VanillaGlStateGuard();
     private final GlVertexArray emptyVao = new GlVertexArray();
-    private final ExplicitFlushRingBuffer stagingRing;
-    private final StagingDmaTransfer dmaTransfer;
+    private ExplicitFlushRingBuffer stagingRing;
+    private StagingDmaTransfer dmaTransfer;
     private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
     private final GlTimestampProfiler profiler;
 
@@ -107,29 +116,40 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final CameraRelativeFrameState frameState = new CameraRelativeFrameState();
 
     private final GlBuffer frameUboBuffer = new GlBuffer();
-    private final GlBuffer sectionTableBuffer = new GlBuffer();
-    private final GlBuffer axisQuadBuffer = new GlBuffer();
-    private final GlBuffer subVoxelQuadBuffer = new GlBuffer();
-    private final GlBuffer clusterMetaBuffer = new GlBuffer();
-    private final GlBuffer visibleClusterBuffer = new GlBuffer();
-    private final GlBuffer compactedPrimBuffer = new GlBuffer();
-    private final GlBuffer materialTableBuffer = new GlBuffer();
+    private GlBuffer sectionTableBuffer = new GlBuffer();
+    private GlBuffer axisQuadBuffer = new GlBuffer();
+    private GlBuffer subVoxelQuadBuffer = new GlBuffer();
+    private GlBuffer clusterMetaBuffer = new GlBuffer();
+    private GlBuffer visibleClusterBuffer = new GlBuffer();
+    private GlBuffer compactedPrimBuffer = new GlBuffer();
+    private GlBuffer materialTableBuffer = new GlBuffer();
 
-    private final long axisQuadMirrorPtr;
-    private final long subVoxelQuadMirrorPtr;
-    private final long clusterMetaMirrorPtr;
-    private final long visibleClusterMirrorPtr;
-    private final long compactedPrimMirrorPtr;
+    private long axisQuadMirrorPtr;
+    private long subVoxelQuadMirrorPtr;
+    private long clusterMetaMirrorPtr;
+    private long visibleClusterMirrorPtr;
+    private long compactedPrimMirrorPtr;
 
-    private final int[] clusterSectionIds;
-    private final int[] clusterLayerKinds;
-    private final int[] clusterPrimCounts;
-    private final boolean[] clusterCutoutFlags;
-    private final boolean[] clusterActiveFlags;
-    private final int[] clusterVisibleIds;
-    private int clusterCount;
-    private int axisQuadCount;
-    private int subVoxelQuadCount;
+    private int axisQuadCapacity;
+    private int subVoxelQuadCapacity;
+    private int clusterCapacity;
+    private int compactedPrimCapacity;
+
+    private final RangeFreeListAllocator axisQuadAllocator;
+    private final RangeFreeListAllocator subVoxelQuadAllocator;
+    private final GpuFreeListAllocator clusterSlotAllocator;
+
+    private int[] clusterSectionIds;
+    private int[] clusterLayerKinds;
+    private int[] clusterPrimOffsets;
+    private int[] clusterPrimCounts;
+    private boolean[] clusterCutoutFlags;
+    private boolean[] clusterActiveFlags;
+    private int[] clusterVisibleIds;
+    private int clusterHighWaterMark;
+
+    private ResizeListener resizeListener;
+    private int bufferResizeCount;
 
     private int dirtyAxisQuadStart = Integer.MAX_VALUE;
     private int dirtyAxisQuadEnd;
@@ -188,31 +208,44 @@ public final class MvpRenderPipeline implements AutoCloseable {
             SectionTableManager.DEFAULT_GRID_SIZE_Y,
             SectionTableManager.DEFAULT_GRID_SIZE_XZ
         );
+        this.sectionTable.setEvictionListener(this::removeSectionGeometry);
         this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
 
-        int maxCompactedPrims = Math.multiplyExact(config.maxClusters(), VBufferWord.MAX_LOCAL_PRIMS);
+        this.axisQuadCapacity = config.maxAxisQuads();
+        this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
+        this.clusterCapacity = config.maxClusters();
+        int maxCompactedCap = (int) (MAX_SSBO_BYTES / 4L);
+        this.compactedPrimCapacity = (int) Math.min(
+            (long) maxCompactedCap,
+            Math.max(16L, (long) config.maxClusters() * VBufferWord.MAX_LOCAL_PRIMS)
+        );
+
+        this.axisQuadAllocator = new RangeFreeListAllocator(this.axisQuadCapacity);
+        this.subVoxelQuadAllocator = new RangeFreeListAllocator(this.subVoxelQuadCapacity);
+        this.clusterSlotAllocator = new GpuFreeListAllocator(this.clusterCapacity);
 
         this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
         this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
-        this.axisQuadBuffer.allocateImmutable((long) config.maxAxisQuads() * PackedAxisQuadLayout.SIZE_BYTES, 0);
-        this.subVoxelQuadBuffer.allocateImmutable((long) config.maxSubVoxelQuads() * SubVoxelQuadLayout.SIZE_BYTES, 0);
-        this.clusterMetaBuffer.allocateImmutable((long) config.maxClusters() * ClusterMetaLayout.SIZE_BYTES, 0);
-        this.visibleClusterBuffer.allocateImmutable((long) config.maxClusters() * 4L, 0);
-        this.compactedPrimBuffer.allocateImmutable((long) maxCompactedPrims * 4L, 0);
+        this.axisQuadBuffer.allocateImmutable((long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES, 0);
+        this.subVoxelQuadBuffer.allocateImmutable((long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES, 0);
+        this.clusterMetaBuffer.allocateImmutable((long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES, 0);
+        this.visibleClusterBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+        this.compactedPrimBuffer.allocateImmutable((long) compactedPrimCapacity * 4L, 0);
         this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
 
-        this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(config.maxAxisQuads(), PackedAxisQuadLayout.SIZE_BYTES);
-        this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(config.maxSubVoxelQuads(), SubVoxelQuadLayout.SIZE_BYTES);
-        this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(config.maxClusters(), ClusterMetaLayout.SIZE_BYTES);
-        this.visibleClusterMirrorPtr = MemoryUtil.nmemCalloc(config.maxClusters(), 4L);
-        this.compactedPrimMirrorPtr = MemoryUtil.nmemCalloc(maxCompactedPrims, 4L);
+        this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
+        this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
+        this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, ClusterMetaLayout.SIZE_BYTES);
+        this.visibleClusterMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, 4L);
+        this.compactedPrimMirrorPtr = MemoryUtil.nmemCalloc(compactedPrimCapacity, 4L);
 
-        this.clusterSectionIds = new int[config.maxClusters()];
-        this.clusterLayerKinds = new int[config.maxClusters()];
-        this.clusterPrimCounts = new int[config.maxClusters()];
-        this.clusterCutoutFlags = new boolean[config.maxClusters()];
-        this.clusterActiveFlags = new boolean[config.maxClusters()];
-        this.clusterVisibleIds = new int[config.maxClusters()];
+        this.clusterSectionIds = new int[clusterCapacity];
+        this.clusterLayerKinds = new int[clusterCapacity];
+        this.clusterPrimOffsets = new int[clusterCapacity];
+        this.clusterPrimCounts = new int[clusterCapacity];
+        this.clusterCutoutFlags = new boolean[clusterCapacity];
+        this.clusterActiveFlags = new boolean[clusterCapacity];
+        this.clusterVisibleIds = new int[clusterCapacity];
 
         clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
         clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
@@ -251,8 +284,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         rebuildGraphForResolution(initialWidth, initialHeight);
     }
 
+    public void setResizeListener(ResizeListener listener) {
+        this.resizeListener = listener;
+    }
+
     /**
-     * Appends Layer 1a {@code PackedAxisQuad} primitives for {@code sectionId} from off-heap memory.
+     * Uploads Layer 1a {@code PackedAxisQuad} primitives for {@code sectionId} from off-heap memory.
      */
     public void uploadAxisQuads(int sectionId, long quadsPtr, int quadCount, boolean cutout) {
         ensureOpen();
@@ -265,23 +302,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (!sectionTable.isSectionLoaded(sectionId)) {
             throw new IllegalStateException("Section ID " + sectionId + " is not loaded");
         }
-        if (axisQuadCount + quadCount > config.maxAxisQuads()) {
-            throw new IllegalStateException("AxisQuadBuffer capacity exceeded");
+
+        int baseQuadOffset = axisQuadAllocator.allocate(quadCount);
+        if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
+            growAxisQuadBuffer(quadCount);
+            baseQuadOffset = axisQuadAllocator.allocate(quadCount);
+            if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
+                throw new IllegalStateException("AxisQuadBuffer allocation failed after resize for " + quadCount + " quads");
+            }
         }
 
-        int baseQuadOffset = axisQuadCount;
         long byteOffset = (long) baseQuadOffset * PackedAxisQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * PackedAxisQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, axisQuadMirrorPtr + byteOffset, byteLength);
-        axisQuadCount += quadCount;
         dirtyAxisQuadStart = Math.min(dirtyAxisQuadStart, baseQuadOffset);
-        dirtyAxisQuadEnd = Math.max(dirtyAxisQuadEnd, axisQuadCount);
+        dirtyAxisQuadEnd = Math.max(dirtyAxisQuadEnd, baseQuadOffset + quadCount);
 
-        appendClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout);
+        allocateClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout);
     }
 
     /**
-     * Appends Layer 1b {@code SubVoxelQuad} primitives for {@code sectionId} from off-heap memory.
+     * Uploads Layer 1b {@code SubVoxelQuad} primitives for {@code sectionId} from off-heap memory.
      */
     public void uploadSubVoxelQuads(int sectionId, long quadsPtr, int quadCount, boolean cutout) {
         ensureOpen();
@@ -294,32 +335,48 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (!sectionTable.isSectionLoaded(sectionId)) {
             throw new IllegalStateException("Section ID " + sectionId + " is not loaded");
         }
-        if (subVoxelQuadCount + quadCount > config.maxSubVoxelQuads()) {
-            throw new IllegalStateException("SubVoxelQuadBuffer capacity exceeded");
+
+        int baseQuadOffset = subVoxelQuadAllocator.allocate(quadCount);
+        if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
+            growSubVoxelQuadBuffer(quadCount);
+            baseQuadOffset = subVoxelQuadAllocator.allocate(quadCount);
+            if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
+                throw new IllegalStateException("SubVoxelQuadBuffer allocation failed after resize for " + quadCount + " quads");
+            }
         }
 
-        int baseQuadOffset = subVoxelQuadCount;
         long byteOffset = (long) baseQuadOffset * SubVoxelQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * SubVoxelQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, subVoxelQuadMirrorPtr + byteOffset, byteLength);
-        subVoxelQuadCount += quadCount;
         dirtySubVoxelQuadStart = Math.min(dirtySubVoxelQuadStart, baseQuadOffset);
-        dirtySubVoxelQuadEnd = Math.max(dirtySubVoxelQuadEnd, subVoxelQuadCount);
+        dirtySubVoxelQuadEnd = Math.max(dirtySubVoxelQuadEnd, baseQuadOffset + quadCount);
 
-        appendClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout);
+        allocateClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout);
     }
 
     /**
-     * Deactivates all uploaded clusters belonging to {@code sectionId} and marks the compacted draw list dirty.
+     * Deactivates all uploaded clusters belonging to {@code sectionId}, reclaims their GPU
+     * geometry & cluster slots, and marks the compacted draw list dirty.
      */
     public void removeSectionGeometry(int sectionId) {
         ensureOpen();
         boolean changed = false;
-        for (int i = 0; i < clusterCount; i++) {
+        for (int i = 0; i < clusterHighWaterMark; i++) {
             if (clusterActiveFlags[i] && clusterSectionIds[i] == sectionId) {
                 clusterActiveFlags[i] = false;
+                int primOffset = clusterPrimOffsets[i];
+                int primCount = clusterPrimCounts[i];
+                if (clusterLayerKinds[i] == LAYER_1A_AXIS) {
+                    axisQuadAllocator.free(primOffset, primCount);
+                } else {
+                    subVoxelQuadAllocator.free(primOffset, primCount);
+                }
+                clusterSlotAllocator.free(i);
                 changed = true;
             }
+        }
+        while (clusterHighWaterMark > 0 && !clusterActiveFlags[clusterHighWaterMark - 1]) {
+            clusterHighWaterMark--;
         }
         if (changed) {
             compactedDirty = true;
@@ -354,6 +411,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.activeWidth = width;
         this.activeHeight = height;
         this.activeBlockAtlasTexId = blockAtlasTexId;
+
+        if (sectionTable.sectionInfoBufferBytes() > sectionTableBuffer.sizeBytes()) {
+            sectionTableBuffer = growGpuBuffer(sectionTableBuffer, sectionTable.sectionInfoBufferBytes(), "sectionTableBuffer");
+        }
+        if (materialRegistry.bufferBytes() > materialTableBuffer.sizeBytes()) {
+            materialTableBuffer = growGpuBuffer(materialTableBuffer, materialRegistry.bufferBytes(), "materialTableBuffer");
+        }
+
+        ensureStagingRingCapacity();
 
         profiler.beginFrame();
         stagingRing.beginFrame();
@@ -512,15 +578,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
     }
 
-    private void appendClusters(int sectionId, int layerKind, int baseQuadOffset, int quadCount, boolean cutout) {
+    private void allocateClusters(int sectionId, int layerKind, int baseQuadOffset, int quadCount, boolean cutout) {
         int remaining = quadCount;
         int cursor = baseQuadOffset;
         while (remaining > 0) {
             int slice = Math.min(remaining, VBufferWord.MAX_LOCAL_PRIMS);
-            if (clusterCount >= config.maxClusters()) {
-                throw new IllegalStateException("ClusterMeta capacity exceeded: " + config.maxClusters());
-            }
-            int clusterIdx = clusterCount++;
+            int clusterIdx = allocateClusterSlot();
             int visIdx = clusterIdx; // Direct 1:1 visible mapping for Phase 1 MVP before Pass 2 culling
 
             long metaAddr = clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES;
@@ -532,6 +595,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             clusterSectionIds[clusterIdx] = sectionId;
             clusterLayerKinds[clusterIdx] = layerKind;
+            clusterPrimOffsets[clusterIdx] = cursor;
             clusterPrimCounts[clusterIdx] = slice;
             clusterCutoutFlags[clusterIdx] = cutout;
             clusterActiveFlags[clusterIdx] = true;
@@ -544,6 +608,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
             remaining -= slice;
         }
         compactedDirty = true;
+    }
+
+    private int allocateClusterSlot() {
+        int slot = clusterSlotAllocator.allocate();
+        if (slot == GpuFreeListAllocator.INVALID_INDEX) {
+            growClusterBuffers();
+            slot = clusterSlotAllocator.allocate();
+            if (slot == GpuFreeListAllocator.INVALID_INDEX) {
+                throw new IllegalStateException("ClusterMeta capacity exceeded after resize: " + clusterCapacity);
+            }
+        }
+        if (slot >= clusterHighWaterMark) {
+            clusterHighWaterMark = slot + 1;
+        }
+        return slot;
     }
 
     private void queueDirtyGeometryUploads() {
@@ -586,12 +665,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
 
         if (compactedDirty) {
-            int totalPrims = rebuildCompactedPrimMirror();
-            if (totalPrims > 0) {
-                stageAndQueue(compactedPrimMirrorPtr, compactedPrimBuffer, 0L, (long) totalPrims * 4L, 4);
+            int totalPrims = countActivePrims();
+            ensureCompactedPrimCapacity(totalPrims);
+            int writtenPrims = rebuildCompactedPrimMirror();
+            if (writtenPrims > 0) {
+                stageAndQueue(compactedPrimMirrorPtr, compactedPrimBuffer, 0L, (long) writtenPrims * 4L, 4);
             }
             compactedDirty = false;
         }
+    }
+
+    private int countActivePrims() {
+        int total = 0;
+        for (int i = 0; i < clusterHighWaterMark; i++) {
+            if (clusterActiveFlags[i]) {
+                total += clusterPrimCounts[i];
+            }
+        }
+        return total;
     }
 
     private int rebuildCompactedPrimMirror() {
@@ -616,7 +707,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private int appendCompactedBucket(int cursor, int targetLayerKind, boolean targetCutout) {
-        for (int i = 0; i < clusterCount; i++) {
+        for (int i = 0; i < clusterHighWaterMark; i++) {
             if (!clusterActiveFlags[i]
                 || clusterLayerKinds[i] != targetLayerKind
                 || clusterCutoutFlags[i] != targetCutout) {
@@ -631,6 +722,158 @@ public final class MvpRenderPipeline implements AutoCloseable {
             }
         }
         return cursor;
+    }
+
+    private void growAxisQuadBuffer(int neededQuads) {
+        long maxCap = MAX_SSBO_BYTES / PackedAxisQuadLayout.SIZE_BYTES;
+        long neededCap = (long) axisQuadCapacity + neededQuads;
+        if (neededCap > maxCap) {
+            throw new IllegalStateException(
+                "AxisQuadBuffer exceeded 128 MB SSBO cap: needed=" + neededCap + ", max=" + maxCap
+            );
+        }
+        int newCap = (int) Math.min(maxCap, Math.max((long) axisQuadCapacity * 2L, neededCap));
+        long oldBytes = (long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES;
+        long newBytes = (long) newCap * PackedAxisQuadLayout.SIZE_BYTES;
+        axisQuadMirrorPtr = reallocAndZeroTail(axisQuadMirrorPtr, oldBytes, newBytes);
+        axisQuadBuffer = growGpuBuffer(axisQuadBuffer, newBytes, "axisQuadBuffer");
+        axisQuadAllocator.growCapacity(newCap);
+        axisQuadCapacity = newCap;
+    }
+
+    private void growSubVoxelQuadBuffer(int neededQuads) {
+        long maxCap = MAX_SSBO_BYTES / SubVoxelQuadLayout.SIZE_BYTES;
+        long neededCap = (long) subVoxelQuadCapacity + neededQuads;
+        if (neededCap > maxCap) {
+            throw new IllegalStateException(
+                "SubVoxelQuadBuffer exceeded 128 MB SSBO cap: needed=" + neededCap + ", max=" + maxCap
+            );
+        }
+        int newCap = (int) Math.min(maxCap, Math.max((long) subVoxelQuadCapacity * 2L, neededCap));
+        long oldBytes = (long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES;
+        long newBytes = (long) newCap * SubVoxelQuadLayout.SIZE_BYTES;
+        subVoxelQuadMirrorPtr = reallocAndZeroTail(subVoxelQuadMirrorPtr, oldBytes, newBytes);
+        subVoxelQuadBuffer = growGpuBuffer(subVoxelQuadBuffer, newBytes, "subVoxelQuadBuffer");
+        subVoxelQuadAllocator.growCapacity(newCap);
+        subVoxelQuadCapacity = newCap;
+    }
+
+    private void growClusterBuffers() {
+        long maxCap = MAX_SSBO_BYTES / ClusterMetaLayout.SIZE_BYTES;
+        if (clusterCapacity >= maxCap) {
+            throw new IllegalStateException("ClusterMetaBuffer exceeded 128 MB SSBO cap: " + clusterCapacity);
+        }
+        int newCap = (int) Math.min(maxCap, (long) clusterCapacity * 2L);
+        long oldMetaBytes = (long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES;
+        long newMetaBytes = (long) newCap * ClusterMetaLayout.SIZE_BYTES;
+        clusterMetaMirrorPtr = reallocAndZeroTail(clusterMetaMirrorPtr, oldMetaBytes, newMetaBytes);
+        clusterMetaBuffer = growGpuBuffer(clusterMetaBuffer, newMetaBytes, "clusterMetaBuffer");
+
+        long oldVisBytes = (long) clusterCapacity * 4L;
+        long newVisBytes = (long) newCap * 4L;
+        visibleClusterMirrorPtr = reallocAndZeroTail(visibleClusterMirrorPtr, oldVisBytes, newVisBytes);
+        visibleClusterBuffer = growGpuBuffer(visibleClusterBuffer, newVisBytes, "visibleClusterBuffer");
+
+        clusterSectionIds = Arrays.copyOf(clusterSectionIds, newCap);
+        clusterLayerKinds = Arrays.copyOf(clusterLayerKinds, newCap);
+        clusterPrimOffsets = Arrays.copyOf(clusterPrimOffsets, newCap);
+        clusterPrimCounts = Arrays.copyOf(clusterPrimCounts, newCap);
+        clusterCutoutFlags = Arrays.copyOf(clusterCutoutFlags, newCap);
+        clusterActiveFlags = Arrays.copyOf(clusterActiveFlags, newCap);
+        clusterVisibleIds = Arrays.copyOf(clusterVisibleIds, newCap);
+
+        clusterSlotAllocator.growCapacity(newCap);
+        clusterCapacity = newCap;
+    }
+
+    private void ensureCompactedPrimCapacity(int requiredPrims) {
+        if (requiredPrims <= compactedPrimCapacity) {
+            return;
+        }
+        int maxPrimsCap = (int) (MAX_SSBO_BYTES / 4L);
+        if (requiredPrims > maxPrimsCap) {
+            throw new IllegalStateException(
+                "CompactedPrimBuffer exceeded 128 MB SSBO cap: requiredPrims=" + requiredPrims
+            );
+        }
+        int newCap = (int) Math.min((long) maxPrimsCap, Math.max((long) compactedPrimCapacity * 2L, (long) requiredPrims));
+        long oldBytes = (long) compactedPrimCapacity * 4L;
+        long newBytes = (long) newCap * 4L;
+        compactedPrimMirrorPtr = reallocAndZeroTail(compactedPrimMirrorPtr, oldBytes, newBytes);
+        compactedPrimBuffer = growGpuBuffer(compactedPrimBuffer, newBytes, "compactedPrimBuffer");
+        compactedPrimCapacity = newCap;
+    }
+
+    private void ensureStagingRingCapacity() {
+        long required = FrameUboLayout.SIZE_BYTES;
+        required += (long) sectionTable.dirtyCount() * SectionInfoLayout.SIZE_BYTES;
+        required += (long) materialRegistry.dirtyCount() * MaterialEntryLayout.SIZE_BYTES;
+        if (dirtyAxisQuadEnd > dirtyAxisQuadStart) {
+            required += (long) (dirtyAxisQuadEnd - dirtyAxisQuadStart) * PackedAxisQuadLayout.SIZE_BYTES;
+        }
+        if (dirtySubVoxelQuadEnd > dirtySubVoxelQuadStart) {
+            required += (long) (dirtySubVoxelQuadEnd - dirtySubVoxelQuadStart) * SubVoxelQuadLayout.SIZE_BYTES;
+        }
+        if (dirtyClusterEnd > dirtyClusterStart) {
+            long dirtyClusters = dirtyClusterEnd - dirtyClusterStart;
+            required += dirtyClusters * ClusterMetaLayout.SIZE_BYTES;
+            required += dirtyClusters * 4L;
+        }
+        if (compactedDirty) {
+            required += (long) countActivePrims() * 4L;
+        }
+        required += 4096L;
+
+        long oldSlotBytes = stagingRing.slotCapacityBytes();
+        if (required > oldSlotBytes) {
+            long newSlotBytes = Math.max(required, oldSlotBytes * 2L);
+            stagingRing.close();
+            stagingRing = new ExplicitFlushRingBuffer(newSlotBytes);
+            dmaTransfer = new StagingDmaTransfer(stagingRing);
+            bufferResizeCount++;
+            if (resizeListener != null) {
+                resizeListener.onBufferResized("stagingRing", oldSlotBytes, newSlotBytes);
+            }
+        }
+    }
+
+    private GlBuffer growGpuBuffer(GlBuffer oldBuf, long newBytes, String bufferName) {
+        if (newBytes > MAX_SSBO_BYTES) {
+            throw new IllegalStateException(
+                bufferName + " requested " + newBytes + " bytes, exceeding 128 MB SSBO cap (" + MAX_SSBO_BYTES + ")"
+            );
+        }
+        long oldBytes = oldBuf.sizeBytes();
+        GlBuffer newBuf = new GlBuffer();
+        boolean ok = false;
+        try {
+            newBuf.allocateImmutable(newBytes, 0);
+            newBuf.copyFrom(oldBuf, 0L, 0L, oldBytes);
+            GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+            ok = true;
+        } finally {
+            if (!ok) {
+                newBuf.close();
+            }
+        }
+        oldBuf.close();
+        tracker.invalidateAll();
+        bufferResizeCount++;
+        if (resizeListener != null) {
+            resizeListener.onBufferResized(bufferName, oldBytes, newBytes);
+        }
+        return newBuf;
+    }
+
+    private static long reallocAndZeroTail(long ptr, long oldBytes, long newBytes) {
+        long newPtr = MemoryUtil.nmemRealloc(ptr, newBytes);
+        if (newPtr == 0L) {
+            throw new OutOfMemoryError("Failed to reallocate off-heap mirror buffer to " + newBytes + " bytes");
+        }
+        if (newBytes > oldBytes) {
+            MemoryUtil.memSet(newPtr + oldBytes, 0, newBytes - oldBytes);
+        }
+        return newPtr;
     }
 
     private void stageAndQueue(long srcPtr, GlBuffer dstBuffer, long dstOffset, long byteLength, int align) {
@@ -751,6 +994,38 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public int cutoutSubVoxelQuadCount() {
         return cutoutSubVoxelCount;
+    }
+
+    public int allocatedAxisQuadCount() {
+        return axisQuadAllocator.allocatedUnits();
+    }
+
+    public int allocatedSubVoxelQuadCount() {
+        return subVoxelQuadAllocator.allocatedUnits();
+    }
+
+    public int allocatedClusterCount() {
+        return clusterSlotAllocator.allocatedCount();
+    }
+
+    public int axisQuadCapacity() {
+        return axisQuadCapacity;
+    }
+
+    public int subVoxelQuadCapacity() {
+        return subVoxelQuadCapacity;
+    }
+
+    public int clusterCapacity() {
+        return clusterCapacity;
+    }
+
+    public long stagingSlotCapacityBytes() {
+        return stagingRing.slotCapacityBytes();
+    }
+
+    public int bufferResizeCount() {
+        return bufferResizeCount;
     }
 
     private static GlslPreprocessor createClasspathPreprocessor() {

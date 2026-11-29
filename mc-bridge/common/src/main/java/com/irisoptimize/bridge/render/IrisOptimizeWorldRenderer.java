@@ -115,61 +115,79 @@ public final class IrisOptimizeWorldRenderer {
             }
             IrisOptSectionPayloadHolder holder = (IrisOptSectionPayloadHolder) (Object) buildOutput;
             SectionMeshPayload payload = holder.irisOpt$getPayload();
-            if (payload == null) {
+            int secX;
+            int secY;
+            int secZ;
+            if (payload != null) {
+                secX = payload.secX();
+                secY = payload.secY();
+                secZ = payload.secZ();
+            } else if (buildOutput.render != null) {
+                secX = buildOutput.render.getChunkX();
+                secY = buildOutput.render.getChunkY();
+                secZ = buildOutput.render.getChunkZ();
+            } else {
                 continue;
             }
             try {
-                int sectionId = active.sectionTable().getSectionId(
-                    payload.secX(),
-                    payload.secY(),
-                    payload.secZ()
-                );
-                if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
-                    sectionId = active.sectionTable().loadSection(
-                        payload.secX(),
-                        payload.secY(),
-                        payload.secZ(),
-                        DEFAULT_LIGHT_ENTRY
-                    );
-                }
-
-                active.removeSectionGeometry(sectionId);
-                if (!payload.isEmpty()) {
-                    payload.patchSectionId(sectionId);
-                    if (payload.axisOpaqueCount() > 0) {
-                        active.uploadAxisQuads(sectionId, payload.axisOpaquePtr(), payload.axisOpaqueCount(), false);
-                    }
-                    if (payload.axisCutoutCount() > 0) {
-                        active.uploadAxisQuads(sectionId, payload.axisCutoutPtr(), payload.axisCutoutCount(), true);
-                    }
-                    if (payload.subVoxelOpaqueCount() > 0) {
-                        active.uploadSubVoxelQuads(
-                            sectionId,
-                            payload.subVoxelOpaquePtr(),
-                            payload.subVoxelOpaqueCount(),
-                            false
-                        );
-                    }
-                    if (payload.subVoxelCutoutCount() > 0) {
-                        active.uploadSubVoxelQuads(
-                            sectionId,
-                            payload.subVoxelCutoutPtr(),
-                            payload.subVoxelCutoutCount(),
-                            true
-                        );
-                    }
-                }
+                applySectionPayload(active, secX, secY, secZ, payload);
             } catch (RuntimeException ex) {
                 LOGGER.warn(
                     "Skipping section ({}, {}, {}) upload due to pipeline capacity/state error: {}",
-                    payload.secX(),
-                    payload.secY(),
-                    payload.secZ(),
+                    secX,
+                    secY,
+                    secZ,
                     ex.getMessage()
                 );
             } finally {
                 holder.irisOpt$clearAndClosePayload();
             }
+        }
+    }
+
+    public void applySectionPayload(
+        MvpRenderPipeline active,
+        int secX,
+        int secY,
+        int secZ,
+        SectionMeshPayload payload
+    ) {
+        if (payload == null || payload.isEmpty()) {
+            int existingId = active.sectionTable().getSectionId(secX, secY, secZ);
+            if (existingId != SectionTableManager.UNLOADED_SECTION_ID) {
+                active.removeSectionGeometry(existingId);
+            }
+            return;
+        }
+
+        int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+        if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
+            sectionId = active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
+        }
+
+        active.removeSectionGeometry(sectionId);
+        payload.patchSectionId(sectionId);
+        if (payload.axisOpaqueCount() > 0) {
+            active.uploadAxisQuads(sectionId, payload.axisOpaquePtr(), payload.axisOpaqueCount(), false);
+        }
+        if (payload.axisCutoutCount() > 0) {
+            active.uploadAxisQuads(sectionId, payload.axisCutoutPtr(), payload.axisCutoutCount(), true);
+        }
+        if (payload.subVoxelOpaqueCount() > 0) {
+            active.uploadSubVoxelQuads(
+                sectionId,
+                payload.subVoxelOpaquePtr(),
+                payload.subVoxelOpaqueCount(),
+                false
+            );
+        }
+        if (payload.subVoxelCutoutCount() > 0) {
+            active.uploadSubVoxelQuads(
+                sectionId,
+                payload.subVoxelCutoutPtr(),
+                payload.subVoxelCutoutCount(),
+                true
+            );
         }
     }
 
@@ -440,6 +458,9 @@ public final class IrisOptimizeWorldRenderer {
                 false
             );
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
+            this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
+                LOGGER.info("Resized GPU buffer {} ({} -> {} bytes)", bufferName, oldBytes, newBytes)
+            );
             this.syncedMaterialCount = materialMapper.syncToRegistry(this.pipeline.materialRegistry(), 0);
             resetFrameTracking();
             LOGGER.info(
