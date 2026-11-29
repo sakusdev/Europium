@@ -1,34 +1,33 @@
-# Gradle
+# Gradle / Build
 .gradle/
 build/
-!gradle/wrapper/gradle-wrapper.jar
-!gradle/wrapper/gradle-wrapper.properties
-
-# Build artifacts
+**/build/
+out/
 *.jar
 !gradle/wrapper/gradle-wrapper.jar
 
-# Minecraft / ModDev / Loom runtime
+# Minecraft / Loom / ModDevGradle runtime
 run/
-run-*/
+**/run/
 .loom/
-.lwjgl/
-logs/
+**/.loom/
+hs_err_pid*.log
+replay_pid*.log
+*.jfr
 
-# IDE / Editor
+# IDE
 .idea/
 *.iml
 *.ipr
 *.iws
 .vscode/
+.settings/
 .classpath
 .project
-.settings/
-bin/
-out/
+.factorypath
 
-# Logs & OS
-*.log
+# OS / Temp
 .DS_Store
 Thumbs.db
-Desktop.ini
+*.tmp
+*.log
