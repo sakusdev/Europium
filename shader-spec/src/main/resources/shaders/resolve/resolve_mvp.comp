@@ -1,13 +1,12 @@
 #version 460 core
 #include "include/fp16_types.glsl"
 #include "include/common_structs.glsl"
-#include "include/lighting_common.glsl"
 
 // Single-Source Compute Visibility Resolve (SPEC §4.2, §4.3, C4, C5, §7.2 Pass 6a/6b)
 // Supports:
 //   - Default: full-screen resolve supporting both array-backed buckets (u_Bucket0..4) and u_BlockAtlas
 //   - #define USE_TILE_LIST: indirect tile-list resolve from TileListBuffer (SSBO binding=6)
-//   - #define SINGLE_BUCKET_ID <0..4>: Pass 6a single-bucket specialization (6 tex/img units <= 16, zero switch)
+//   - #define SINGLE_BUCKET_ID <0..4>: Pass 6a single-bucket specialization (7 tex/img units <= 16, zero switch)
 // Strict C4 compliance: NO sampler arrays declared anywhere; separate named samplers + switch(bucketID) literals.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -27,6 +26,7 @@ layout(binding = 7) uniform sampler2DArray u_Bucket2;
 layout(binding = 8) uniform sampler2DArray u_Bucket3;
 layout(binding = 9) uniform sampler2DArray u_Bucket4;
 #endif
+layout(binding = 10) uniform usampler3D u_SectionGrid;
 
 layout(std430, binding = 0) readonly buffer SectionTableBuffer {
     SectionInfo b_Sections[];
@@ -58,11 +58,20 @@ layout(std430, binding = 6) readonly buffer TileListBuffer {
 };
 #endif
 
+layout(std430, binding = 7) readonly buffer SparseLightPoolBuffer {
+    uint b_LightPages[];
+};
+
 // .xy = ring origin XZ, .z = gridBlocksXZ (<= 0 disables Biome2D lookup), .w = unused
 layout(location = 0) uniform vec4 u_BiomeRingParams;
 #ifdef USE_TILE_LIST
 layout(location = 1) uniform uint u_TileListOffset;
 #endif
+// .xyz = SectionGrid wrap mask (size - 1), .w != 0 enables SparseLightPool sampling
+layout(location = 2) uniform ivec4 u_SectionGridMask;
+
+#define IRIS_ENABLE_SPARSE_LIGHT_SAMPLING 1
+#include "include/lighting_common.glsl"
 
 void getBucketDimensions(uint bucketID, out vec2 texSize, out int levels) {
 #ifdef SINGLE_BUCKET_ID
@@ -276,17 +285,20 @@ void main() {
     bool isCutout;
     bool noShade;
     bool emissive;
-    vec2 light01;
+    uint sectionID;
+    SectionInfo sec;
+    vec3 localHit;
+    vec2 fallbackLight01;
     uint tintType;
     vec2 worldXZ;
 
     if (layerID == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIdx];
         materialID = q.materialAndUV & 0xFFFFu;
-        uint sectionID = q.sectionAndMeta & 0xFFFFFu;
-        SectionInfo sec = b_Sections[sectionID];
+        sectionID = q.sectionAndMeta & 0xFFFFFu;
+        sec = b_Sections[sectionID];
         vec3 secOriginRel = vec3(sec.origin - u_Frame.camBlock) - u_Frame.camFrac;
-        vec3 localHit = camRelHit - secOriginRel;
+        localHit = camRelHit - secOriginRel;
         worldXZ = vec2(sec.origin.xz) + localHit.xz;
 
         vec3 origin;
@@ -303,14 +315,14 @@ void main() {
         tintType = (q.posAndSize >> 29u) & 3u;
         noShade = false;
         emissive = false;
-        light01 = decodeAxisQuadLight(q.sectionAndMeta, sec.lightEntry);
+        fallbackLight01 = decodeAxisQuadLight(q.sectionAndMeta, sec.lightEntry);
     } else {
         SubVoxelQuad q = b_SubVoxelQuads[primIdx];
         materialID = decodeSubVoxelMaterialID(q);
-        uint sectionID = decodeSubVoxelSectionID(q);
-        SectionInfo sec = b_Sections[sectionID];
+        sectionID = decodeSubVoxelSectionID(q);
+        sec = b_Sections[sectionID];
         vec3 secOriginRel = vec3(sec.origin - u_Frame.camBlock) - u_Frame.camFrac;
-        vec3 localHit = camRelHit - secOriginRel;
+        localHit = camRelHit - secOriginRel;
         worldXZ = vec2(sec.origin.xz) + localHit.xz;
 
         vec3 p0 = decodeSubVoxelP0(q);
@@ -340,7 +352,7 @@ void main() {
         isCutout = (subFlags & 1u) != 0u;
         emissive = (subFlags & 4u) != 0u;
         noShade = (subFlags & 8u) != 0u;
-        light01 = decodeSubVoxelQuadLight(q.w6, q.w7, sec.lightEntry);
+        fallbackLight01 = decodeSubVoxelQuadLight(q.w6, q.w7, sec.lightEntry);
     }
 
     MaterialEntry mat = b_Materials[materialID];
@@ -351,6 +363,10 @@ void main() {
     if (isCutout && dot(normal, -camRelHit) < 0.0) {
         normal = -normal;
     }
+
+    vec2 light01 = emissive
+        ? vec2(1.0)
+        : sampleSparseVoxelLight(sectionID, sec, localHit, normal, fallbackLight01);
 
     // Zero-transfer .mcmeta animation calculation (SPEC §4.2)
     uint frameCount = max(mat.frameCount, 1u);

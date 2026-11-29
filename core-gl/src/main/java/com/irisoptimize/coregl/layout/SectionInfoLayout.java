@@ -24,7 +24,27 @@ public final class SectionInfoLayout {
     public static final int LIGHT_PAGE_FLAG = 0x8000_0000;
     public static final int LIGHT_PAGE_INDEX_MASK = 0x7FFF_FFFF;
 
+    public static final int PAGE_VOXELS = 4096;
+    public static final int PAGE_BYTES = 4096;
+    public static final int PAGE_UINTS = 1024;
+
     private SectionInfoLayout() {
+    }
+
+    public static int voxelIndex(int lx, int ly, int lz) {
+        return ((ly & 0xF) << 8) | ((lz & 0xF) << 4) | (lx & 0xF);
+    }
+
+    public static byte packLightByte(int skyLight, int blockLight) {
+        return (byte) (((skyLight & 0xF) << 4) | (blockLight & 0xF));
+    }
+
+    public static int decodeSkyFromByte(byte packedLightByte) {
+        return (packedLightByte >>> 4) & 0xF;
+    }
+
+    public static int decodeBlockFromByte(byte packedLightByte) {
+        return packedLightByte & 0xF;
     }
 
     public static int encodePageLightEntry(int pageIndex) {

@@ -14,6 +14,7 @@
     "ChunkBuilderMixin",
     "ChunkBuilderTaskAccessor",
     "ChunkBuilderWorkerMixin",
+    "ClientChunkCacheMixin",
     "DefaultChunkRendererMixin",
     "RenderSectionManagerMixin",
     "SodiumWorldRendererMixin",

@@ -90,6 +90,7 @@ public final class SectionMeshPayload implements AutoCloseable {
     private long clusterMetaPtr;
     private final int clusterMetaCount;
     private final int sectionLightEntry;
+    private final byte[] voxelLight4096;
 
     private final int rawAxisQuadCount;
     private final int greedyAxisQuadCount;
@@ -213,6 +214,49 @@ public final class SectionMeshPayload implements AutoCloseable {
         int[] axisBucketCounts,
         float[] axisBucketBounds
     ) {
+        this(
+            secX, secY, secZ,
+            axisOpaquePtr, axisOpaqueCount, axisOpaqueStaged,
+            axisCutoutPtr, axisCutoutCount, axisCutoutStaged,
+            subVoxelOpaquePtr, subVoxelOpaqueCount, subVoxelOpaqueStaged,
+            subVoxelCutoutPtr, subVoxelCutoutCount, subVoxelCutoutStaged,
+            clusterMetaPtr, clusterMetaCount,
+            sectionLightEntry,
+            null,
+            rawAxisQuadCount,
+            greedyAxisQuadCount,
+            axisLeafCutoutCount,
+            axisBucketCounts,
+            axisBucketBounds
+        );
+    }
+
+    public SectionMeshPayload(
+        int secX,
+        int secY,
+        int secZ,
+        long axisOpaquePtr,
+        int axisOpaqueCount,
+        StagedSlice axisOpaqueStaged,
+        long axisCutoutPtr,
+        int axisCutoutCount,
+        StagedSlice axisCutoutStaged,
+        long subVoxelOpaquePtr,
+        int subVoxelOpaqueCount,
+        StagedSlice subVoxelOpaqueStaged,
+        long subVoxelCutoutPtr,
+        int subVoxelCutoutCount,
+        StagedSlice subVoxelCutoutStaged,
+        long clusterMetaPtr,
+        int clusterMetaCount,
+        int sectionLightEntry,
+        byte[] voxelLight4096,
+        int rawAxisQuadCount,
+        int greedyAxisQuadCount,
+        int axisLeafCutoutCount,
+        int[] axisBucketCounts,
+        float[] axisBucketBounds
+    ) {
         this.secX = secX;
         this.secY = secY;
         this.secZ = secZ;
@@ -231,6 +275,7 @@ public final class SectionMeshPayload implements AutoCloseable {
         this.clusterMetaPtr = clusterMetaPtr;
         this.clusterMetaCount = clusterMetaCount;
         this.sectionLightEntry = sectionLightEntry;
+        this.voxelLight4096 = voxelLight4096;
         this.rawAxisQuadCount = rawAxisQuadCount;
         this.greedyAxisQuadCount = greedyAxisQuadCount;
         this.axisLeafCutoutCount = axisLeafCutoutCount;
@@ -333,6 +378,10 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     public int sectionLightEntry() {
         return sectionLightEntry;
+    }
+
+    public byte[] voxelLight4096() {
+        return voxelLight4096;
     }
 
     public int rawAxisQuadCount() {

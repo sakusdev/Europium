@@ -18,8 +18,10 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.function.Supplier;
 
 /**
@@ -89,6 +91,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private int sectionSkySum;
     private int sectionBlockSum;
     private int sectionQuadLightCount;
+    private final byte[] voxelLightScratch = new byte[SectionInfoLayout.PAGE_VOXELS];
+    private byte[] capturedVoxelLight4096;
+    private int capturedUniformLightEntry = -1;
     private boolean active;
     private boolean closed;
     private boolean biome2dActive = true;
@@ -124,6 +129,75 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
     public boolean isActive() {
         return active && !closed;
+    }
+
+    /**
+     * Captures 4096-byte voxel light ({@code (sky << 4) | block}) from Sodium's {@code ClonedChunkSection}
+     * sky/block {@link DataLayer}s without allocating when the section light is uniform.
+     */
+    public void captureSectionLight(DataLayer skyLayer, DataLayer blockLayer) {
+        if (!active || closed) {
+            return;
+        }
+        int uniformEntry = extractVoxelLight4096(skyLayer, blockLayer, voxelLightScratch);
+        if (uniformEntry >= 0) {
+            this.capturedUniformLightEntry = uniformEntry;
+            this.capturedVoxelLight4096 = null;
+        } else {
+            this.capturedUniformLightEntry = -1;
+            this.capturedVoxelLight4096 = Arrays.copyOf(voxelLightScratch, SectionInfoLayout.PAGE_VOXELS);
+        }
+    }
+
+    /**
+     * Extracts 4096 voxel light bytes {@code (sky << 4) | block} into {@code out4096}.
+     *
+     * @return encoded uniform {@code lightEntry} if all 4096 voxels match, or {@code -1} if non-uniform.
+     */
+    public static int extractVoxelLight4096(DataLayer skyLayer, DataLayer blockLayer, byte[] out4096) {
+        boolean skyHomog = skyLayer == null || skyLayer.isDefinitelyHomogenous();
+        boolean blockHomog = blockLayer == null || blockLayer.isDefinitelyHomogenous();
+        int skyUniform = skyLayer == null ? 0 : (skyHomog ? (skyLayer.get(0, 0, 0) & 0xF) : 0);
+        int blockUniform = blockLayer == null ? 0 : (blockHomog ? (blockLayer.get(0, 0, 0) & 0xF) : 0);
+        if (skyHomog && blockHomog) {
+            return SectionInfoLayout.encodeUniformLightEntry(skyUniform, blockUniform);
+        }
+
+        byte[] skyBytes = skyHomog ? null : skyLayer.getData();
+        byte[] blockBytes = blockHomog ? null : blockLayer.getData();
+        if ((!skyHomog && (skyBytes == null || skyBytes.length < 2048))
+            || (!blockHomog && (blockBytes == null || blockBytes.length < 2048))) {
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        int s = skyHomog ? skyUniform : (skyLayer.get(x, y, z) & 0xF);
+                        int b = blockHomog ? blockUniform : (blockLayer.get(x, y, z) & 0xF);
+                        out4096[SectionInfoLayout.voxelIndex(x, y, z)] = SectionInfoLayout.packLightByte(s, b);
+                    }
+                }
+            }
+        } else {
+            int uniformSkyByte = skyUniform | (skyUniform << 4);
+            int uniformBlockByte = blockUniform | (blockUniform << 4);
+            for (int i = 0; i < 2048; i++) {
+                int sb = skyHomog ? uniformSkyByte : (skyBytes[i] & 0xFF);
+                int bb = blockHomog ? uniformBlockByte : (blockBytes[i] & 0xFF);
+                int base = i << 1;
+                out4096[base] = (byte) (((sb & 0xF) << 4) | (bb & 0xF));
+                out4096[base + 1] = (byte) ((((sb >>> 4) & 0xF) << 4) | ((bb >>> 4) & 0xF));
+            }
+        }
+
+        byte first = out4096[0];
+        for (int i = 1; i < SectionInfoLayout.PAGE_VOXELS; i++) {
+            if (out4096[i] != first) {
+                return -1;
+            }
+        }
+        return SectionInfoLayout.encodeUniformLightEntry(
+            SectionInfoLayout.decodeSkyFromByte(first),
+            SectionInfoLayout.decodeBlockFromByte(first)
+        );
     }
 
     public void setBiome2dActive(boolean biome2dActive) {
@@ -346,11 +420,23 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int secX = currentSecX;
         int secY = currentSecY;
         int secZ = currentSecZ;
-        int secLightEntry = computeSectionLightEntry();
+        int secLightEntry = capturedUniformLightEntry >= 0 ? capturedUniformLightEntry : computeSectionLightEntry();
+        byte[] voxelLight = capturedVoxelLight4096;
 
         if (rawAxisCount == 0 && soCount == 0 && scCount == 0) {
             resetCursors();
-            return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, secLightEntry);
+            return new SectionMeshPayload(
+                secX, secY, secZ,
+                0L, 0, null,
+                0L, 0, null,
+                0L, 0, null,
+                0L, 0, null,
+                0L, 0,
+                secLightEntry,
+                voxelLight,
+                0, 0, 0,
+                null, null
+            );
         }
 
         int aoCount = 0;
@@ -445,6 +531,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             scPtr, scCount, scStaged,
             clPtr, outClCount,
             secLightEntry,
+            voxelLight,
             rawAxisCount,
             aoCount + acCount,
             acLeafCount,
@@ -591,6 +678,8 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         sectionSkySum = 0;
         sectionBlockSum = 0;
         sectionQuadLightCount = 0;
+        capturedVoxelLight4096 = null;
+        capturedUniformLightEntry = -1;
         subOpaqueCluster.reset();
         subCutoutCluster.reset();
     }

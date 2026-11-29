@@ -120,4 +120,26 @@ class DegenerateFrameSkipTest {
         assertFalse(renderer.isTerrainRenderedThisFrame());
         assertTrue(renderer.tryClaimTerrainRenderThisFrame(), "setupTerrain reset must allow next frame");
     }
+
+    @Test
+    void packAndUnpackSectionKeysRoundtripsNegativeCoordinatesAndQueuesLightDirtySections() {
+        int[][] coords = {
+            {0, 0, 0},
+            {-62_500, -4, -1},
+            {62_500, 19, -62_500},
+            {-1, -20, 1023}
+        };
+        for (int[] c : coords) {
+            long key = IrisOptimizeWorldRenderer.packSectionKey(c[0], c[1], c[2]);
+            assertEquals(c[0], IrisOptimizeWorldRenderer.unpackSectionX(key));
+            assertEquals(c[1], IrisOptimizeWorldRenderer.unpackSectionY(key));
+            assertEquals(c[2], IrisOptimizeWorldRenderer.unpackSectionZ(key));
+        }
+
+        IrisOptimizeWorldRenderer renderer = new IrisOptimizeWorldRenderer();
+        renderer.queueLightDirtySection(-3, 4, 7);
+        renderer.queueLightDirtySection(-3, 4, 7); // deduplicated consecutive
+        renderer.queueLightDirtySection(10, -2, -5);
+        assertEquals(2, renderer.lightDirtyQueueSize());
+    }
 }

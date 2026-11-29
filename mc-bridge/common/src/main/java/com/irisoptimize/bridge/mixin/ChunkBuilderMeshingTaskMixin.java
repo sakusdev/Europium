@@ -11,7 +11,13 @@ import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderMeshingTask;
 import net.caffeinemc.mods.sodium.client.util.task.CancellationToken;
+import net.caffeinemc.mods.sodium.client.world.cloned.ChunkRenderContext;
+import net.caffeinemc.mods.sodium.client.world.cloned.ClonedChunkSection;
+import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.LightLayer;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -22,6 +28,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(value = ChunkBuilderMeshingTask.class, remap = false)
 public abstract class ChunkBuilderMeshingTaskMixin {
+    @Shadow
+    @Final
+    private ChunkRenderContext renderContext;
+
     @Inject(
         method = "execute(Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/ChunkBuildContext;Lnet/caffeinemc/mods/sodium/client/util/task/CancellationToken;)Lnet/caffeinemc/mods/sodium/client/render/chunk/compile/ChunkBuildOutput;",
         at = @At("HEAD")
@@ -35,8 +45,25 @@ public abstract class ChunkBuilderMeshingTaskMixin {
             return;
         }
         RenderSection section = ((ChunkBuilderTaskAccessor) this).irisOpt$getRenderSection();
+        int secX = section.getChunkX();
+        int secY = section.getChunkY();
+        int secZ = section.getChunkZ();
         MeshingCaptureContext ctx = ((IrisOptBuildContextHolder) (Object) buildContext).irisOpt$getCaptureContext();
-        ctx.beginSection(section.getChunkX(), section.getChunkY(), section.getChunkZ());
+        ctx.beginSection(secX, secY, secZ);
+        if (this.renderContext != null && this.renderContext.getSections() != null) {
+            for (ClonedChunkSection cloned : this.renderContext.getSections()) {
+                if (cloned != null) {
+                    SectionPos pos = cloned.getPosition();
+                    if (pos != null && pos.x() == secX && pos.y() == secY && pos.z() == secZ) {
+                        ctx.captureSectionLight(
+                            cloned.getLightArray(LightLayer.SKY),
+                            cloned.getLightArray(LightLayer.BLOCK)
+                        );
+                        break;
+                    }
+                }
+            }
+        }
         ((IrisOptCaptureTarget) (Object) buildContext.buffers).irisOpt$setCaptureContext(ctx);
     }
 

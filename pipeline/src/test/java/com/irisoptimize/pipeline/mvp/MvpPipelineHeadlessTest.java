@@ -15,6 +15,7 @@ import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
+import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.junit.jupiter.api.Assumptions;
@@ -2891,6 +2892,323 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearColorBuf);
                         MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(tileIndirectCmds);
+                        MemoryUtil.memFree(rgbaReadback);
+                    }
+                }
+
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void phase2EndToEndHeadlessGl46Verification() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase2-e2e-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                // 1. Live GL shader variant compilation check (USE_FP16, USE_SUBGROUP, SINGLE_BUCKET_ID, USE_TILE_LIST)
+                GlslPreprocessor pre = new GlslPreprocessor((cur, inc) -> {
+                    String path = inc.startsWith("shaders/") ? inc : "shaders/" + inc;
+                    try (InputStream in = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream(path)) {
+                        if (in == null) {
+                            return null;
+                        }
+                        return new GlslPreprocessor.ResolvedInclude(path, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                    }
+                });
+                GlShaderCompiler compiler = new GlShaderCompiler(pre);
+                String resolveSrc;
+                String compactSrc;
+                try (
+                    InputStream rIn = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream("shaders/resolve/resolve_mvp.comp");
+                    InputStream cIn = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream("shaders/cull/compact_prims.comp")
+                ) {
+                    assertNotNull(rIn);
+                    assertNotNull(cIn);
+                    resolveSrc = new String(rIn.readAllBytes(), StandardCharsets.UTF_8);
+                    compactSrc = new String(cIn.readAllBytes(), StandardCharsets.UTF_8);
+                }
+
+                boolean fp16Supported = GlShaderCompiler.Fp16Support.detectFromCurrentContext().isSupported();
+                boolean subgroupSupported = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
+                int pSingle = compiler.compileCompute(
+                    "shaders/resolve/resolve_mvp.comp",
+                    resolveSrc,
+                    Map.of("SINGLE_BUCKET_ID", "0", "USE_TILE_LIST", "1"),
+                    fp16Supported,
+                    false
+                );
+                int pMulti = compiler.compileCompute(
+                    "shaders/resolve/resolve_mvp.comp",
+                    resolveSrc,
+                    Map.of("USE_TILE_LIST", "1"),
+                    fp16Supported,
+                    false
+                );
+                int pCompact = compiler.compileCompute(
+                    "shaders/cull/compact_prims.comp",
+                    compactSrc,
+                    Map.of(),
+                    false,
+                    subgroupSupported
+                );
+                assertTrue(pSingle != 0 && pMulti != 0 && pCompact != 0);
+                GL20C.glDeleteProgram(pSingle);
+                GL20C.glDeleteProgram(pMulti);
+                GL20C.glDeleteProgram(pCompact);
+
+                // 2. Full Phase 2 pipeline execution (2A staging + 2B bucket/leaf + 2C Hi-Z + 2D arrays/BC7/Biome2D + 2E SparseLightPool)
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    64, 64, 1024, 1024, 256, 512L * 1024L, null, fp16Supported, 64L * 1024L, 2
+                );
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    vanillaColorTex.allocateImmutable(1, GL11C.GL_RGBA8, WIDTH, HEIGHT);
+                    vanillaColorTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaColorTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    vanillaDepthTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, WIDTH, HEIGHT);
+                    vanillaDepthTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaDepthTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    vanillaFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, vanillaColorTex, 0);
+                    vanillaFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, vanillaDepthTex, 0);
+                    vanillaFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    vanillaFbo.assertComplete();
+
+                    pipeline.setProfilingEnabled(true);
+                    pipeline.setLeafSolidifyDistance(20.0f);
+
+                    // 2D: Bucket 0 (16x16 white) + Bucket 2 (64x64 BC7 cutout leaf) + Biome2D foliage tint
+                    TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                    int layerWhite = buckets.allocateLayers(0, 1);
+                    ByteBuffer whiteImg = makeSolidRgba(16, 16, 255, 255, 255, 255);
+                    try {
+                        buckets.uploadLayerRgba8(0, layerWhite, whiteImg, true);
+                    } finally {
+                        MemoryUtil.memFree(whiteImg);
+                    }
+                    int matWhite = pipeline.materialRegistry().registerOrUpdate(
+                        "test:white16", 0, layerWhite, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.0f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+
+                    int layerLeaf = buckets.allocateLayers(2, 1);
+                    ByteBuffer leafImg = makeCutoutBorderRgba(64, 64, 255, 255, 255);
+                    try {
+                        buckets.uploadLayerRgba8(2, layerLeaf, leafImg, true);
+                    } finally {
+                        MemoryUtil.memFree(leafImg);
+                    }
+                    int matLeaf = pipeline.materialRegistry().registerOrUpdate(
+                        "test:leaf64", 2, layerLeaf, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED
+                            | (buckets.isBucketCompressed(2) ? MaterialEntryLayout.PBR_FLAG_BC7 : 0),
+                        0.5f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+
+                    int[] grassCols = new int[256];
+                    int[] foliageCols = new int[256];
+                    java.util.Arrays.fill(grassCols, 0xFF33E64D);
+                    java.util.Arrays.fill(foliageCols, 0xFF33D044);
+                    for (int cz = -3; cz <= 2; cz++) {
+                        for (int cx = -1; cx <= 2; cx++) {
+                            pipeline.biomeColorMap().queueChunkColorsArgb(cx, cz, grassCols, foliageCols);
+                        }
+                    }
+
+                    // 2E: Load 4 sections with maxLightPages=2 to verify uniform 0-page, eviction, and 8-tap cross-section light
+                    int camSecX = 0;
+                    int camSecY = 4;
+                    int camSecZ = 1;
+                    int secFar = pipeline.sectionTable().loadSection(10, 4, 10, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secLeft = pipeline.sectionTable().loadSection(0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secRight = pipeline.sectionTable().loadSection(1, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secUniform = pipeline.sectionTable().loadSection(0, 4, -2, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secOccluded = pipeline.sectionTable().loadSection(0, 4, -1, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+
+                    byte[] farLight = new byte[SparseLightPoolManager.PAGE_VOXELS];
+                    java.util.Arrays.fill(farLight, 0, 2048, SectionInfoLayout.packLightByte(8, 0));
+                    java.util.Arrays.fill(farLight, 2048, 4096, SectionInfoLayout.packLightByte(0, 8));
+                    pipeline.updateSectionLight(secFar, farLight, camSecX, camSecY, camSecZ);
+                    assertEquals(1, pipeline.allocatedLightPages());
+
+                    // secLeft: dark (0,0) everywhere EXCEPT right boundary x=15,z=5 has warm block light (0,15)
+                    byte[] leftLight = new byte[SparseLightPoolManager.PAGE_VOXELS];
+                    java.util.Arrays.fill(leftLight, SectionInfoLayout.packLightByte(0, 0));
+                    for (int ly = 0; ly < 16; ly++) {
+                        leftLight[SectionInfoLayout.voxelIndex(15, ly, 5)] = SectionInfoLayout.packLightByte(0, 15);
+                    }
+                    pipeline.updateSectionLight(secLeft, leftLight, camSecX, camSecY, camSecZ);
+
+                    // secRight: dark (0,0) everywhere EXCEPT x in [0..3],z=5 has full sky light (15,0) -> evicts secFar!
+                    byte[] rightLight = new byte[SparseLightPoolManager.PAGE_VOXELS];
+                    java.util.Arrays.fill(rightLight, SectionInfoLayout.packLightByte(0, 0));
+                    for (int ly = 0; ly < 16; ly++) {
+                        for (int lx = 0; lx <= 3; lx++) {
+                            rightLight[SectionInfoLayout.voxelIndex(lx, ly, 5)] = SectionInfoLayout.packLightByte(15, 0);
+                        }
+                    }
+                    pipeline.updateSectionLight(secRight, rightLight, camSecX, camSecY, camSecZ);
+                    assertEquals(2, pipeline.allocatedLightPages());
+                    assertEquals(1L, pipeline.lightEvictionCount());
+                    assertEquals(-1, pipeline.lightPool().pageIndexForSection(secFar));
+                    assertFalse(SectionInfoLayout.isPageAllocated(pipeline.sectionTable().lightEntry(secFar)));
+
+                    // Uniform section allocates 0 pages
+                    pipeline.updateUniformSectionLight(secUniform, 15, 0);
+                    assertEquals(2, pipeline.allocatedLightPages());
+
+                    // Geometry:
+                    // - secLeft: +Z wall x in [4..16], y in [2..8], z=4 (face z=5) + backface -Z quad (culled in 2B)
+                    // - secRight: +Z wall x in [0..4], y in [2..8], z=4 (face z=5)
+                    // - secUniform (z in [-32..-16]): far leaf quad beyond 20m -> solidified to opaque (2B) via WorkerStagingPool (2A)
+                    // - secOccluded (z in [-16..0]): hidden behind secLeft wall -> Hi-Z occluded (2C)
+                    long leftPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long backPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long rightPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long occPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(leftPtr, 4, 2, 4, 12, 4, 3, false, 0, matWhite, 0, secLeft, 0);
+                        pipeline.uploadAxisQuads(secLeft, leftPtr, 1, false, 3, false, 4f, 2f, 5f, 16f, 6f, 5f);
+
+                        PackedAxisQuadLayout.write(backPtr, 4, 2, 4, 6, 4, 2, false, 0, matWhite, 0, secLeft, 0);
+                        pipeline.uploadAxisQuads(secLeft, backPtr, 1, false, 2, false, 4f, 2f, 4f, 10f, 6f, 4f);
+
+                        PackedAxisQuadLayout.write(rightPtr, 0, 2, 4, 4, 4, 3, false, 0, matWhite, 0, secRight, 0);
+                        pipeline.uploadAxisQuads(secRight, rightPtr, 1, false, 3, false, 0f, 2f, 5f, 4f, 6f, 5f);
+
+                        PackedAxisQuadLayout.write(occPtr, 6, 3, 4, 4, 2, 3, false, 0, matWhite, 0, secOccluded, 0);
+                        pipeline.uploadAxisQuads(secOccluded, occPtr, 1, false, 3, false, 6f, 3f, 5f, 10f, 5f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(leftPtr);
+                        MemoryUtil.nmemFree(backPtr);
+                        MemoryUtil.nmemFree(rightPtr);
+                        MemoryUtil.nmemFree(occPtr);
+                    }
+
+                    // 2A + 2B: Stage distant leaf quad in WorkerStagingPool
+                    WorkerStagingPool wsp = pipeline.workerStagingPool();
+                    WorkerStagingPool.Slice leafSlice = new WorkerStagingPool.Slice();
+                    assertTrue(wsp.tryClaimSlice(PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, leafSlice));
+                    try {
+                        int leafFlags = PackedAxisQuadLayout.packFlags(true, 0, true, PackedAxisQuadLayout.TINT_FOLIAGE);
+                        PackedAxisQuadLayout.write(leafSlice.writePtr, 8, 10, 8, 6, 5, 3, false, leafFlags, matLeaf, 0, secUniform, 0);
+                        wsp.commitSlice(leafSlice, MvpRenderPipeline.LAYER_1A_AXIS, 0L, secUniform);
+                    } finally {
+                        wsp.finishWrite(leafSlice);
+                    }
+                    pipeline.uploadQuadsFromWorkerStaging(
+                        secUniform, MvpRenderPipeline.LAYER_1A_AXIS, true, 3, true,
+                        leafSlice.slot, leafSlice.bufferOffset, 1, 8f, 10f, 9f, 14f, 15f, 9f
+                    );
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    ByteBuffer rgbaReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Frame 0: verify dark left region, cross-section blended boundary, bright right region
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(12.0, 68.5, 18.0, 12.0, 68.5, 18.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 0, 0.0f, 1.0f, 0);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, vanillaFbo.id());
+                        rgbaReadback.clear();
+                        GL11C.glReadPixels(0, 0, WIDTH, HEIGHT, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, rgbaReadback);
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, 0);
+
+                        int[] pxDarkLeft = projectWorldPointToPixel(pipeline, 5.5, 68.5, 5.0);
+                        int[] pxTorchLeft = projectWorldPointToPixel(pipeline, 15.5, 68.5, 5.0);
+                        int[] pxBoundary = projectWorldPointToPixel(pipeline, 16.0, 68.5, 5.0);
+                        int[] pxBrightRight = projectWorldPointToPixel(pipeline, 17.5, 68.5, 5.0);
+                        int[] pxFarLeaf = projectWorldPointToPixel(pipeline, 11.0, 76.5, -23.0);
+
+                        int[] rgbDark = unpackRgb(rgbaReadback, (pxDarkLeft[1] * WIDTH + pxDarkLeft[0]) * 4);
+                        int[] rgbTorch = unpackRgb(rgbaReadback, (pxTorchLeft[1] * WIDTH + pxTorchLeft[0]) * 4);
+                        int[] rgbBoundary = unpackRgb(rgbaReadback, (pxBoundary[1] * WIDTH + pxBoundary[0]) * 4);
+                        int[] rgbRight = unpackRgb(rgbaReadback, (pxBrightRight[1] * WIDTH + pxBrightRight[0]) * 4);
+                        int[] rgbLeaf = unpackRgb(rgbaReadback, (pxFarLeaf[1] * WIDTH + pxFarLeaf[0]) * 4);
+
+                        assertTrue(rgbDark[0] < 45 && rgbDark[1] < 45 && rgbDark[2] < 45,
+                            "Expected dark secLeft voxel (5,4,5), got " + java.util.Arrays.toString(rgbDark));
+                        assertTrue(rgbTorch[0] > 180 && rgbTorch[0] > rgbTorch[2] + 20,
+                            "Expected warm torchlight at secLeft boundary voxel x=15.5, got " + java.util.Arrays.toString(rgbTorch));
+                        assertTrue(rgbBoundary[0] >= 90 && rgbBoundary[1] >= 90 && rgbBoundary[2] >= 90
+                                && Math.abs(rgbBoundary[0] - rgbBoundary[2]) <= 15,
+                            "Expected 8-tap cross-section blend at x=16.0 (50% secLeft block=15 + 50% secRight sky=15 -> neutral ~106), got "
+                                + java.util.Arrays.toString(rgbBoundary));
+                        assertTrue(rgbRight[0] > 180 && rgbRight[1] > 180 && rgbRight[2] > 180,
+                            "Expected bright secRight sky light at x=17.5, got " + java.util.Arrays.toString(rgbRight));
+                        assertTrue(rgbLeaf[1] > rgbLeaf[0] + 40 && rgbLeaf[1] > 100,
+                            "Expected green tinted solidified leaf in secUniform, got " + java.util.Arrays.toString(rgbLeaf));
+
+                        // Frame 1: Zero-rebuild single-voxel light update on secLeft (5,4,5) -> (sky=15, block=0)
+                        pipeline.updateVoxelLight(secLeft, 5, 4, 5, 15, 0, camSecX, camSecY, camSecZ);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 1, 0.0f, 1.0f, 1);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, vanillaFbo.id());
+                        rgbaReadback.clear();
+                        GL11C.glReadPixels(0, 0, WIDTH, HEIGHT, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, rgbaReadback);
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, 0);
+
+                        int[] rgbLitAfterUpdate = unpackRgb(rgbaReadback, (pxDarkLeft[1] * WIDTH + pxDarkLeft[0]) * 4);
+                        assertTrue(rgbLitAfterUpdate[0] > 150 && rgbLitAfterUpdate[1] > 150 && rgbLitAfterUpdate[2] > 150,
+                            "Expected zero-rebuild voxel light update to illuminate (5,4,5), got "
+                                + java.util.Arrays.toString(rgbLitAfterUpdate));
+
+                        pipeline.profiler().pollAvailableResults();
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_4_TILE_CLASSIFY));
+                        assertTrue(pipeline.lastPass4TimeMs() >= 0.0);
+                        assertTrue(pipeline.lastCulledBackfaceCount() >= 1);
+                        assertTrue(pipeline.lastPromotedLeafQuadCount() >= 1);
+                    } finally {
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(rgbaReadback);
                     }
                 }

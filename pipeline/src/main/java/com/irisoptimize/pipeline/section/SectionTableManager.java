@@ -4,7 +4,10 @@ import com.irisoptimize.coregl.alloc.GpuFreeListAllocator;
 import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
 import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
 import com.irisoptimize.coregl.dsa.GlBuffer;
+import com.irisoptimize.coregl.dsa.GlTexture3D;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
+import org.lwjgl.opengl.GL11C;
+import org.lwjgl.opengl.GL30C;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
@@ -55,7 +58,13 @@ public final class SectionTableManager implements AutoCloseable {
     private boolean[] dirtySectionFlags;
     private int dirtySectionCount;
 
+    private int[] dirtyGridCells;
+    private final boolean[] dirtyGridFlags;
+    private int dirtyGridCount;
+    private long gridUploadScratchPtr;
+
     private IntConsumer evictionListener;
+    private IntConsumer unloadListener;
     private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
     private boolean closed;
 
@@ -105,10 +114,22 @@ public final class SectionTableManager implements AutoCloseable {
 
         this.dirtySectionIds = new int[maxSections + 1];
         this.dirtySectionFlags = new boolean[maxSections + 1];
+
+        this.dirtyGridCells = new int[Math.min(totalCells, Math.max(1024, maxSections))];
+        this.dirtyGridFlags = new boolean[totalCells];
+        this.gridUploadScratchPtr = MemoryUtil.nmemAlloc(4L);
+        if (this.gridUploadScratchPtr == 0L) {
+            MemoryUtil.nmemFree(this.sectionInfoBasePtr);
+            throw new OutOfMemoryError("Failed to allocate 4-byte off-heap SectionGrid upload scratch");
+        }
     }
 
     public void setEvictionListener(IntConsumer listener) {
         this.evictionListener = listener;
+    }
+
+    public void setUnloadListener(IntConsumer listener) {
+        this.unloadListener = listener;
     }
 
     /**
@@ -157,6 +178,7 @@ public final class SectionTableManager implements AutoCloseable {
 
         SectionInfoLayout.write(entryAddr(sectionId), secX << 4, secY << 4, secZ << 4, lightEntry);
         markSectionDirty(sectionId);
+        markGridCellDirty(cell);
         return sectionId;
     }
 
@@ -198,12 +220,16 @@ public final class SectionTableManager implements AutoCloseable {
     public void unloadSectionById(int sectionId) {
         ensureOpen();
         validateLoadedSectionId(sectionId);
+        if (unloadListener != null) {
+            unloadListener.accept(sectionId);
+        }
         int cell = sectionToGridCell[sectionId];
         if (cell >= 0 && gridSectionIds[cell] == sectionId) {
             gridSectionIds[cell] = UNLOADED_SECTION_ID;
             gridSecX[cell] = 0;
             gridSecY[cell] = 0;
             gridSecZ[cell] = 0;
+            markGridCellDirty(cell);
         }
         sectionToGridCell[sectionId] = -1;
         int denseIdx = sectionIdToDenseIndex[sectionId];
@@ -362,6 +388,83 @@ public final class SectionTableManager implements AutoCloseable {
         return gridSizeZ;
     }
 
+    public int maskX() {
+        return maskX;
+    }
+
+    public int maskY() {
+        return maskY;
+    }
+
+    public int maskZ() {
+        return maskZ;
+    }
+
+    public int dirtyGridCount() {
+        return dirtyGridCount;
+    }
+
+    public int gridCellSectionId(int cell) {
+        return gridSectionIds[cell];
+    }
+
+    public int gridCellX(int cell) {
+        return cell & maskX;
+    }
+
+    public int gridCellY(int cell) {
+        return (cell >>> (shiftX + shiftZ)) & maskY;
+    }
+
+    public int gridCellZ(int cell) {
+        return (cell >>> shiftX) & maskZ;
+    }
+
+    /**
+     * Uploads all dirty {@code SectionGrid} cells into the GPU {@link GlTexture3D} ({@code GL_R32UI})
+     * with zero heap allocations.
+     *
+     * @return number of dirty grid cells uploaded.
+     */
+    public int syncDirtyGridCellsToTexture(GlTexture3D gridTexture) {
+        ensureOpen();
+        Objects.requireNonNull(gridTexture, "gridTexture");
+        int count = dirtyGridCount;
+        if (count == 0) {
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            int cell = dirtyGridCells[i];
+            dirtyGridFlags[cell] = false;
+            int gx = cell & maskX;
+            int gz = (cell >>> shiftX) & maskZ;
+            int gy = (cell >>> (shiftX + shiftZ)) & maskY;
+            MemoryUtil.memPutInt(gridUploadScratchPtr, gridSectionIds[cell]);
+            gridTexture.uploadSubImage(
+                0,
+                gx,
+                gy,
+                gz,
+                1,
+                1,
+                1,
+                GL30C.GL_RED_INTEGER,
+                GL11C.GL_UNSIGNED_INT,
+                gridUploadScratchPtr
+            );
+        }
+        dirtyGridCount = 0;
+        return count;
+    }
+
+    public void clearDirtyGridCellsForReset() {
+        ensureOpen();
+        for (int i = 0; i < dirtyGridCount; i++) {
+            dirtyGridFlags[dirtyGridCells[i]] = false;
+        }
+        dirtyGridCount = 0;
+    }
+
     private void growCapacity() {
         if (maxSections >= MAX_SECTION_ID) {
             throw new IllegalStateException("SectionTableManager exhausted all " + MAX_SECTION_ID + " section IDs");
@@ -400,6 +503,17 @@ public final class SectionTableManager implements AutoCloseable {
         }
     }
 
+    private void markGridCellDirty(int cell) {
+        if (!dirtyGridFlags[cell]) {
+            dirtyGridFlags[cell] = true;
+            if (dirtyGridCount >= dirtyGridCells.length) {
+                int newCap = Math.min(gridSectionIds.length, dirtyGridCells.length << 1);
+                dirtyGridCells = Arrays.copyOf(dirtyGridCells, newCap);
+            }
+            dirtyGridCells[dirtyGridCount++] = cell;
+        }
+    }
+
     private long entryAddr(int sectionId) {
         return sectionInfoBasePtr + (long) sectionId * SectionInfoLayout.SIZE_BYTES;
     }
@@ -434,6 +548,10 @@ public final class SectionTableManager implements AutoCloseable {
         if (!closed) {
             closed = true;
             MemoryUtil.nmemFree(sectionInfoBasePtr);
+            if (gridUploadScratchPtr != 0L) {
+                MemoryUtil.nmemFree(gridUploadScratchPtr);
+                gridUploadScratchPtr = 0L;
+            }
         }
     }
 }

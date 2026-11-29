@@ -45,6 +45,8 @@ public final class IrisOptimizeWorldRenderer {
 
     private static final int BIOME_RING_CHUNKS = BiomeColorMapManager.DEFAULT_GRID_BLOCKS_XZ >>> 4;
     private static final int BIOME_RING_SLOTS = BIOME_RING_CHUNKS * BIOME_RING_CHUNKS;
+    private static final int LIGHT_DIRTY_QUEUE_CAP = 8192;
+    private static final int LIGHT_DIRTY_QUEUE_MASK = LIGHT_DIRTY_QUEUE_CAP - 1;
     private static final boolean MC_RUNTIME_AVAILABLE = probeMinecraftRuntime();
 
     private static boolean probeMinecraftRuntime() {
@@ -71,6 +73,13 @@ public final class IrisOptimizeWorldRenderer {
     private final int[] spriteUploadScratchBytesBox = new int[1];
     private long spriteUploadScratchPtr;
     private Object mcBridgeHelper;
+
+    private final long[] lightDirtyRing = new long[LIGHT_DIRTY_QUEUE_CAP];
+    private final long[] lightDrainScratch = new long[LIGHT_DIRTY_QUEUE_CAP];
+    private final byte[] lightVoxelScratch = new byte[SectionInfoLayout.PAGE_VOXELS];
+    private int lightDirtyHead;
+    private int lightDirtyTail;
+    private int lightDirtyCount;
 
     private MvpRenderPipeline pipeline;
     private volatile WorkerStagingPool activeWorkerStaging;
@@ -117,6 +126,75 @@ public final class IrisOptimizeWorldRenderer {
         return (((long) (secX & 0x3FFFFF)) << 42)
             | (((long) (secZ & 0x3FFFFF)) << 20)
             | ((long) (secY & 0xFFFFF));
+    }
+
+    public static int unpackSectionX(long key) {
+        return (int) (key >> 42);
+    }
+
+    public static int unpackSectionZ(long key) {
+        return (int) ((key << 22) >> 42);
+    }
+
+    public static int unpackSectionY(long key) {
+        return (int) ((key << 44) >> 44);
+    }
+
+    /**
+     * Enqueues a light-dirty chunk section coordinate for zero-rebuild Sparse Light Pool DMA
+     * update on the render thread (zero heap allocations).
+     */
+    public void queueLightDirtySection(int secX, int secY, int secZ) {
+        long key = packSectionKey(secX, secY, secZ);
+        synchronized (lightDirtyRing) {
+            if (lightDirtyCount > 0 && lightDirtyRing[(lightDirtyTail - 1) & LIGHT_DIRTY_QUEUE_MASK] == key) {
+                return;
+            }
+            if (lightDirtyCount == LIGHT_DIRTY_QUEUE_CAP) {
+                lightDirtyHead = (lightDirtyHead + 1) & LIGHT_DIRTY_QUEUE_MASK;
+                lightDirtyCount--;
+            }
+            lightDirtyRing[lightDirtyTail] = key;
+            lightDirtyTail = (lightDirtyTail + 1) & LIGHT_DIRTY_QUEUE_MASK;
+            lightDirtyCount++;
+        }
+    }
+
+    private void clearLightDirtyQueue() {
+        synchronized (lightDirtyRing) {
+            lightDirtyHead = 0;
+            lightDirtyTail = 0;
+            lightDirtyCount = 0;
+        }
+    }
+
+    int lightDirtyQueueSize() {
+        synchronized (lightDirtyRing) {
+            return lightDirtyCount;
+        }
+    }
+
+    private void drainLightDirtySections(MvpRenderPipeline active, int camSecX, int camSecY, int camSecZ) {
+        int count;
+        synchronized (lightDirtyRing) {
+            count = lightDirtyCount;
+            if (count == 0) {
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
+            }
+            lightDirtyHead = 0;
+            lightDirtyTail = 0;
+            lightDirtyCount = 0;
+        }
+        if (!MC_RUNTIME_AVAILABLE) {
+            return;
+        }
+        Arrays.sort(lightDrainScratch, 0, count);
+        getOrCreateMcBridgeHelper().drainLightDirtySections(
+            active, lightDrainScratch, count, lightVoxelScratch, camSecX, camSecY, camSecZ
+        );
     }
 
     public void installSectionEvictionHook(MvpRenderPipeline active) {
@@ -228,6 +306,13 @@ public final class IrisOptimizeWorldRenderer {
             int existingId = active.sectionTable().getSectionId(secX, secY, secZ);
             if (existingId != SectionTableManager.UNLOADED_SECTION_ID) {
                 active.removeSectionGeometry(existingId);
+                if (payload != null) {
+                    applyPayloadLight(active, existingId, payload);
+                }
+            } else if (payload != null && payload.voxelLight4096() != null) {
+                int sectionId = active.sectionTable().loadSection(secX, secY, secZ, payload.sectionLightEntry());
+                preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
+                applyPayloadLight(active, sectionId, payload);
             }
             return;
         }
@@ -235,9 +320,8 @@ public final class IrisOptimizeWorldRenderer {
         int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
         if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
             sectionId = active.sectionTable().loadSection(secX, secY, secZ, payload.sectionLightEntry());
-        } else {
-            active.sectionTable().updateLightEntry(sectionId, payload.sectionLightEntry());
         }
+        applyPayloadLight(active, sectionId, payload);
         preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
 
         active.removeSectionGeometry(sectionId);
@@ -321,6 +405,23 @@ public final class IrisOptimizeWorldRenderer {
             payload.subVoxelCutoutPtr(),
             payload.subVoxelCutoutCount()
         );
+    }
+
+    private static void applyPayloadLight(MvpRenderPipeline active, int sectionId, SectionMeshPayload payload) {
+        byte[] voxelLight = payload.voxelLight4096();
+        if (voxelLight != null) {
+            int camSecX = active.frameState().camBlockX() >> 4;
+            int camSecY = active.frameState().camBlockY() >> 4;
+            int camSecZ = active.frameState().camBlockZ() >> 4;
+            active.updateSectionLight(sectionId, voxelLight, camSecX, camSecY, camSecZ);
+        } else {
+            int lightEntry = payload.sectionLightEntry();
+            active.updateUniformSectionLight(
+                sectionId,
+                SectionInfoLayout.decodeSkyLight(lightEntry),
+                SectionInfoLayout.decodeBlockLight(lightEntry)
+            );
+        }
     }
 
     private static int uploadDirectionalAxisBuckets(
@@ -614,6 +715,12 @@ public final class IrisOptimizeWorldRenderer {
 
         boolean profileLog = IrisOptimizeBootstrap.isProfileLogEnabled();
         long t0 = profileLog ? System.nanoTime() : 0L;
+        drainLightDirtySections(
+            active,
+            active.frameState().camBlockX() >> 4,
+            active.frameState().camBlockY() >> 4,
+            active.frameState().camBlockZ() >> 4
+        );
         active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
         if (profileLog) {
             recordProfileSample(active, System.nanoTime() - t0);
@@ -817,7 +924,7 @@ public final class IrisOptimizeWorldRenderer {
             var prof = active.profiler();
             LOGGER.info(
                 String.format(
-                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] p2aVis=%d p2bVis=%d disCand=%d ovf=%d endHiZSkip=%s cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d gpuMs=[p2a=%.3f p2aCmp=%.3f p3a=%.3f hiz=%.3f p2b=%.3f p2bCmp=%.3f p3b=%.3f endHiz=%.3f res=%.3f comp=%.3f]",
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] p2aVis=%d p2bVis=%d disCand=%d ovf=%d endHiZSkip=%s cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d lightPages=%d/%d lightEvict=%d lightUpd=%d gpuMs=[p2a=%.3f p2aCmp=%.3f p3a=%.3f hiz=%.3f p2b=%.3f p2bCmp=%.3f p3b=%.3f endHiz=%.3f p4=%.3f res=%.3f comp=%.3f]",
                     fps,
                     avgCpuMs,
                     avgDmaKb,
@@ -840,6 +947,10 @@ public final class IrisOptimizeWorldRenderer {
                     totalLeaves,
                     leafSolidPct,
                     active.allocatedClusterCount(),
+                    active.allocatedLightPages(),
+                    active.maxLightPages(),
+                    active.lightEvictionCount(),
+                    active.lightUpdateCount(),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_CULL),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_COMPACT),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3A_OPAQUE),
@@ -848,6 +959,7 @@ public final class IrisOptimizeWorldRenderer {
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_COMPACT),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3B_CUTOUT),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_END_HIZ),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_4_TILE_CLASSIFY),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)
                 )
@@ -900,6 +1012,7 @@ public final class IrisOptimizeWorldRenderer {
     private void destroyPipeline() {
         this.activeWorkerStaging = null;
         this.preRegisteredSectionIds.clear();
+        clearLightDirtyQueue();
         this.uploadedSprites.clear();
         Arrays.fill(this.biomeRingValid, false);
         Arrays.fill(this.biomeRingKeys, 0L);

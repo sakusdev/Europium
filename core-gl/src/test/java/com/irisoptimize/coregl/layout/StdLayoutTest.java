@@ -307,6 +307,14 @@ class StdLayoutTest {
             assertFalse(SectionInfoLayout.isPageAllocated(readUniform));
             assertEquals(15, SectionInfoLayout.decodeSkyLight(readUniform));
             assertEquals(7, SectionInfoLayout.decodeBlockLight(readUniform));
+
+            assertEquals(4096, SectionInfoLayout.PAGE_VOXELS);
+            assertEquals(4096, SectionInfoLayout.PAGE_BYTES);
+            assertEquals(1024, SectionInfoLayout.PAGE_UINTS);
+            assertEquals((5 << 8) | (9 << 4) | 12, SectionInfoLayout.voxelIndex(12, 5, 9));
+            byte packedByte = SectionInfoLayout.packLightByte(13, 6);
+            assertEquals(13, SectionInfoLayout.decodeSkyFromByte(packedByte));
+            assertEquals(6, SectionInfoLayout.decodeBlockFromByte(packedByte));
         } finally {
             MemoryUtil.nmemFree(ptr);
         }

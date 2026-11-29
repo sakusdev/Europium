@@ -8,6 +8,7 @@ import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import com.irisoptimize.coregl.dsa.GlBuffer;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
+import com.irisoptimize.coregl.dsa.GlTexture3D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.FrameUboLayout;
@@ -27,6 +28,7 @@ import com.irisoptimize.pipeline.graph.RenderGraphPass;
 import com.irisoptimize.pipeline.graph.ResourceAccess;
 import com.irisoptimize.pipeline.graph.TransientResourcePool;
 import com.irisoptimize.pipeline.graph.TransientResourceSpec;
+import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
@@ -136,7 +138,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long stagingSlotBytes,
         Path shaderCacheDir,
         boolean enableFp16,
-        long workerStagingSlotBytes
+        long workerStagingSlotBytes,
+        int maxLightPages
     ) {
         public Config(
             int maxSections,
@@ -157,7 +160,33 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 stagingSlotBytes,
                 shaderCacheDir,
                 enableFp16,
-                WorkerStagingPool.DEFAULT_SLOT_BYTES
+                WorkerStagingPool.DEFAULT_SLOT_BYTES,
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
+            );
+        }
+
+        public Config(
+            int maxSections,
+            int maxMaterials,
+            int maxAxisQuads,
+            int maxSubVoxelQuads,
+            int maxClusters,
+            long stagingSlotBytes,
+            Path shaderCacheDir,
+            boolean enableFp16,
+            long workerStagingSlotBytes
+        ) {
+            this(
+                maxSections,
+                maxMaterials,
+                maxAxisQuads,
+                maxSubVoxelQuads,
+                maxClusters,
+                stagingSlotBytes,
+                shaderCacheDir,
+                enableFp16,
+                workerStagingSlotBytes,
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
             );
         }
 
@@ -171,7 +200,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 8L * 1024L * 1024L,
                 null,
                 false,
-                WorkerStagingPool.DEFAULT_SLOT_BYTES
+                WorkerStagingPool.DEFAULT_SLOT_BYTES,
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
             );
         }
     }
@@ -187,6 +217,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final GlTimestampProfiler profiler;
 
     private final SectionTableManager sectionTable;
+    private final SparseLightPoolManager lightPool;
     private final MaterialAtlasRegistry materialRegistry;
     private final TextureArrayBucketManager textureArrayManager;
     private final BiomeColorMapManager biomeColorMap;
@@ -194,6 +225,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final GlBuffer frameUboBuffer = new GlBuffer();
     private GlBuffer sectionTableBuffer = new GlBuffer();
+    private GlBuffer sparseLightPoolBuffer = new GlBuffer();
+    private final GlTexture3D sectionGridTex = new GlTexture3D();
     private GlBuffer axisQuadBuffer = new GlBuffer();
     private GlBuffer subVoxelQuadBuffer = new GlBuffer();
     private GlBuffer clusterMetaBuffer = new GlBuffer();
@@ -349,6 +382,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
             SectionTableManager.DEFAULT_GRID_SIZE_XZ
         );
         this.sectionTable.setEvictionListener(this::removeSectionGeometry);
+        int configuredMaxLightPages = config.maxLightPages() > 0
+            ? config.maxLightPages()
+            : SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES;
+        this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
+        this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
         this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
         this.textureArrayManager = new TextureArrayBucketManager();
         this.biomeColorMap = new BiomeColorMapManager();
@@ -367,6 +405,19 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
         this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
+        this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
+        this.sectionGridTex.allocateImmutable(
+            1,
+            GL30C.GL_R32UI,
+            sectionTable.gridSizeX(),
+            sectionTable.gridSizeY(),
+            sectionTable.gridSizeZ()
+        );
+        this.sectionGridTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+        this.sectionGridTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        clearUIntScratch.put(0, 0).position(0).limit(1);
+        GL45C.glClearTexImage(sectionGridTex.id(), 0, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch);
+        clearUIntScratch.limit(4);
         this.axisQuadBuffer.allocateImmutable((long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES, 0);
         this.subVoxelQuadBuffer.allocateImmutable((long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES, 0);
         this.clusterMetaBuffer.allocateImmutable((long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES, 0);
@@ -1068,6 +1119,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (sectionTable.sectionInfoBufferBytes() > sectionTableBuffer.sizeBytes()) {
             sectionTableBuffer = growGpuBuffer(sectionTableBuffer, sectionTable.sectionInfoBufferBytes(), "sectionTableBuffer");
         }
+        if (lightPool.bufferBytes() > sparseLightPoolBuffer.sizeBytes()) {
+            sparseLightPoolBuffer = growGpuBuffer(sparseLightPoolBuffer, lightPool.bufferBytes(), "sparseLightPoolBuffer");
+        }
         if (materialRegistry.bufferBytes() > materialTableBuffer.sizeBytes()) {
             materialTableBuffer = growGpuBuffer(materialTableBuffer, materialRegistry.bufferBytes(), "materialTableBuffer");
         }
@@ -1132,6 +1186,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         int dirtySecCount = sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
         dmaBytes += (long) dirtySecCount * SectionInfoLayout.SIZE_BYTES;
+        int dirtyGridCells = sectionTable.syncDirtyGridCellsToTexture(sectionGridTex);
+        dmaBytes += (long) dirtyGridCells * 4L;
+        dmaBytes += lightPool.queueDirtyUploads(stagingRing, dmaTransfer, sparseLightPoolBuffer);
         int dirtyMatCount = materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
         dmaBytes += (long) dirtyMatCount * MaterialEntryLayout.SIZE_BYTES;
 
@@ -1208,11 +1265,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.lastFrameDmaBytes = dmaBytes;
 
         int copiedCount = dmaTransfer.executePrologueCopies();
-        if (copiedCount > 0 || workerCopied > 0 || lastIdleDefragMoves > 0) {
+        if (copiedCount > 0 || workerCopied > 0 || lastIdleDefragMoves > 0 || dirtyGridCells > 0) {
             GL42C.glMemoryBarrier(
                 GL42C.GL_UNIFORM_BARRIER_BIT
                     | GL42C.GL_BUFFER_UPDATE_BARRIER_BIT
                     | GL43C.GL_SHADER_STORAGE_BARRIER_BIT
+                    | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT
             );
         }
 
@@ -1603,6 +1661,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindTextureUnit(2, depthTex);
         tracker.bindImageTexture(3, hdrTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
         tracker.bindTextureUnit(4, biomeColorMap.textureId());
+        tracker.bindTextureUnit(10, sectionGridTex.id());
 
         tracker.bindSsboBase(0, sectionTableBuffer.id());
         tracker.bindSsboBase(1, visibleClusterBuffer.id());
@@ -1610,6 +1669,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(3, axisQuadBuffer.id());
         tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
         tracker.bindSsboBase(5, materialTableBuffer.id());
+        tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
+
+        int gridMaskX = sectionTable.maskX();
+        int gridMaskY = sectionTable.maskY();
+        int gridMaskZ = sectionTable.maskZ();
 
         if (shouldUseTileBucketResolve()) {
             int tilesX = Math.max(1, (activeWidth + 7) >>> 3);
@@ -1619,7 +1683,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindSsboBase(6, tileListBuffer.id());
             GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, tileDispatchIndirectBuffer.id());
             try {
-                // Pass 6a: single-bucket tile dispatches (6 tex/img units <= 16, zero switch)
+                // Pass 6a: single-bucket tile dispatches (7 tex/img units <= 16, zero switch)
                 for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                     if (!textureArrayManager.isBucketActive(b)) {
                         continue;
@@ -1629,16 +1693,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(b));
                     GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                     GL41C.glProgramUniform1ui(prog, 1, b * maxTilesPerList);
+                    GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
                     GL43C.glDispatchComputeIndirect((long) b * 16L);
                 }
 
-                // Pass 6b: multi-bucket / legacy-atlas tile dispatch (10 tex/img units <= 16, C4 constant switch)
+                // Pass 6b: multi-bucket / legacy-atlas tile dispatch (11 tex/img units <= 16, C4 constant switch)
                 tracker.useProgram(resolveTileMultiBucketProgram);
                 for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                     tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
                 }
                 GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                 GL41C.glProgramUniform1ui(resolveTileMultiBucketProgram, 1, 5 * maxTilesPerList);
+                GL41C.glProgramUniform4i(resolveTileMultiBucketProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
                 GL43C.glDispatchComputeIndirect(5L * 16L);
             } finally {
                 GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
@@ -1651,6 +1717,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
         }
         GL41C.glProgramUniform4f(resolveMvpProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+        GL41C.glProgramUniform4i(resolveMvpProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
 
         int groupsX = (activeWidth + 7) >>> 3;
         int groupsY = (activeHeight + 7) >>> 3;
@@ -1986,6 +2053,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private void ensureStagingRingCapacity() {
         long required = FrameUboLayout.SIZE_BYTES;
         required += (long) sectionTable.dirtyCount() * SectionInfoLayout.SIZE_BYTES;
+        required += lightPool.requiredDirtyStagingBytes();
         required += (long) materialRegistry.dirtyCount() * MaterialEntryLayout.SIZE_BYTES;
         if (useSectionVisMask && sectionVisDirty) {
             required += (long) sectionVisWordCapacity * 4L;
@@ -2178,8 +2246,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS, RES_TILE_LISTS),
                 Set.of(RES_HDR_COLOR),
                 false,
-                7,
-                10
+                8,
+                11
             ))
             .addPass(new RenderGraphPass(
                 PASS_9_COMPOSITE,
@@ -2555,6 +2623,68 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return lastTotalLeafQuadCount;
     }
 
+    public boolean isSectionLoaded(int secX, int secY, int secZ) {
+        ensureOpen();
+        return sectionTable.getSectionId(secX, secY, secZ) != SectionTableManager.UNLOADED_SECTION_ID;
+    }
+
+    public void updateSectionLight(int sectionId, byte[] voxel4096, int camSecX, int camSecY, int camSecZ) {
+        ensureOpen();
+        lightPool.updateSectionLight(sectionId, voxel4096, camSecX, camSecY, camSecZ);
+    }
+
+    public void updateUniformSectionLight(int sectionId, int skyLight, int blockLight) {
+        ensureOpen();
+        lightPool.setUniformSectionLight(sectionId, skyLight, blockLight);
+    }
+
+    public void updateVoxelLight(
+        int sectionId,
+        int lx,
+        int ly,
+        int lz,
+        int skyLight,
+        int blockLight,
+        int camSecX,
+        int camSecY,
+        int camSecZ
+    ) {
+        ensureOpen();
+        lightPool.updateVoxelLight(sectionId, lx, ly, lz, skyLight, blockLight, camSecX, camSecY, camSecZ);
+    }
+
+    public SparseLightPoolManager lightPool() {
+        return lightPool;
+    }
+
+    public int allocatedLightPages() {
+        return lightPool.allocatedLightPages();
+    }
+
+    public int maxLightPages() {
+        return lightPool.maxLightPages();
+    }
+
+    public long lightEvictionCount() {
+        return lightPool.lightEvictionCount();
+    }
+
+    public long lightUpdateCount() {
+        return lightPool.lightUpdateCount();
+    }
+
+    public int sectionGridTexId() {
+        return sectionGridTex.id();
+    }
+
+    public GlBuffer sparseLightPoolBuffer() {
+        return sparseLightPoolBuffer;
+    }
+
+    public double lastPass4TimeMs() {
+        return profiler.getLastPassTimeMs(PASS_4_TILE_CLASSIFY);
+    }
+
     private static final class DirtySpanList {
         private final int[] starts = new int[MAX_DIRTY_SPANS];
         private final int[] ends = new int[MAX_DIRTY_SPANS];
@@ -2766,6 +2896,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             frameUboBuffer.close();
             sectionTableBuffer.close();
+            sparseLightPoolBuffer.close();
+            sectionGridTex.close();
             axisQuadBuffer.close();
             subVoxelQuadBuffer.close();
             clusterMetaBuffer.close();
@@ -2783,6 +2915,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             textureArrayManager.close();
             biomeColorMap.close();
+            lightPool.close();
             sectionTable.close();
             materialRegistry.close();
 

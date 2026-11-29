@@ -1,8 +1,10 @@
 package com.irisoptimize.bridge.render;
 
+import com.irisoptimize.bridge.meshing.MeshingCaptureContext;
 import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
 import com.irisoptimize.bridge.mixin.SpriteContentsAccessor;
 import com.irisoptimize.coregl.layout.MaterialEntryLayout;
+import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
@@ -16,8 +18,13 @@ import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.metadata.animation.AnimationMetadataSection;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
@@ -268,5 +275,58 @@ final class MinecraftTextureAndBiomeBridge {
             | (buckets.isBucketCompressed(bucket) ? MaterialEntryLayout.PBR_FLAG_BC7 : 0)
             | (interpolated ? MaterialEntryLayout.PBR_FLAG_INTERPOLATED_ANIM : 0);
         return new UploadOutcome(new AllocatedSprite(bucket, baseLayer, frameCount, frameTime, pbrFlags), scratchPtr, scratchBytes);
+    }
+
+    void drainLightDirtySections(
+        MvpRenderPipeline active,
+        long[] keys,
+        int count,
+        byte[] lightVoxelScratch,
+        int camSecX,
+        int camSecY,
+        int camSecZ
+    ) {
+        if (count <= 0) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        LevelLightEngine lightEngine = mc.level.getLightEngine();
+        if (lightEngine == null) {
+            return;
+        }
+        LayerLightEventListener skyListener = lightEngine.getLayerListener(LightLayer.SKY);
+        LayerLightEventListener blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+        if (skyListener == null && blockListener == null) {
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            if (i > 0 && keys[i] == keys[i - 1]) {
+                continue;
+            }
+            long key = keys[i];
+            int secX = IrisOptimizeWorldRenderer.unpackSectionX(key);
+            int secY = IrisOptimizeWorldRenderer.unpackSectionY(key);
+            int secZ = IrisOptimizeWorldRenderer.unpackSectionZ(key);
+            if (!active.isSectionLoaded(secX, secY, secZ)) {
+                continue;
+            }
+            int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+            SectionPos secPos = SectionPos.of(secX, secY, secZ);
+            DataLayer skyLayer = skyListener != null ? skyListener.getDataLayerData(secPos) : null;
+            DataLayer blockLayer = blockListener != null ? blockListener.getDataLayerData(secPos) : null;
+            int uniformEntry = MeshingCaptureContext.extractVoxelLight4096(skyLayer, blockLayer, lightVoxelScratch);
+            if (uniformEntry >= 0) {
+                active.updateUniformSectionLight(
+                    sectionId,
+                    SectionInfoLayout.decodeSkyLight(uniformEntry),
+                    SectionInfoLayout.decodeBlockLight(uniformEntry)
+                );
+            } else {
+                active.updateSectionLight(sectionId, lightVoxelScratch, camSecX, camSecY, camSecZ);
+            }
+        }
     }
 }
