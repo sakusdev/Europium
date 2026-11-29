@@ -33,3 +33,7 @@ Thumbs.db
 *.tmp
 *.log
 SPEC.md
+
+AGENTS.md
+.lwjgl/
+**/.lwjgl/
