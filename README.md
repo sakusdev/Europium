@@ -2,7 +2,7 @@
 
 An OpenGL 4.6 compute-driven terrain renderer for Minecraft 1.21.1 (Fabric / NeoForge). Work in progress.
 
-I named it "Optimized," but it has effectively turned into a redesign.
+I named it "Optimize," but it has effectively turned into a redesign.
 ## Overview
 
 Replaces multi-pass terrain rasterization with a visibility buffer pipeline and GPU-driven culling, falling back to Sodium when OpenGL 4.6 is unavailable.
