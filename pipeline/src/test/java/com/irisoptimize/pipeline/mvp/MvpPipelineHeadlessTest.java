@@ -10,6 +10,10 @@ import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import com.irisoptimize.coregl.math.ReversedZMath;
+import com.irisoptimize.coregl.shader.GlShaderCompiler;
+import com.irisoptimize.coregl.shader.GlslPreprocessor;
+import com.irisoptimize.pipeline.VBufferWord;
+import com.irisoptimize.pipeline.cull.GpuCompactionReference;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -23,10 +27,16 @@ import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL45C;
 import org.lwjgl.system.MemoryUtil;
 
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -240,9 +250,14 @@ class MvpPipelineHeadlessTest {
 
                     GL11C.glFinish();
                     pipeline.profiler().pollAvailableResults();
-                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2_CULL));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2A_CULL));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2A_COMPACT));
                     assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_3A_OPAQUE));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2B_HIZ));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2B_CULL));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2B_COMPACT));
                     assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_3B_CUTOUT));
+                    assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_END_HIZ));
                     assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_6A_RESOLVE));
                     assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_9_COMPOSITE));
 
@@ -2220,6 +2235,415 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearDepthBuf);
                     }
                 }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void twoPassHiZOcclusionAndCameraPanDisocclusionHasZeroMissingPixels() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-2pass-hiz-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matGreen = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:green", 0.5f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    // Cluster 0: Large near green wall at z=10 (plane z=11), x in [4..12], y in [2..14] (world y [66..78])
+                    // Cluster 1: Far red quad at z=2 (plane z=3), x in [7..9], y in [7..9] (world y [71..73])
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 4, 2, 10, 8, 12, 3, false, 0, matGreen, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 4f, 2f, 11f, 12f, 14f, 11f);
+
+                        PackedAxisQuadLayout.write(qPtr, 7, 7, 2, 2, 2, 3, false, 0, matRed, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 7f, 7f, 3f, 9f, 9f, 3f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(90.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer cntReadback = MemoryUtil.memAllocInt(18);
+                    IntBuffer visReadback = MemoryUtil.memAllocInt(4);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Frame 0: cam at (8, 72, 20), hasPrevHiZ=false -> seeds prevHiZ with near green wall
+                        pipeline.frameState().updateFromMatrices(8.0, 72.0, 20.0, 8.0, 72.0, 20.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 1, 0.0f, 1.0f, 0);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        cntReadback.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntReadback);
+                        assertEquals(2, cntReadback.get(5), "Frame 0 has no prevHiZ -> both clusters pass Pass 2a");
+                        assertEquals(0, cntReadback.get(6));
+                        assertEquals(1, cntReadback.get(17), "Frame 0 has 0 cutouts & 0 pass2b opaque -> end Hi-Z skipped");
+
+                        // Frame 1: slight move to (8.05, 72, 20), far red quad STILL occluded by near green wall
+                        pipeline.frameState().updateFromMatrices(8.05, 72.0, 20.0, 8.0, 72.0, 20.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 2, 0.0f, 1.0f, 1);
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        cntReadback.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntReadback);
+                        assertEquals(1, cntReadback.get(5), "Frame 1 Pass 2a must keep only near wall");
+                        assertEquals(1, cntReadback.get(7), "Frame 1 Pass 2a must place occluded far quad in DisoccludedCandidates");
+                        assertEquals(0, cntReadback.get(6), "Frame 1 Pass 2b must confirm far quad remains occluded");
+                        assertEquals(1, cntReadback.get(17), "Frame 1 end Hi-Z must be skipped when pass2bVis==0 && cutout==0");
+
+                        // Frame 2: pan camera sideways to (19.0, 72, 20) -> prevHiZ still saw far quad occluded at (8.05,72,20),
+                        // so Pass 2a queues it as disoccluded candidate, Pass 2b catches it in [N1, N1+N2) with zero pop-in!
+                        pipeline.frameState().updateFromMatrices(19.0, 72.0, 20.0, 8.05, 72.0, 20.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 3, 0.0f, 1.0f, 2);
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        cntReadback.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntReadback);
+                        assertEquals(1, cntReadback.get(5), "Frame 2 Pass 2a must draw near wall (N1=1)");
+                        assertEquals(1, cntReadback.get(7), "Frame 2 Pass 2a must place disoccluded far quad into candidates");
+                        assertEquals(1, cntReadback.get(6), "Frame 2 Pass 2b must recover disoccluded far quad (N2=1)");
+                        assertEquals(2, cntReadback.get(4), "Total visible clusters N1+N2 must equal 2");
+                        assertEquals(0, cntReadback.get(17), "Frame 2 end Hi-Z must rebuild when pass2bOpaque > 0");
+
+                        visReadback.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.visibleClusterBuffer().id(), 0L, visReadback);
+                        assertEquals(0, visReadback.get(0), "VisibleClusterBuffer[0] must be near wall cluster 0");
+                        assertEquals(1, visReadback.get(1), "VisibleClusterBuffer[N1] must be disoccluded far quad cluster 1");
+
+                        GL45C.glGetTextureImage(vanillaColorTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, colorReadback);
+                        GL45C.glGetTextureImage(vanillaDepthTex.id(), 0, GL11C.GL_DEPTH_COMPONENT, GL11C.GL_FLOAT, depthReadback);
+
+                        int[] farPx = projectWorldPointToPixel(pipeline, 8.0, 72.0, 3.0);
+                        int farIdx = (farPx[1] * WIDTH + farPx[0]) * 4;
+                        int r = colorReadback.get(farIdx) & 0xFF;
+                        int g = colorReadback.get(farIdx + 1) & 0xFF;
+                        int b = colorReadback.get(farIdx + 2) & 0xFF;
+                        float d = depthReadback.get(farPx[1] * WIDTH + farPx[0]);
+                        assertTrue(r >= 160 && g < 70 && b < 70,
+                            "Disoccluded far quad must render red with zero missing pixels, got RGB=("
+                                + r + "," + g + "," + b + ")");
+                        assertTrue(d > 0.0f && d < 1.0f, "Disoccluded far quad must write valid depth");
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(cntReadback);
+                        MemoryUtil.memFree(visReadback);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void compactionC2BitExactReadbackMultiDrawIndirectCountAndSubgroupCompile() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(135, 97, "iris-mvp-c2-compaction-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                // 1. Verify BOTH Shared-Memory fallback and Subgroup paths compile cleanly in GL 4.6 Core
+                GlslPreprocessor pre = new GlslPreprocessor((cur, inc) -> {
+                    String path = inc.startsWith("shaders/") ? inc : "shaders/" + inc;
+                    try (InputStream in = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream(path)) {
+                        if (in == null) {
+                            return null;
+                        }
+                        return new GlslPreprocessor.ResolvedInclude(path, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                    }
+                });
+                GlShaderCompiler compiler = new GlShaderCompiler(pre);
+                String compactSrc;
+                try (InputStream in = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream("shaders/cull/compact_prims.comp")) {
+                    assertNotNull(in);
+                    compactSrc = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+                int sharedMemProg = compiler.compileCompute(
+                    "shaders/cull/compact_prims.comp", compactSrc, Map.of(), false, false
+                );
+                assertTrue(sharedMemProg != 0);
+                GL20C.glDeleteProgram(sharedMemProg);
+
+                GlShaderCompiler.SubgroupSupport sgSupport = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext();
+                if (sgSupport.isSupported()) {
+                    int subgroupProg = compiler.compileCompute(
+                        "shaders/cull/compact_prims.comp", compactSrc, Map.of(), false, true
+                    );
+                    assertTrue(subgroupProg != 0);
+                    GL20C.glDeleteProgram(subgroupProg);
+                }
+
+                // 2. Test NPOT (135x97) Hi-Z + C2 GPU compaction bit-exact readback against GpuCompactionReference
+                final int npotW = 135;
+                final int npotH = 97;
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(npotW, npotH)
+                ) {
+                    vanillaColorTex.allocateImmutable(1, GL11C.GL_RGBA8, npotW, npotH);
+                    vanillaColorTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaColorTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    vanillaDepthTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, npotW, npotH);
+                    vanillaDepthTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaDepthTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    vanillaFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, vanillaColorTex, 0);
+                    vanillaFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, vanillaDepthTex, 0);
+                    vanillaFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    vanillaFbo.assertComplete();
+
+                    pipeline.setProfilingEnabled(true);
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matGreen = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:green", 0.5f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matCutout = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:cutout", 0.0f, 0.5f, 0.5f, 0.5f, 0.5f
+                    );
+
+                    // Multiple sections at distinct distances -> distinct Front-to-Back bands
+                    int secNear = pipeline.sectionTable().loadSection(0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));   // z in [0..16]
+                    int secMid = pipeline.sectionTable().loadSection(0, 4, -2, SectionInfoLayout.encodeUniformLightEntry(15, 0));   // z in [-32..-16]
+                    int secFar = pipeline.sectionTable().loadSection(0, 4, -6, SectionInfoLayout.encodeUniformLightEntry(15, 0));   // z in [-96..-80]
+
+                    long axPtr = MemoryUtil.nmemAlloc(4L * PackedAxisQuadLayout.SIZE_BYTES);
+                    long subPtr = MemoryUtil.nmemAlloc(3L * SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        // Cluster 0: secFar L1a opaque (3 quads) -> dist ~ 95m -> band 5
+                        for (int i = 0; i < 3; i++) {
+                            PackedAxisQuadLayout.write(axPtr + (long) i * PackedAxisQuadLayout.SIZE_BYTES,
+                                6 + i, 6, 4, 1, 2, 3, false, 0, matRed, 0, secFar, 0);
+                        }
+                        pipeline.uploadAxisQuads(secFar, axPtr, 3, false);
+
+                        // Cluster 1: secNear L1a opaque (2 quads) -> dist ~ 10m -> band 2
+                        for (int i = 0; i < 2; i++) {
+                            PackedAxisQuadLayout.write(axPtr + (long) i * PackedAxisQuadLayout.SIZE_BYTES,
+                                4 + i, 6, 4, 1, 2, 3, false, 0, matGreen, 0, secNear, 0);
+                        }
+                        pipeline.uploadAxisQuads(secNear, axPtr, 2, false);
+
+                        // Cluster 2: secMid L1b opaque (2 quads) -> dist ~ 42m -> band 4 -> slot 12
+                        for (int i = 0; i < 2; i++) {
+                            SubVoxelQuadLayout.write(subPtr + (long) i * SubVoxelQuadLayout.SIZE_BYTES,
+                                8.0f + i, 6.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f,
+                                matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secMid, 0);
+                        }
+                        pipeline.uploadSubVoxelQuads(secMid, subPtr, 2, false);
+
+                        // Cluster 3: secNear L1b cutout (1 quad) -> slot 17
+                        SubVoxelQuadLayout.write(subPtr,
+                            11.0f, 6.0f, 5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f,
+                            matCutout, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secNear, SubVoxelQuadLayout.FLAG_CUTOUT);
+                        pipeline.uploadSubVoxelQuads(secNear, subPtr, 1, true);
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                        MemoryUtil.nmemFree(subPtr);
+                    }
+
+                    // Reference expectation matching exact cluster upload order and camera at (8, 71, 15)
+                    List<GpuCompactionReference.ClusterCandidate> refCandidates = List.of(
+                        new GpuCompactionReference.ClusterCandidate(0, 0, 3, false, 90.0f, true, false), // band 5 (90m)
+                        new GpuCompactionReference.ClusterCandidate(1, 0, 2, false, 10.0f, true, false), // band 2 (10m)
+                        new GpuCompactionReference.ClusterCandidate(2, 1, 2, false, 42.0f, true, false), // band 4 L1b (slot 12)
+                        new GpuCompactionReference.ClusterCandidate(3, 1, 1, true, 10.0f, true, false)   // cutout L1b (slot 17)
+                    );
+                    GpuCompactionReference.SimulationResult refSim =
+                        GpuCompactionReference.simulateTwoPass(refCandidates, pipeline.clusterCapacity(), 4096);
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) npotW / (float) npotH, 0.05f, 512.0f, proj
+                    );
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
+                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(80 * 4);
+                    IntBuffer visBuf = MemoryUtil.memAllocInt(8);
+                    IntBuffer primBuf = MemoryUtil.memAllocInt(16);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(8.0, 71.0, 15.0, 8.0, 71.0, 15.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, npotW, npotH, 1, 0.0f, 1.0f, 0);
+                        pipeline.renderFrame(vanillaFbo.id(), npotW, npotH, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        pipeline.profiler().pollAvailableResults();
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.PASS_2B_HIZ));
+                        assertTrue(pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_2B_HIZ) >= 0.0);
+
+                        cntBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+                        assertEquals(3, cntBuf.get(0), "Pass 2a opaque must pack 3 non-empty Front-to-Back draws");
+                        assertEquals(1, cntBuf.get(1), "Pass 2a cutout must pack 1 non-empty draw");
+                        assertEquals(4, cntBuf.get(4), "totalVisCount must equal 4");
+                        assertEquals(0, cntBuf.get(8), "visibleOverflowCount must be 0");
+                        assertEquals(8, cntBuf.get(12), "pass2aTotalPrims must equal 8");
+
+                        visBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.visibleClusterBuffer().id(), 0L, visBuf);
+                        Set<Integer> uniqueClusters = new HashSet<>();
+                        for (int i = 0; i < 4; i++) {
+                            int cIdx = visBuf.get(i);
+                            assertTrue(cIdx >= 0 && cIdx < 4, "Unexpected clusterIdx in VisibleClusterBuffer: " + cIdx);
+                            uniqueClusters.add(cIdx);
+                        }
+                        assertEquals(4, uniqueClusters.size(), "All visible cluster IDs must be unique");
+
+                        // Read back GPU DrawIndirectBuffer & CompactedPrimBuffer and verify bit-exact C2 VBufferWords
+                        // and strict Front-to-Back band ordering (band 2 -> band 4 L1b -> band 5)
+                        cmdBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.drawIndirectBuffer().id(), 0L, cmdBuf);
+                        primBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.compactedPrimBuffer().id(), 0L, primBuf);
+
+                        int opaqueDraws = cntBuf.get(0);
+                        assertEquals(refSim.pass2aOpaqueCmds().size(), opaqueDraws);
+                        for (int d = 0; d < opaqueDraws; d++) {
+                            int gpuCount = cmdBuf.get((36 + d) * 4);
+                            int gpuInstance = cmdBuf.get((36 + d) * 4 + 1);
+                            int gpuFirst = cmdBuf.get((36 + d) * 4 + 2);
+                            int gpuBaseInst = cmdBuf.get((36 + d) * 4 + 3);
+                            GpuCompactionReference.IndirectCommand refCmd = refSim.pass2aOpaqueCmds().get(d);
+                            assertEquals(refCmd.countVertices(), gpuCount);
+                            assertEquals(1, gpuInstance);
+                            assertEquals(refCmd.firstVertex(), gpuFirst);
+                            assertEquals(0, gpuBaseInst);
+                        }
+
+                        // Verify every 32-bit word in CompactedPrimBuffer matches C2 layout and slot's expected cluster/prims
+                        // Raw slot order in CompactedPrimBuffer is: slot 2 (c1, 2 prims), slot 5 (c0, 3 prims),
+                        // slot 12 (c2, 2 prims), slot 17 (c3, 1 prim), while DrawIndirectBuffer orders draws
+                        // strictly Front-to-Back by band (band 2 -> band 4 -> band 5).
+                        int[] expectedClusterPerPrim = {1, 1, 0, 0, 0, 2, 2, 3};
+                        int[] expectedLocalPrim = {0, 1, 0, 1, 2, 0, 1, 0};
+                        boolean[] expectedCutout = {false, false, false, false, false, false, false, true};
+                        int totalPrims = cntBuf.get(12);
+                        assertEquals(8, totalPrims);
+                        for (int p = 0; p < totalPrims; p++) {
+                            int gpuWord = primBuf.get(p);
+                            int visIdx = VBufferWord.unpackVisibleClusterIdx(gpuWord);
+                            int localPrim = VBufferWord.unpackLocalPrimId(gpuWord);
+                            boolean cutoutFlag = VBufferWord.unpackFlag(gpuWord);
+                            assertTrue(visIdx >= 0 && visIdx < 4);
+                            int gpuClusterIdx = visBuf.get(visIdx);
+                            assertEquals(expectedClusterPerPrim[p], gpuClusterIdx, "Front-to-Back slot order mismatch at prim " + p);
+                            assertEquals(expectedLocalPrim[p], localPrim);
+                            assertEquals(expectedCutout[p], cutoutFlag);
+                            assertEquals(
+                                GpuCompactionReference.packVBufferWord(visIdx, expectedLocalPrim[p], expectedCutout[p]),
+                                gpuWord
+                            );
+                        }
+                    } finally {
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(cntBuf);
+                        MemoryUtil.memFree(cmdBuf);
+                        MemoryUtil.memFree(visBuf);
+                        MemoryUtil.memFree(primBuf);
+                    }
+                }
+
                 assertEquals(0, debugMessenger.highOrMediumCount(),
                     "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
             }

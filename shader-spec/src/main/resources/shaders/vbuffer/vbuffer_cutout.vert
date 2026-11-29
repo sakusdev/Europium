@@ -33,7 +33,6 @@ layout(std430, binding = 6) readonly buffer MaterialTableBuffer {
 };
 
 layout(location = 0) uniform uint u_LayerBase;
-layout(location = 1) uniform uint u_LayerKind; // 0 = Layer 1a (PackedAxisQuad), 1 = Layer 1b (SubVoxelQuad)
 
 layout(location = 0) flat out uint v_VisWord;
 layout(location = 1) out vec2 v_LocalUv;
@@ -58,6 +57,7 @@ void main() {
 
     uint clusterIdx = b_VisibleClusterMeta[visClusterIdx];
     ClusterMeta meta = b_Clusters[clusterIdx];
+    uint layerID = meta.layerAndFlags & 0x7u;
     uint primIndex = meta.primitiveOffset + localPrimID;
 
     vec3 localPos;
@@ -68,7 +68,7 @@ void main() {
     float uvPerWorld;
     uint sectionID;
     uint materialID;
-    if (u_LayerKind == 0u) {
+    if (layerID == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIndex];
         vec3 origin;
         vec3 axisU;
@@ -111,7 +111,7 @@ void main() {
     v_LocalUv = localUv;
     v_AtlasUvRect = mat.atlasUvRect;
     v_AlphaCutoff = mat.alphaCutoff;
-    v_IsAxisQuad = (u_LayerKind == 0u) ? 1u : 0u;
+    v_IsAxisQuad = (layerID == 0u) ? 1u : 0u;
     v_CamRelPos = camRel;
     v_Normal = normal;
     v_SizeWH = sizeWH;

@@ -29,7 +29,6 @@ layout(std430, binding = 5) readonly buffer ClusterMetaBuffer {
 };
 
 layout(location = 0) uniform uint u_LayerBase;
-layout(location = 1) uniform uint u_LayerKind; // 0 = Layer 1a (PackedAxisQuad), 1 = Layer 1b (SubVoxelQuad)
 
 layout(location = 0) flat out uint v_VisWord;
 
@@ -46,11 +45,12 @@ void main() {
 
     uint clusterIdx = b_VisibleClusterMeta[visClusterIdx];
     ClusterMeta meta = b_Clusters[clusterIdx];
+    uint layerID = meta.layerAndFlags & 0x7u;
     uint primIndex = meta.primitiveOffset + localPrimID;
 
     vec3 localPos;
     uint sectionID;
-    if (u_LayerKind == 0u) {
+    if (layerID == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIndex];
         vec3 unusedNormal;
         vec2 unusedUv;

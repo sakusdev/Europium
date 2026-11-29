@@ -20,9 +20,13 @@
     {
       "id": "pass2a_cull_prev_hiz",
       "stage": "compute",
+      "shaders": {
+        "cull": "shaders/cull/pass2a_cull.comp",
+        "compact": "shaders/cull/compact_prims.comp"
+      },
       "reads": [],
       "writes": ["visible_pass1", "disoccluded_candidates"],
-      "maxSsboBindings": 8,
+      "maxSsboBindings": 7,
       "maxComputeTexUnits": 1
     },
     {
@@ -39,9 +43,14 @@
     {
       "id": "pass2b_hiz_and_cull2",
       "stage": "compute",
+      "shaders": {
+        "hiz": "shaders/cull/spd_hiz.comp",
+        "cull": "shaders/cull/pass2b_cull.comp",
+        "compact": "shaders/cull/compact_prims.comp"
+      },
       "reads": ["depth", "disoccluded_candidates"],
       "writes": ["hiz", "visible_pass2"],
-      "maxSsboBindings": 7,
+      "maxSsboBindings": 6,
       "maxComputeTexUnits": 7
     },
     {

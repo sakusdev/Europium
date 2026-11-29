@@ -1,0 +1,17 @@
+#version 460 core
+
+// Copies Reversed-Z GL_DEPTH_COMPONENT32F mip 0 into GL_R32F Hi-Z mip 0 (0 SSBOs, 2 tex/img units <= 16).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_DepthTex;
+layout(r32f, binding = 1) writeonly uniform image2D u_HiZMip0;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(u_HiZMip0);
+    if (pixel.x >= dims.x || pixel.y >= dims.y) {
+        return;
+    }
+    float depth = texelFetch(u_DepthTex, pixel, 0).r;
+    imageStore(u_HiZMip0, pixel, vec4(depth, 0.0, 0.0, 0.0));
+}

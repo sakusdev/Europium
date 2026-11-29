@@ -780,7 +780,7 @@ public final class IrisOptimizeWorldRenderer {
             var prof = active.profiler();
             LOGGER.info(
                 String.format(
-                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d gpuMs=[cull=%.3f p3a=%.3f p3b=%.3f res=%.3f comp=%.3f]",
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] p2aVis=%d p2bVis=%d disCand=%d ovf=%d endHiZSkip=%s cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d gpuMs=[p2a=%.3f p2aCmp=%.3f p3a=%.3f hiz=%.3f p2b=%.3f p2bCmp=%.3f p3b=%.3f endHiz=%.3f res=%.3f comp=%.3f]",
                     fps,
                     avgCpuMs,
                     avgDmaKb,
@@ -793,14 +793,24 @@ public final class IrisOptimizeWorldRenderer {
                     profileGreedyAxisQuadsSum,
                     profileRawAxisQuadsSum,
                     greedyPct,
+                    active.lastPass2aVisCount(),
+                    active.lastPass2bVisCount(),
+                    active.lastDisoccludedCandCount(),
+                    active.lastVisibleOverflowCount(),
+                    active.lastEndHiZSkipped(),
                     active.lastCulledBackfaceCount(),
                     promotedLeaves,
                     totalLeaves,
                     leafSolidPct,
                     active.allocatedClusterCount(),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2_CULL),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_CULL),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_COMPACT),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3A_OPAQUE),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_HIZ),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_CULL),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_COMPACT),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3B_CUTOUT),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_END_HIZ),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)
                 )

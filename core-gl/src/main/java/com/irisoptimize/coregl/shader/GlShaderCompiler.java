@@ -6,6 +6,7 @@ import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL41C;
 import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.GLCapabilities;
+import org.lwjgl.opengl.KHRShaderSubgroup;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -37,6 +38,24 @@ public final class GlShaderCompiler {
         }
     }
 
+    public record SubgroupSupport(boolean hasExtension, boolean computeSupported, boolean arithmeticSupported) {
+        public boolean isSupported() {
+            return hasExtension && computeSupported && arithmeticSupported;
+        }
+
+        public static SubgroupSupport detectFromCurrentContext() {
+            GLCapabilities caps = GL.getCapabilities();
+            if (!caps.GL_KHR_shader_subgroup) {
+                return new SubgroupSupport(false, false, false);
+            }
+            int supportedStages = GL11C.glGetInteger(KHRShaderSubgroup.GL_SUBGROUP_SUPPORTED_STAGES_KHR);
+            int supportedFeatures = GL11C.glGetInteger(KHRShaderSubgroup.GL_SUBGROUP_SUPPORTED_FEATURES_KHR);
+            boolean compute = (supportedStages & GL43C.GL_COMPUTE_SHADER_BIT) != 0;
+            boolean arithmetic = (supportedFeatures & KHRShaderSubgroup.GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR) != 0;
+            return new SubgroupSupport(true, compute, arithmetic);
+        }
+    }
+
     private final GlslPreprocessor preprocessor;
 
     public GlShaderCompiler(GlslPreprocessor preprocessor) {
@@ -57,8 +76,27 @@ public final class GlShaderCompiler {
         Map<String, String> defines,
         boolean requestFp16
     ) throws IOException {
+        return compileCompute(rootPath, source, defines, requestFp16, false);
+    }
+
+    public int compileCompute(
+        String rootPath,
+        String source,
+        Map<String, String> defines,
+        boolean requestFp16,
+        boolean requestSubgroup
+    ) throws IOException {
         Fp16Support fp16 = requestFp16 ? Fp16Support.detectFromCurrentContext() : new Fp16Support(false, false);
-        Map<String, String> effectiveDefines = buildEffectiveDefines(defines, requestFp16, fp16);
+        SubgroupSupport subgroup = requestSubgroup
+            ? SubgroupSupport.detectFromCurrentContext()
+            : new SubgroupSupport(false, false, false);
+        Map<String, String> effectiveDefines = buildEffectiveDefines(
+            defines,
+            requestFp16,
+            fp16,
+            requestSubgroup,
+            subgroup
+        );
         String expanded = preprocessor.preprocess(rootPath, source);
         String finalSource = injectDefinesAfterVersion(expanded, effectiveDefines);
         return linkComputeProgram(rootPath, finalSource);
@@ -71,9 +109,29 @@ public final class GlShaderCompiler {
         Map<String, String> defines,
         boolean requestFp16
     ) throws IOException {
+        return compileComputeCached(cache, rootPath, source, defines, requestFp16, false);
+    }
+
+    public int compileComputeCached(
+        ProgramBinaryCache cache,
+        String rootPath,
+        String source,
+        Map<String, String> defines,
+        boolean requestFp16,
+        boolean requestSubgroup
+    ) throws IOException {
         Objects.requireNonNull(cache, "cache");
         Fp16Support fp16 = requestFp16 ? Fp16Support.detectFromCurrentContext() : new Fp16Support(false, false);
-        Map<String, String> effectiveDefines = buildEffectiveDefines(defines, requestFp16, fp16);
+        SubgroupSupport subgroup = requestSubgroup
+            ? SubgroupSupport.detectFromCurrentContext()
+            : new SubgroupSupport(false, false, false);
+        Map<String, String> effectiveDefines = buildEffectiveDefines(
+            defines,
+            requestFp16,
+            fp16,
+            requestSubgroup,
+            subgroup
+        );
         String expanded = preprocessor.preprocess(rootPath, source);
         String key = ProgramBinaryCache.computeCacheKeyForCurrentContext(List.of(expanded), effectiveDefines);
 
@@ -148,6 +206,16 @@ public final class GlShaderCompiler {
         boolean requestFp16,
         Fp16Support fp16Support
     ) {
+        return buildEffectiveDefines(userDefines, requestFp16, fp16Support, false, null);
+    }
+
+    public static Map<String, String> buildEffectiveDefines(
+        Map<String, String> userDefines,
+        boolean requestFp16,
+        Fp16Support fp16Support,
+        boolean requestSubgroup,
+        SubgroupSupport subgroupSupport
+    ) {
         TreeMap<String, String> merged = new TreeMap<>();
         if (userDefines != null) {
             merged.putAll(userDefines);
@@ -159,6 +227,9 @@ public final class GlShaderCompiler {
             } else if (fp16Support.hasAmdGpuShaderHalfFloat()) {
                 merged.put("HAS_AMD_GPU_SHADER_HALF_FLOAT", "1");
             }
+        }
+        if (requestSubgroup && subgroupSupport != null && subgroupSupport.isSupported()) {
+            merged.put("USE_SUBGROUP", "1");
         }
         return merged;
     }
