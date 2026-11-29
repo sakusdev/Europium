@@ -26,6 +26,13 @@ public final class IrisOptimizeBootstrap {
     public static final String GL_DEBUG_ENV = "IRISOPTIMIZE_GL_DEBUG";
     public static final String PROFILE_LOG_PROPERTY = "irisoptimize.profileLog";
     public static final String PROFILE_LOG_ENV = "IRISOPTIMIZE_PROFILE_LOG";
+    public static final String SPIKE_LOG_PROPERTY = "irisoptimize.spikeLog";
+    public static final String SPIKE_LOG_ENV = "IRISOPTIMIZE_SPIKE_LOG";
+    public static final String SPIKE_THRESHOLD_MS_PROPERTY = "irisoptimize.spikeThresholdMs";
+    public static final String SPIKE_THRESHOLD_MS_ENV = "IRISOPTIMIZE_SPIKE_THRESHOLD_MS";
+    public static final double DEFAULT_SPIKE_THRESHOLD_MS = 20.0;
+    public static final String GC_LOG_PROPERTY = "irisoptimize.gcLog";
+    public static final String GC_LOG_ENV = "IRISOPTIMIZE_GC_LOG";
     public static final String LEAF_SOLIDIFY_DISTANCE_PROPERTY = "irisoptimize.leafSolidifyDistance";
     public static final String LEAF_SOLIDIFY_DISTANCE_ENV = "IRISOPTIMIZE_LEAF_SOLIDIFY_DISTANCE";
     public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
@@ -53,9 +60,14 @@ public final class IrisOptimizeBootstrap {
         dhCompat = new DistantHorizonsCompat(modLoadedCheck);
         initialized = true;
         LOGGER.info(
-            "Initialized {} (VoxelClipmaps={})",
+            "Initialized {} (VoxelClipmaps={}, profileLog={}, spikeLog={}, spikeThresholdMs={}, glDebug={}, forceFallback={})",
             IrisOptimizeConstants.MOD_NAME,
-            dhCompat.shouldEnableVoxelClipmaps() ? "enabled" : "disabled (Distant Horizons detected)"
+            dhCompat.shouldEnableVoxelClipmaps() ? "enabled" : "disabled (Distant Horizons detected)",
+            isProfileLogEnabled(),
+            isSpikeLogEnabled(),
+            getSpikeThresholdMs(),
+            isGlDebugEnabled(),
+            isForcedFallbackConfigured()
         );
     }
 
@@ -94,6 +106,43 @@ public final class IrisOptimizeBootstrap {
 
     public static boolean isProfileLogEnabled(String propertyValue, String envValue) {
         return isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static boolean isSpikeLogEnabled() {
+        return isSpikeLogEnabled(
+            System.getProperty(SPIKE_LOG_PROPERTY, "false"),
+            System.getenv(SPIKE_LOG_ENV),
+            isProfileLogEnabled()
+        );
+    }
+
+    public static boolean isSpikeLogEnabled(String propertyValue, String envValue) {
+        return isSpikeLogEnabled(propertyValue, envValue, isProfileLogEnabled());
+    }
+
+    public static boolean isSpikeLogEnabled(String propertyValue, String envValue, boolean profileLogEnabled) {
+        return profileLogEnabled || isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static double getSpikeThresholdMs() {
+        return parseSpikeThresholdMs(
+            System.getProperty(SPIKE_THRESHOLD_MS_PROPERTY),
+            System.getenv(SPIKE_THRESHOLD_MS_ENV)
+        );
+    }
+
+    public static double parseSpikeThresholdMs(String propertyValue, String envValue) {
+        String candidate = (propertyValue != null && !propertyValue.isBlank()) ? propertyValue : envValue;
+        if (candidate != null && !candidate.isBlank()) {
+            try {
+                double parsed = Double.parseDouble(candidate.trim());
+                if (Double.isFinite(parsed) && parsed > 0.0) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return DEFAULT_SPIKE_THRESHOLD_MS;
     }
 
     public static float getLeafSolidifyDistance() {

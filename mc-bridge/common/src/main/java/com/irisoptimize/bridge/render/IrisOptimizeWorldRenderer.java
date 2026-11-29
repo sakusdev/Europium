@@ -27,6 +27,8 @@ import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -71,10 +73,11 @@ public final class IrisOptimizeWorldRenderer {
     private final int[] biomeFoliageScratch = new int[256];
     private final boolean[] biomeRingValid = new boolean[BIOME_RING_SLOTS];
     private final long[] biomeRingKeys = new long[BIOME_RING_SLOTS];
-    private final int[] spriteUploadScratchBytesBox = new int[1];
+    private final int[] spriteUploadScratchBytesBox = new int[2];
     private final GlPixelUnpackState.Snapshot spriteUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private long spriteUploadScratchPtr;
     private Object mcBridgeHelper;
+    private final List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
 
     private final long[] lightDirtyRing = new long[LIGHT_DIRTY_QUEUE_CAP];
     private final long[] lightDrainScratch = new long[LIGHT_DIRTY_QUEUE_CAP];
@@ -103,6 +106,18 @@ public final class IrisOptimizeWorldRenderer {
     private long profileDmaBytesSum;
     private long profileRawAxisQuadsSum;
     private long profileGreedyAxisQuadsSum;
+
+    private long prevFrameEndNs;
+    private long prevTotalGcCount;
+    private long prevTotalGcTimeMs;
+    private long pendingSectionUploadNs;
+    private int pendingUploadedSections;
+    private int pendingBiomeCols;
+    private int pendingUploadedSprites;
+    private long pendingLightUpdateNs;
+    private int pendingLightSections;
+    private String cachedSpikeThresholdProp;
+    private double cachedSpikeThresholdMs = IrisOptimizeBootstrap.DEFAULT_SPIKE_THRESHOLD_MS;
 
     IrisOptimizeWorldRenderer() {
     }
@@ -177,26 +192,31 @@ public final class IrisOptimizeWorldRenderer {
     }
 
     private void drainLightDirtySections(MvpRenderPipeline active, int camSecX, int camSecY, int camSecZ) {
-        int count;
-        synchronized (lightDirtyRing) {
-            count = lightDirtyCount;
-            if (count == 0) {
+        long t0 = System.nanoTime();
+        try {
+            int count;
+            synchronized (lightDirtyRing) {
+                count = lightDirtyCount;
+                if (count == 0) {
+                    return;
+                }
+                for (int i = 0; i < count; i++) {
+                    lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
+                }
+                lightDirtyHead = 0;
+                lightDirtyTail = 0;
+                lightDirtyCount = 0;
+            }
+            if (!MC_RUNTIME_AVAILABLE) {
                 return;
             }
-            for (int i = 0; i < count; i++) {
-                lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
-            }
-            lightDirtyHead = 0;
-            lightDirtyTail = 0;
-            lightDirtyCount = 0;
+            Arrays.sort(lightDrainScratch, 0, count);
+            pendingLightSections += getOrCreateMcBridgeHelper().drainLightDirtySections(
+                active, lightDrainScratch, count, lightVoxelScratch, camSecX, camSecY, camSecZ
+            );
+        } finally {
+            pendingLightUpdateNs += System.nanoTime() - t0;
         }
-        if (!MC_RUNTIME_AVAILABLE) {
-            return;
-        }
-        Arrays.sort(lightDrainScratch, 0, count);
-        getOrCreateMcBridgeHelper().drainLightDirtySections(
-            active, lightDrainScratch, count, lightVoxelScratch, camSecX, camSecY, camSecZ
-        );
     }
 
     public void installSectionEvictionHook(MvpRenderPipeline active) {
@@ -218,30 +238,43 @@ public final class IrisOptimizeWorldRenderer {
         if (!RendererFallbackHooks.shouldInterceptMeshing()) {
             return;
         }
-        MvpRenderPipeline active = ensurePipelineInitialized();
-        if (active == null) {
-            return;
+        long t0 = System.nanoTime();
+        try {
+            MvpRenderPipeline active = ensurePipelineInitialized();
+            if (active == null) {
+                return;
+            }
+            int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+            if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
+                sectionId = active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
+            }
+            preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
+        } finally {
+            pendingSectionUploadNs += System.nanoTime() - t0;
         }
-        int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
-        if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
-            sectionId = active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
-        }
-        preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
     }
 
     /**
      * Unloads a chunk section and deactivates its GPU clusters when Sodium removes it.
      */
     public void onSectionRemoved(int secX, int secY, int secZ) {
-        preRegisteredSectionIds.remove(packSectionKey(secX, secY, secZ));
-        MvpRenderPipeline active = this.pipeline;
-        if (active == null) {
-            return;
-        }
-        int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
-        if (sectionId != SectionTableManager.UNLOADED_SECTION_ID) {
-            active.removeSectionGeometry(sectionId);
-            active.sectionTable().unloadSectionById(sectionId);
+        long t0 = System.nanoTime();
+        boolean trackTime = this.pipeline != null || RendererFallbackHooks.shouldInterceptMeshing();
+        try {
+            preRegisteredSectionIds.remove(packSectionKey(secX, secY, secZ));
+            MvpRenderPipeline active = this.pipeline;
+            if (active == null) {
+                return;
+            }
+            int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+            if (sectionId != SectionTableManager.UNLOADED_SECTION_ID) {
+                active.removeSectionGeometry(sectionId);
+                active.sectionTable().unloadSectionById(sectionId);
+            }
+        } finally {
+            if (trackTime) {
+                pendingSectionUploadNs += System.nanoTime() - t0;
+            }
         }
     }
 
@@ -255,45 +288,51 @@ public final class IrisOptimizeWorldRenderer {
             || filteredResults.isEmpty()) {
             return;
         }
-        MvpRenderPipeline active = ensurePipelineInitialized();
-        if (active == null) {
-            return;
-        }
+        long t0 = System.nanoTime();
+        try {
+            MvpRenderPipeline active = ensurePipelineInitialized();
+            if (active == null) {
+                return;
+            }
 
-        for (int i = 0, n = filteredResults.size(); i < n; i++) {
-            BuilderTaskOutput out = filteredResults.get(i);
-            if (!(out instanceof ChunkBuildOutput buildOutput)) {
-                continue;
+            for (int i = 0, n = filteredResults.size(); i < n; i++) {
+                BuilderTaskOutput out = filteredResults.get(i);
+                if (!(out instanceof ChunkBuildOutput buildOutput)) {
+                    continue;
+                }
+                IrisOptSectionPayloadHolder holder = (IrisOptSectionPayloadHolder) (Object) buildOutput;
+                SectionMeshPayload payload = holder.irisOpt$getPayload();
+                int secX;
+                int secY;
+                int secZ;
+                if (payload != null) {
+                    secX = payload.secX();
+                    secY = payload.secY();
+                    secZ = payload.secZ();
+                } else if (buildOutput.render != null) {
+                    secX = buildOutput.render.getChunkX();
+                    secY = buildOutput.render.getChunkY();
+                    secZ = buildOutput.render.getChunkZ();
+                } else {
+                    continue;
+                }
+                try {
+                    applySectionPayload(active, secX, secY, secZ, payload);
+                    pendingUploadedSections++;
+                } catch (RuntimeException ex) {
+                    LOGGER.warn(
+                        "Skipping section ({}, {}, {}) upload due to pipeline capacity/state error: {}",
+                        secX,
+                        secY,
+                        secZ,
+                        ex.getMessage()
+                    );
+                } finally {
+                    holder.irisOpt$clearAndClosePayload();
+                }
             }
-            IrisOptSectionPayloadHolder holder = (IrisOptSectionPayloadHolder) (Object) buildOutput;
-            SectionMeshPayload payload = holder.irisOpt$getPayload();
-            int secX;
-            int secY;
-            int secZ;
-            if (payload != null) {
-                secX = payload.secX();
-                secY = payload.secY();
-                secZ = payload.secZ();
-            } else if (buildOutput.render != null) {
-                secX = buildOutput.render.getChunkX();
-                secY = buildOutput.render.getChunkY();
-                secZ = buildOutput.render.getChunkZ();
-            } else {
-                continue;
-            }
-            try {
-                applySectionPayload(active, secX, secY, secZ, payload);
-            } catch (RuntimeException ex) {
-                LOGGER.warn(
-                    "Skipping section ({}, {}, {}) upload due to pipeline capacity/state error: {}",
-                    secX,
-                    secY,
-                    secZ,
-                    ex.getMessage()
-                );
-            } finally {
-                holder.irisOpt$clearAndClosePayload();
-            }
+        } finally {
+            pendingSectionUploadNs += System.nanoTime() - t0;
         }
     }
 
@@ -708,6 +747,9 @@ public final class IrisOptimizeWorldRenderer {
         }
         terrainRenderedThisFrame = true;
 
+        long frameCpuStartNs = System.nanoTime();
+        long preFrameSectionUploadNs = pendingSectionUploadNs;
+
         int prevSynced = syncedMaterialCount;
         int newSynced = materialMapper.syncToRegistry(active.materialRegistry(), prevSynced);
         if (newSynced > prevSynced && active.isTextureArraysEnabled()) {
@@ -715,8 +757,6 @@ public final class IrisOptimizeWorldRenderer {
         }
         syncedMaterialCount = newSynced;
 
-        boolean profileLog = IrisOptimizeBootstrap.isProfileLogEnabled();
-        long t0 = profileLog ? System.nanoTime() : 0L;
         drainLightDirtySections(
             active,
             active.frameState().camBlockX() >> 4,
@@ -724,11 +764,60 @@ public final class IrisOptimizeWorldRenderer {
             active.frameState().camBlockZ() >> 4
         );
         active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
-        if (profileLog) {
-            recordProfileSample(active, System.nanoTime() - t0);
-        }
 
         commitFrameHistory(camX, camY, camZ, currView16);
+
+        long frameEndNs = System.nanoTime();
+        long ourCpuNs = preFrameSectionUploadNs + (frameEndNs - frameCpuStartNs);
+        double ourCpuMs = ourCpuNs / 1_000_000.0;
+        double frameWallMs = prevFrameEndNs != 0L ? (frameEndNs - prevFrameEndNs) / 1_000_000.0 : ourCpuMs;
+        prevFrameEndNs = frameEndNs;
+
+        long currGcCount = sumGcCount();
+        long currGcTimeMs = sumGcTimeMs();
+        long gcCountDelta = Math.max(0L, currGcCount - prevTotalGcCount);
+        long gcTimeMsDelta = Math.max(0L, currGcTimeMs - prevTotalGcTimeMs);
+        prevTotalGcCount = currGcCount;
+        prevTotalGcTimeMs = currGcTimeMs;
+
+        boolean spikeLogEnabled = IrisOptimizeBootstrap.isSpikeLogEnabled();
+        boolean profileLogEnabled = IrisOptimizeBootstrap.isProfileLogEnabled();
+        if (spikeLogEnabled) {
+            double thresholdMs = resolveSpikeThresholdMsZeroAlloc();
+            if (frameWallMs > thresholdMs || ourCpuMs > thresholdMs) {
+                LOGGER.warn(
+                    String.format(
+                        "Spike: totalMs=%.2f ourCpuMs=%.2f sectionUploadMs=%.2f(secs=%d,biomeCols=%d,sprites=%d) lightUpdateMs=%.2f(secs=%d) defragOrResizeMs=%.2f(defrag=%d,resize=%d) fenceWaitMs=%.2f gpuDispatchMs=%.2f gcDelta=[+%d/%dms]",
+                        frameWallMs,
+                        ourCpuMs,
+                        pendingSectionUploadNs / 1_000_000.0,
+                        pendingUploadedSections,
+                        pendingBiomeCols,
+                        pendingUploadedSprites,
+                        pendingLightUpdateNs / 1_000_000.0,
+                        pendingLightSections,
+                        active.lastDefragOrResizeNs() / 1_000_000.0,
+                        active.lastIdleDefragMoves(),
+                        active.lastFrameResizes(),
+                        active.lastFenceWaitNs() / 1_000_000.0,
+                        active.lastGpuDispatchNs() / 1_000_000.0,
+                        gcCountDelta,
+                        gcTimeMsDelta
+                    )
+                );
+            }
+        }
+
+        pendingSectionUploadNs = 0L;
+        pendingUploadedSections = 0;
+        pendingBiomeCols = 0;
+        pendingUploadedSprites = 0;
+        pendingLightUpdateNs = 0L;
+        pendingLightSections = 0;
+
+        if (profileLogEnabled) {
+            recordProfileSample(active, ourCpuNs);
+        }
     }
 
     boolean tryPrepareFrameState(
@@ -901,6 +990,48 @@ public final class IrisOptimizeWorldRenderer {
         profileDmaBytesSum = 0L;
         profileRawAxisQuadsSum = 0L;
         profileGreedyAxisQuadsSum = 0L;
+        prevFrameEndNs = 0L;
+        prevTotalGcCount = sumGcCount();
+        prevTotalGcTimeMs = sumGcTimeMs();
+        pendingSectionUploadNs = 0L;
+        pendingUploadedSections = 0;
+        pendingBiomeCols = 0;
+        pendingUploadedSprites = 0;
+        pendingLightUpdateNs = 0L;
+        pendingLightSections = 0;
+        cachedSpikeThresholdProp = System.getProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
+        cachedSpikeThresholdMs = IrisOptimizeBootstrap.getSpikeThresholdMs();
+    }
+
+    private long sumGcCount() {
+        long total = 0L;
+        for (int i = 0, n = gcBeans.size(); i < n; i++) {
+            long c = gcBeans.get(i).getCollectionCount();
+            if (c > 0L) {
+                total += c;
+            }
+        }
+        return total;
+    }
+
+    private long sumGcTimeMs() {
+        long total = 0L;
+        for (int i = 0, n = gcBeans.size(); i < n; i++) {
+            long t = gcBeans.get(i).getCollectionTime();
+            if (t > 0L) {
+                total += t;
+            }
+        }
+        return total;
+    }
+
+    private double resolveSpikeThresholdMsZeroAlloc() {
+        String prop = System.getProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
+        if (prop != cachedSpikeThresholdProp) {
+            cachedSpikeThresholdProp = prop;
+            cachedSpikeThresholdMs = IrisOptimizeBootstrap.getSpikeThresholdMs();
+        }
+        return cachedSpikeThresholdMs;
     }
 
     private void recordProfileSample(MvpRenderPipeline active, long cpuNs) {
@@ -926,7 +1057,7 @@ public final class IrisOptimizeWorldRenderer {
             var prof = active.profiler();
             LOGGER.info(
                 String.format(
-                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] p2aVis=%d p2bVis=%d disCand=%d ovf=%d endHiZSkip=%s cullBack=%d leafSolid=%d/%d (%.1f%%) clusters=%d lightPages=%d/%d lightEvict=%d lightUpd=%d gpuMs=[p2a=%.3f p2aCmp=%.3f p3a=%.3f hiz=%.3f p2b=%.3f p2bCmp=%.3f p3b=%.3f endHiz=%.3f p4=%.3f res=%.3f comp=%.3f]",
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] visCl=[tot=%d cull1=%d cull2=%d disCand=%d ovf=%d back=%d] compPrims=[p2a=%d p2bOp=%d cut1=%d cut2=%d] draws=[3a1=%d 3a2=%d 3b1=%d 3b2=%d] endHiZSkip=%s leafSolid=%d/%d (%.1f%%) clusters=%d lightPages=%d/%d lightEvict=%d lightUpd=%d gpuMs=[upDef=%.3f cull1=%.3f sort1=%.3f compact1=%.3f p3a_1=%.3f hiz2=%.3f cull2=%.3f sort2=%.3f compact2=%.3f p3a_2=%.3f p3b_1=%.3f p3b_2=%.3f hiz1_end=%.3f p4=%.3f res(clr=%.3f,6a=%.3f,6b=%.3f) comp=%.3f]",
                     fps,
                     avgCpuMs,
                     avgDmaKb,
@@ -939,12 +1070,21 @@ public final class IrisOptimizeWorldRenderer {
                     profileGreedyAxisQuadsSum,
                     profileRawAxisQuadsSum,
                     greedyPct,
+                    active.lastTotalVisClusterCount(),
                     active.lastPass2aVisCount(),
                     active.lastPass2bVisCount(),
                     active.lastDisoccludedCandCount(),
                     active.lastVisibleOverflowCount(),
-                    active.lastEndHiZSkipped(),
                     active.lastCulledBackfaceCount(),
+                    active.lastPass2aTotalPrims(),
+                    active.lastPass2bOpaquePrims(),
+                    active.lastPass2aCutoutPrims(),
+                    active.lastPass2bCutoutPrims(),
+                    active.lastOpaque2aDraws(),
+                    active.lastOpaque2bDraws(),
+                    active.lastCutout2aDraws(),
+                    active.lastCutout2bDraws(),
+                    active.lastEndHiZSkipped(),
                     promotedLeaves,
                     totalLeaves,
                     leafSolidPct,
@@ -953,16 +1093,23 @@ public final class IrisOptimizeWorldRenderer {
                     active.maxLightPages(),
                     active.lightEvictionCount(),
                     active.lightUpdateCount(),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_UPLOAD_DEFRAG),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_CULL),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2A_COMPACT),
+                    active.getLastSortTimeMs(0),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_COMPACT_1),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3A_OPAQUE),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_HIZ),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_CULL),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2B_COMPACT),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3B_CUTOUT),
+                    active.getLastSortTimeMs(1),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_COMPACT_2),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_P3A_2),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_P3B_1),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_P3B_2),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_END_HIZ),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_4_TILE_CLASSIFY),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_CLEAR),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6A),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6B),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)
                 )
             );
@@ -984,7 +1131,7 @@ public final class IrisOptimizeWorldRenderer {
         if (!MC_RUNTIME_AVAILABLE || active.sectionTable() == null) {
             return;
         }
-        getOrCreateMcBridgeHelper().extractChunkBiomeColorsIfNeeded(
+        if (getOrCreateMcBridgeHelper().extractChunkBiomeColorsIfNeeded(
             active,
             secX,
             secY,
@@ -993,13 +1140,16 @@ public final class IrisOptimizeWorldRenderer {
             biomeFoliageScratch,
             biomeRingValid,
             biomeRingKeys
-        );
+        )) {
+            pendingBiomeCols++;
+        }
     }
 
     private void syncSpritesToTextureArrays(MvpRenderPipeline active, int startId, int endId) {
         if (!MC_RUNTIME_AVAILABLE) {
             return;
         }
+        long t0 = System.nanoTime();
         spriteUnpackSnapshot.capture();
         try {
             spriteUploadScratchPtr = getOrCreateMcBridgeHelper().syncSpritesToTextureArrays(
@@ -1011,8 +1161,10 @@ public final class IrisOptimizeWorldRenderer {
                 startId,
                 endId
             );
+            pendingUploadedSprites += spriteUploadScratchBytesBox[1];
         } finally {
             spriteUnpackSnapshot.restore();
+            pendingSectionUploadNs += System.nanoTime() - t0;
         }
     }
 

@@ -20,12 +20,18 @@ class GlfwContextNegotiatorTest {
     @BeforeEach
     void setUp() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.PROFILE_LOG_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SPIKE_LOG_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
     @AfterEach
     void tearDown() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.PROFILE_LOG_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SPIKE_LOG_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
@@ -241,6 +247,41 @@ class GlfwContextNegotiatorTest {
             r -> {}
         );
         assertTrue(debugHints.contains(GLFW.GLFW_OPENGL_DEBUG_CONTEXT + "=" + GLFW.GLFW_TRUE));
+    }
+
+    @Test
+    void spikeLogAndThresholdDefaultsAndOverrides() {
+        assertFalse(IrisOptimizeBootstrap.isSpikeLogEnabled());
+        assertFalse(IrisOptimizeBootstrap.isSpikeLogEnabled("false", null, false));
+        assertFalse(IrisOptimizeBootstrap.isSpikeLogEnabled(null, "0", false));
+        assertTrue(IrisOptimizeBootstrap.isSpikeLogEnabled("true", null, false));
+        assertTrue(IrisOptimizeBootstrap.isSpikeLogEnabled("false", "1", false));
+        assertTrue(IrisOptimizeBootstrap.isSpikeLogEnabled("false", null, true));
+
+        System.setProperty(IrisOptimizeBootstrap.PROFILE_LOG_PROPERTY, "true");
+        assertTrue(IrisOptimizeBootstrap.isSpikeLogEnabled());
+        System.clearProperty(IrisOptimizeBootstrap.PROFILE_LOG_PROPERTY);
+
+        System.setProperty(IrisOptimizeBootstrap.SPIKE_LOG_PROPERTY, "true");
+        assertTrue(IrisOptimizeBootstrap.isSpikeLogEnabled());
+        System.clearProperty(IrisOptimizeBootstrap.SPIKE_LOG_PROPERTY);
+        assertFalse(IrisOptimizeBootstrap.isSpikeLogEnabled());
+
+        assertEquals(IrisOptimizeBootstrap.DEFAULT_SPIKE_THRESHOLD_MS, IrisOptimizeBootstrap.getSpikeThresholdMs());
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs(null, null));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("", " "));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("0", null));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("-5.0", null));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("NaN", null));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("Infinity", null));
+        assertEquals(20.0, IrisOptimizeBootstrap.parseSpikeThresholdMs("abc", null));
+        assertEquals(12.5, IrisOptimizeBootstrap.parseSpikeThresholdMs("12.5", null));
+        assertEquals(8.25, IrisOptimizeBootstrap.parseSpikeThresholdMs(null, " 8.25 "));
+
+        System.setProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY, "15.5");
+        assertEquals(15.5, IrisOptimizeBootstrap.getSpikeThresholdMs());
+        System.setProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY, "-1");
+        assertEquals(20.0, IrisOptimizeBootstrap.getSpikeThresholdMs());
     }
 
     private static GlCapabilityLimits passingGl46Limits() {

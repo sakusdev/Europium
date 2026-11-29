@@ -212,6 +212,7 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
     private final RingSliceMath sliceMath;
     private final long mappedBasePtr;
     private final long[] fences;
+    private long accumulatedFenceWaitNs;
     private boolean closed;
 
     public ExplicitFlushRingBuffer(long slotCapacityBytes) {
@@ -398,6 +399,16 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
     }
 
     /**
+     * Returns and resets accumulated nanosecond duration spent waiting in {@code waitAndDeleteFence}
+     * with zero heap allocation.
+     */
+    public long consumeFenceWaitNs() {
+        long ns = accumulatedFenceWaitNs;
+        accumulatedFenceWaitNs = 0L;
+        return ns;
+    }
+
+    /**
      * Waits for and deletes every non-zero GPU fence across all ring slots {@code 0 .. framesInFlight - 1}.
      */
     public void waitForAllFences() {
@@ -411,30 +422,35 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
         if (fence == 0L) {
             return;
         }
-        long elapsed = 0L;
-        int flags = GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
-        long timeout = 0L;
-        while (true) {
-            int status = GL32C.glClientWaitSync(fence, flags, timeout);
-            if (status == GL32C.GL_ALREADY_SIGNALED || status == GL32C.GL_CONDITION_SATISFIED) {
-                break;
+        long t0 = System.nanoTime();
+        try {
+            long elapsed = 0L;
+            int flags = GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
+            long timeout = 0L;
+            while (true) {
+                int status = GL32C.glClientWaitSync(fence, flags, timeout);
+                if (status == GL32C.GL_ALREADY_SIGNALED || status == GL32C.GL_CONDITION_SATISFIED) {
+                    break;
+                }
+                if (status == GL32C.GL_WAIT_FAILED) {
+                    GL32C.glDeleteSync(fence);
+                    fences[slot] = 0L;
+                    throw new IllegalStateException("glClientWaitSync failed for ring slot " + slot);
+                }
+                if (elapsed >= MAX_FENCE_WAIT_NS) {
+                    GL32C.glDeleteSync(fence);
+                    fences[slot] = 0L;
+                    throw new IllegalStateException("Timed out waiting for ring slot " + slot + " GPU fence");
+                }
+                flags = 0;
+                timeout = FENCE_POLL_STEP_NS;
+                elapsed += FENCE_POLL_STEP_NS;
             }
-            if (status == GL32C.GL_WAIT_FAILED) {
-                GL32C.glDeleteSync(fence);
-                fences[slot] = 0L;
-                throw new IllegalStateException("glClientWaitSync failed for ring slot " + slot);
-            }
-            if (elapsed >= MAX_FENCE_WAIT_NS) {
-                GL32C.glDeleteSync(fence);
-                fences[slot] = 0L;
-                throw new IllegalStateException("Timed out waiting for ring slot " + slot + " GPU fence");
-            }
-            flags = 0;
-            timeout = FENCE_POLL_STEP_NS;
-            elapsed += FENCE_POLL_STEP_NS;
+            GL32C.glDeleteSync(fence);
+            fences[slot] = 0L;
+        } finally {
+            accumulatedFenceWaitNs += System.nanoTime() - t0;
         }
-        GL32C.glDeleteSync(fence);
-        fences[slot] = 0L;
     }
 
     private void ensureOpen() {

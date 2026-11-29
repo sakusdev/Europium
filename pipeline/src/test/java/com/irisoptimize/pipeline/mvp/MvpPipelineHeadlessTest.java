@@ -3471,6 +3471,170 @@ class MvpPipelineHeadlessTest {
         }
     }
 
+    @Test
+    void nonBlockingCounterReadbackRingSubpassTimestampsAndCpuTimersWorkWithZeroErrors() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-perf-probe-headless-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                    int layer16 = buckets.allocateLayers(0, 1);
+                    ByteBuffer img16 = makeSolidRgba(16, 16, 200, 120, 40, 255);
+                    try {
+                        buckets.uploadLayerRgba8(0, layer16, img16, true);
+                    } finally {
+                        MemoryUtil.memFree(img16);
+                    }
+
+                    int matOpaque = pipeline.materialRegistry().registerOrUpdate(
+                        "test:probe_opaque", 0, layer16, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.0f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+                    int matCutout = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:probe_cutout", 0.5f, 0.0f, 0.5f, 0.5f, 0.5f
+                    );
+
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long axPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long subPtr = MemoryUtil.nmemAlloc(SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(axPtr, 4, 4, 4, 4, 4, 3, false, 0, matOpaque, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, axPtr, 1, false);
+
+                        SubVoxelQuadLayout.write(
+                            subPtr,
+                            9.0f, 4.0f, 5.0f,
+                            3.0f, 0.0f, 0.0f,
+                            0.0f, 3.0f, 0.0f,
+                            matCutout,
+                            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                            0, secId, SubVoxelQuadLayout.FLAG_CUTOUT
+                        );
+                        pipeline.uploadSubVoxelQuads(secId, subPtr, 1, true);
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                        MemoryUtil.nmemFree(subPtr);
+                    }
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        for (int frame = 0; frame < 4; frame++) {
+                            clearColorBuf.position(0).limit(4);
+                            clearDepthBuf.position(0).limit(1);
+                            GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                            GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+
+                            pipeline.frameState().updateFromMatrices(
+                                8.0, 70.0, 16.0, 8.0, 70.0, 16.0, view, view, proj
+                            );
+                            pipeline.frameState().setLightingAndTiming(
+                                0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, frame, 0.0f, 1.0f, frame
+                            );
+                            pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        }
+                        GL11C.glFinish();
+
+                        assertTrue(pipeline.pollCounterReadback() >= 1);
+                        pipeline.profiler().pollAvailableResults();
+
+                        assertTrue(pipeline.lastTotalVisClusterCount() >= 2);
+                        assertTrue(pipeline.lastPass2aVisCount() >= 2);
+                        assertTrue(pipeline.lastPass2aTotalPrims() >= 2);
+                        assertTrue(pipeline.lastPass2aCutoutPrims() >= 1);
+                        assertTrue(pipeline.lastOpaque2aDraws() >= 1);
+                        assertTrue(pipeline.lastCutout2aDraws() >= 1);
+
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_UPLOAD_DEFRAG));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_PREP_1));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_COMPACT_1));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_FIN_1));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_P3B_1));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_RES_CLEAR));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_RES_6A));
+                        assertTrue(pipeline.profiler().hasPassSample(MvpRenderPipeline.SUB_RES_6B));
+                        assertTrue(pipeline.getLastSortTimeMs(0) >= 0.0);
+                        assertTrue(pipeline.getLastSortTimeMs(1) >= 0.0);
+
+                        assertTrue(pipeline.lastGpuDispatchNs() > 0L);
+                        assertTrue(pipeline.lastDefragOrResizeNs() >= 0L);
+                        assertTrue(pipeline.lastFenceWaitNs() >= 0L);
+                        assertTrue(pipeline.lastFrameResizes() >= 0);
+
+                        // With profiling disabled (spikeLog-only mode), CPU breakdown timers still update
+                        pipeline.setProfilingEnabled(false);
+                        assertFalse(pipeline.profiler().isEnabled());
+                        assertEquals(0, pipeline.lastTotalVisClusterCount());
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().setLightingAndTiming(
+                            0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 4, 0.0f, 1.0f, 4
+                        );
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+                        assertTrue(pipeline.lastGpuDispatchNs() > 0L);
+                    } finally {
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+
+                assertEquals(
+                    0,
+                    debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages()
+                );
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
     private static void polluteUnpackState(int pboId) {
         GL15C.glBindBuffer(GL21C.GL_PIXEL_UNPACK_BUFFER, pboId);
         GL11C.glPixelStorei(GL11C.GL_UNPACK_ROW_LENGTH, 256);

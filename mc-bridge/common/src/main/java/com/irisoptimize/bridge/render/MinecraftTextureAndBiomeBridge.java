@@ -47,7 +47,7 @@ final class MinecraftTextureAndBiomeBridge {
 
     private final BlockPos.MutableBlockPos biomeMutablePos = new BlockPos.MutableBlockPos();
 
-    void extractChunkBiomeColorsIfNeeded(
+    boolean extractChunkBiomeColorsIfNeeded(
         MvpRenderPipeline active,
         int secX,
         int secY,
@@ -59,14 +59,14 @@ final class MinecraftTextureAndBiomeBridge {
     ) {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null) {
-            return;
+            return false;
         }
         ClientLevel level = mc.level;
         BiomeColorMapManager biomeMap = active.biomeColorMap();
         int slot = biomeMap.slotIndex(secX, secZ);
         long chunkKey = (((long) secX) << 32) | (secZ & 0xFFFFFFFFL);
         if (biomeRingValid[slot] && biomeRingKeys[slot] == chunkKey) {
-            return;
+            return false;
         }
 
         int baseX = secX << 4;
@@ -90,6 +90,7 @@ final class MinecraftTextureAndBiomeBridge {
         biomeMap.queueChunkColorsArgb(secX, secZ, biomeGrassScratch, biomeFoliageScratch);
         biomeRingValid[slot] = true;
         biomeRingKeys[slot] = chunkKey;
+        return true;
     }
 
     long syncSpritesToTextureArrays(
@@ -97,10 +98,11 @@ final class MinecraftTextureAndBiomeBridge {
         SpriteMaterialMapper materialMapper,
         Map<String, AllocatedSprite> uploadedSprites,
         long spriteUploadScratchPtr,
-        int[] scratchBytesBox,
+        int[] scratchStatsBox,
         int startId,
         int endId
     ) {
+        scratchStatsBox[1] = 0;
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.getTextureManager() == null) {
             return spriteUploadScratchPtr;
@@ -112,6 +114,7 @@ final class MinecraftTextureAndBiomeBridge {
         TextureArrayBucketManager buckets = active.textureArrayManager();
         var registry = active.materialRegistry();
         boolean[] dirtyMipBuckets = null;
+        int uploadedCount = 0;
 
         for (int id = startId; id < endId; id++) {
             String spriteName = materialMapper.spriteName(id);
@@ -121,12 +124,13 @@ final class MinecraftTextureAndBiomeBridge {
             AllocatedSprite alloc = uploadedSprites.get(spriteName);
             if (alloc == null) {
                 UploadOutcome outcome = uploadSpriteToBuckets(
-                    blockAtlas, buckets, spriteName, spriteUploadScratchPtr, scratchBytesBox[0]
+                    blockAtlas, buckets, spriteName, spriteUploadScratchPtr, scratchStatsBox[0]
                 );
                 alloc = outcome.alloc;
                 spriteUploadScratchPtr = outcome.scratchPtr;
-                scratchBytesBox[0] = outcome.scratchBytes;
+                scratchStatsBox[0] = outcome.scratchBytes;
                 uploadedSprites.put(spriteName, alloc);
+                uploadedCount++;
                 if (alloc.bucketId() >= 0 && alloc.bucketId() < TextureArrayBucketManager.BUCKET_COUNT
                     && !buckets.isBucketCompressed(alloc.bucketId())) {
                     if (dirtyMipBuckets == null) {
@@ -159,6 +163,7 @@ final class MinecraftTextureAndBiomeBridge {
                 }
             }
         }
+        scratchStatsBox[1] = uploadedCount;
         return spriteUploadScratchPtr;
     }
 
@@ -277,7 +282,7 @@ final class MinecraftTextureAndBiomeBridge {
         return new UploadOutcome(new AllocatedSprite(bucket, baseLayer, frameCount, frameTime, pbrFlags), scratchPtr, scratchBytes);
     }
 
-    void drainLightDirtySections(
+    int drainLightDirtySections(
         MvpRenderPipeline active,
         long[] keys,
         int count,
@@ -287,21 +292,22 @@ final class MinecraftTextureAndBiomeBridge {
         int camSecZ
     ) {
         if (count <= 0) {
-            return;
+            return 0;
         }
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null) {
-            return;
+            return 0;
         }
         LevelLightEngine lightEngine = mc.level.getLightEngine();
         if (lightEngine == null) {
-            return;
+            return 0;
         }
         LayerLightEventListener skyListener = lightEngine.getLayerListener(LightLayer.SKY);
         LayerLightEventListener blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
         if (skyListener == null && blockListener == null) {
-            return;
+            return 0;
         }
+        int updated = 0;
         for (int i = 0; i < count; i++) {
             if (i > 0 && keys[i] == keys[i - 1]) {
                 continue;
@@ -327,6 +333,8 @@ final class MinecraftTextureAndBiomeBridge {
             } else {
                 active.updateSectionLight(sectionId, lightVoxelScratch, camSecX, camSecY, camSecZ);
             }
+            updated++;
         }
+        return updated;
     }
 }

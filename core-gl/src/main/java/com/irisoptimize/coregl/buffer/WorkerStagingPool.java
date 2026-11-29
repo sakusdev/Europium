@@ -130,6 +130,7 @@ public final class WorkerStagingPool implements AutoCloseable {
         private final AtomicLong totalFlushedBytes = new AtomicLong();
         private volatile long lastFlushOffset;
         private volatile long lastFlushLength;
+        private long accumulatedWriterSpinWaitNs;
 
         public SlotRingMath(long slotCapacityBytes, int framesInFlight) {
             this(slotCapacityBytes, framesInFlight, 0L, 1L);
@@ -284,8 +285,12 @@ public final class WorkerStagingPool implements AutoCloseable {
             bumpCursors[nextSlot].set(0L);
             activeSlot = nextSlot;
 
-            while (inFlightWriters[oldSlot].get() > 0) {
-                Thread.onSpinWait();
+            if (inFlightWriters[oldSlot].get() > 0) {
+                long spinStart = System.nanoTime();
+                while (inFlightWriters[oldSlot].get() > 0) {
+                    Thread.onSpinWait();
+                }
+                accumulatedWriterSpinWaitNs += System.nanoTime() - spinStart;
             }
 
             long writtenBytes = Math.min(slotCapacityBytes, bumpCursors[oldSlot].get());
@@ -371,6 +376,12 @@ public final class WorkerStagingPool implements AutoCloseable {
         public long lastFlushLength() {
             return lastFlushLength;
         }
+
+        public long consumeWriterSpinWaitNs() {
+            long ns = accumulatedWriterSpinWaitNs;
+            accumulatedWriterSpinWaitNs = 0L;
+            return ns;
+        }
     }
 
     private final GlBuffer buffer;
@@ -379,6 +390,7 @@ public final class WorkerStagingPool implements AutoCloseable {
     private final long[] fences;
     private final FlushedSlot reusableFlushedSlot = new FlushedSlot();
     private final IntConsumer fenceWaitCallback = this::waitAndDeleteFence;
+    private long accumulatedFenceWaitNs;
     private volatile boolean closed;
 
     public WorkerStagingPool() {
@@ -560,6 +572,12 @@ public final class WorkerStagingPool implements AutoCloseable {
         return closed;
     }
 
+    public long consumeFenceWaitNs() {
+        long ns = accumulatedFenceWaitNs + ringMath.consumeWriterSpinWaitNs();
+        accumulatedFenceWaitNs = 0L;
+        return ns;
+    }
+
     public void waitForAllFences() {
         for (int i = 0; i < fences.length; i++) {
             waitAndDeleteFence(i);
@@ -571,30 +589,35 @@ public final class WorkerStagingPool implements AutoCloseable {
         if (fence == 0L) {
             return;
         }
-        long elapsed = 0L;
-        int flags = GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
-        long timeout = 0L;
-        while (true) {
-            int status = GL32C.glClientWaitSync(fence, flags, timeout);
-            if (status == GL32C.GL_ALREADY_SIGNALED || status == GL32C.GL_CONDITION_SATISFIED) {
-                break;
+        long t0 = System.nanoTime();
+        try {
+            long elapsed = 0L;
+            int flags = GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
+            long timeout = 0L;
+            while (true) {
+                int status = GL32C.glClientWaitSync(fence, flags, timeout);
+                if (status == GL32C.GL_ALREADY_SIGNALED || status == GL32C.GL_CONDITION_SATISFIED) {
+                    break;
+                }
+                if (status == GL32C.GL_WAIT_FAILED) {
+                    GL32C.glDeleteSync(fence);
+                    fences[slot] = 0L;
+                    throw new IllegalStateException("glClientWaitSync failed for worker staging slot " + slot);
+                }
+                if (elapsed >= MAX_FENCE_WAIT_NS) {
+                    GL32C.glDeleteSync(fence);
+                    fences[slot] = 0L;
+                    throw new IllegalStateException("Timed out waiting for worker staging slot " + slot + " GPU fence");
+                }
+                flags = 0;
+                timeout = FENCE_POLL_STEP_NS;
+                elapsed += FENCE_POLL_STEP_NS;
             }
-            if (status == GL32C.GL_WAIT_FAILED) {
-                GL32C.glDeleteSync(fence);
-                fences[slot] = 0L;
-                throw new IllegalStateException("glClientWaitSync failed for worker staging slot " + slot);
-            }
-            if (elapsed >= MAX_FENCE_WAIT_NS) {
-                GL32C.glDeleteSync(fence);
-                fences[slot] = 0L;
-                throw new IllegalStateException("Timed out waiting for worker staging slot " + slot + " GPU fence");
-            }
-            flags = 0;
-            timeout = FENCE_POLL_STEP_NS;
-            elapsed += FENCE_POLL_STEP_NS;
+            GL32C.glDeleteSync(fence);
+            fences[slot] = 0L;
+        } finally {
+            accumulatedFenceWaitNs += System.nanoTime() - t0;
         }
-        GL32C.glDeleteSync(fence);
-        fences[slot] = 0L;
     }
 
     private void ensureOpen() {

@@ -15,7 +15,7 @@ import java.util.Arrays;
  */
 public final class GlTimestampProfiler implements AutoCloseable {
     public static final int DEFAULT_FRAMES_IN_FLIGHT = 3;
-    public static final int DEFAULT_MAX_PASSES = 32;
+    public static final int DEFAULT_MAX_PASSES = 48;
 
     private final int framesInFlight;
     private final int maxPasses;
