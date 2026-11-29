@@ -19,6 +19,7 @@ dependencies {
     api project(':shader-spec')
 
     compileOnly "org.spongepowered:mixin:${mixinVersion}"
+    compileOnly "io.github.llamalad7:mixinextras-common:0.4.1"
     compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
     compileOnly "dev.engine-room.flywheel:flywheel-common-mojmap-api-${minecraftVersion}:${flywheelVersion}"
 

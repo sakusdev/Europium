@@ -9,6 +9,17 @@ base {
     archivesName = "${modId}-neoforge"
 }
 
+sourceSets {
+    main {
+        java {
+            srcDir project(':mc-bridge:common').file('src/main/java')
+        }
+        resources {
+            srcDir project(':mc-bridge:common').file('src/main/resources')
+        }
+    }
+}
+
 neoForge {
     version = neoforgeVersion
 }
@@ -22,7 +33,6 @@ dependencies {
     implementation project(':core-gl')
     implementation project(':pipeline')
     implementation project(':shader-spec')
-    implementation project(':mc-bridge:common')
 
     compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
     compileOnly "dev.engine-room.flywheel:flywheel-neoforge-api-${minecraftVersion}:${flywheelVersion}"

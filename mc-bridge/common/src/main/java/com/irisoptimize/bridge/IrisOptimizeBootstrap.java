@@ -1,23 +1,30 @@
 package com.irisoptimize.bridge;
 
 import com.irisoptimize.bridge.compat.DistantHorizonsCompat;
+import com.irisoptimize.bridge.glfw.GlfwContextNegotiator;
 import com.irisoptimize.coregl.GlCapabilityLimits;
 import com.irisoptimize.coregl.RendererFallbackState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Loader-agnostic bootstrap & M4/M7 state coordinator for 「あいりすおぷてぃまいず！」.
  */
 public final class IrisOptimizeBootstrap {
+    public static final String FORCE_FALLBACK_PROPERTY = "irisoptimize.forceFallback";
+    public static final String FORCE_FALLBACK_ENV = "IRISOPTIMIZE_FORCE_FALLBACK";
+
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
     private static final AtomicReference<RendererFallbackState> FALLBACK_STATE =
         new AtomicReference<>(RendererFallbackState.FALLBACK_SODIUM);
+    private static final AtomicBoolean FALLBACK_LOCKED = new AtomicBoolean(false);
     private static volatile DistantHorizonsCompat dhCompat = new DistantHorizonsCompat(id -> false);
     private static volatile boolean initialized;
 
@@ -36,14 +43,55 @@ public final class IrisOptimizeBootstrap {
     }
 
     /**
+     * Returns {@code true} when forced fallback is requested via {@code -Dirisoptimize.forceFallback=true}
+     * or environment variable {@code IRISOPTIMIZE_FORCE_FALLBACK=1|true}.
+     */
+    public static boolean isForcedFallbackConfigured() {
+        return isForcedFallbackConfigured(
+            System.getProperty(FORCE_FALLBACK_PROPERTY, "false"),
+            System.getenv(FORCE_FALLBACK_ENV)
+        );
+    }
+
+    public static boolean isForcedFallbackConfigured(String propertyValue, String envValue) {
+        if (Boolean.parseBoolean(propertyValue)) {
+            return true;
+        }
+        return envValue != null && ("1".equals(envValue) || "true".equalsIgnoreCase(envValue));
+    }
+
+    /**
      * Invoked right after GL context creation & {@code GL.createCapabilities()} (M4 step 3).
-     * Evaluates mandatory GL 4.6 Core limits and locks state to {@code FALLBACK_SODIUM} if unmet.
+     * Evaluates mandatory GL 4.6 Core limits and locks state to {@code FALLBACK_SODIUM} if unmet,
+     * while preserving any previously locked {@code FALLBACK_SODIUM} state.
      */
     public static RendererFallbackState evaluateCurrentGlContext() {
-        GlCapabilityLimits limits = GlCapabilityLimits.queryFromCurrentContext();
+        return evaluateGlLimits(GlCapabilityLimits::queryFromCurrentContext);
+    }
+
+    public static RendererFallbackState evaluateGlLimits(Supplier<GlCapabilityLimits> limitsSupplier) {
+        Objects.requireNonNull(limitsSupplier, "limitsSupplier");
+        if (FALLBACK_LOCKED.get()) {
+            FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
+            LOGGER.info(
+                "{} preserving locked FALLBACK_SODIUM state after GL context creation.",
+                IrisOptimizeConstants.MOD_NAME
+            );
+            return RendererFallbackState.FALLBACK_SODIUM;
+        }
+        if (isForcedFallbackConfigured()) {
+            forceFallbackSodium(GlfwContextNegotiator.FORCED_FALLBACK_REASON);
+            return RendererFallbackState.FALLBACK_SODIUM;
+        }
+
+        GlCapabilityLimits limits = Objects.requireNonNull(limitsSupplier.get(), "limits");
         GlCapabilityLimits.ValidationResult result = limits.validate();
-        FALLBACK_STATE.set(result.state());
         if (result.passed()) {
+            if (FALLBACK_LOCKED.get()) {
+                FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
+                return RendererFallbackState.FALLBACK_SODIUM;
+            }
+            FALLBACK_STATE.set(RendererFallbackState.ACTIVE_GL46);
             LOGGER.info(
                 "{} GL {}.{} capability check PASSED (SSBO bindings={}, compute tex units={}).",
                 IrisOptimizeConstants.MOD_NAME,
@@ -52,19 +100,21 @@ public final class IrisOptimizeBootstrap {
                 limits.maxShaderStorageBufferBindings(),
                 limits.maxComputeTextureImageUnits()
             );
-        } else {
-            LOGGER.warn(
-                "{} falling back to Sodium renderer: {}",
-                IrisOptimizeConstants.MOD_NAME,
-                String.join("; ", result.failureReasons())
-            );
+            return RendererFallbackState.ACTIVE_GL46;
         }
-        return result.state();
+
+        forceFallbackSodium(String.join("; ", result.failureReasons()));
+        return RendererFallbackState.FALLBACK_SODIUM;
     }
 
     public static void forceFallbackSodium(String reason) {
+        FALLBACK_LOCKED.set(true);
         FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
-        LOGGER.warn("{} forced FALLBACK_SODIUM: {}", IrisOptimizeConstants.MOD_NAME, reason);
+        LOGGER.warn("{} locked FALLBACK_SODIUM: {}", IrisOptimizeConstants.MOD_NAME, reason);
+    }
+
+    public static boolean isFallbackLocked() {
+        return FALLBACK_LOCKED.get();
     }
 
     public static RendererFallbackState getFallbackState() {
@@ -81,5 +131,15 @@ public final class IrisOptimizeBootstrap {
 
     public static boolean isInitialized() {
         return initialized;
+    }
+
+    /**
+     * Resets global bootstrap state for unit tests only.
+     */
+    public static void resetForTesting() {
+        FALLBACK_LOCKED.set(false);
+        FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
+        dhCompat = new DistantHorizonsCompat(id -> false);
+        initialized = false;
     }
 }

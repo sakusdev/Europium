@@ -8,6 +8,17 @@ base {
     archivesName = "${modId}-fabric"
 }
 
+sourceSets {
+    main {
+        java {
+            srcDir project(':mc-bridge:common').file('src/main/java')
+        }
+        resources {
+            srcDir project(':mc-bridge:common').file('src/main/resources')
+        }
+    }
+}
+
 def minecraftVersion = property('minecraft_version')
 def fabricLoaderVersion = property('fabric_loader_version')
 def fabricApiVersion = property('fabric_api_version')
@@ -26,7 +37,7 @@ dependencies {
     implementation project(':core-gl')
     implementation project(':pipeline')
     implementation project(':shader-spec')
-    implementation project(':mc-bridge:common')
+    compileOnly "io.github.llamalad7:mixinextras-common:0.4.1"
 
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
     testImplementation 'org.junit.jupiter:junit-jupiter'
