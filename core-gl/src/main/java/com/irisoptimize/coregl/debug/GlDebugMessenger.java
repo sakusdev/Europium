@@ -23,6 +23,7 @@ public final class GlDebugMessenger implements AutoCloseable {
     }
 
     private final boolean failFast;
+    private final boolean synchronous;
     private final int maxRecentMessages;
     private final List<String> recentMessages = new ArrayList<>();
     private final GLDebugMessageCallback callback;
@@ -33,18 +34,31 @@ public final class GlDebugMessenger implements AutoCloseable {
     private boolean closed;
 
     public GlDebugMessenger(boolean failFast) {
-        this(failFast, DEFAULT_MAX_RECENT_MESSAGES);
+        this(failFast, true, DEFAULT_MAX_RECENT_MESSAGES);
     }
 
     public GlDebugMessenger(boolean failFast, int maxRecentMessages) {
+        this(failFast, true, maxRecentMessages);
+    }
+
+    public GlDebugMessenger(boolean failFast, boolean synchronous) {
+        this(failFast, synchronous, DEFAULT_MAX_RECENT_MESSAGES);
+    }
+
+    public GlDebugMessenger(boolean failFast, boolean synchronous, int maxRecentMessages) {
         if (maxRecentMessages <= 0) {
             throw new IllegalArgumentException("maxRecentMessages must be > 0");
         }
         this.failFast = failFast;
+        this.synchronous = synchronous;
         this.maxRecentMessages = maxRecentMessages;
 
         GL11C.glEnable(GL43C.GL_DEBUG_OUTPUT);
-        GL11C.glEnable(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        if (synchronous) {
+            GL11C.glEnable(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        } else {
+            GL11C.glDisable(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        }
         GL43C.glDebugMessageControl(
             GL11C.GL_DONT_CARE,
             GL11C.GL_DONT_CARE,
@@ -55,6 +69,10 @@ public final class GlDebugMessenger implements AutoCloseable {
 
         this.callback = GLDebugMessageCallback.create(this::onMessage);
         GL43C.glDebugMessageCallback(this.callback, 0L);
+    }
+
+    public boolean isSynchronous() {
+        return synchronous;
     }
 
     private void onMessage(int source, int type, int id, int severity, int length, long messagePtr, long userParam) {

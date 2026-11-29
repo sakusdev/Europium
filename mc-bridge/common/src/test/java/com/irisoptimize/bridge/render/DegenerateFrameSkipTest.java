@@ -105,4 +105,19 @@ class DegenerateFrameSkipTest {
         assertEquals(0, renderer.frameIndex());
         assertFalse(renderer.loggedSkippedDegenerateFrame());
     }
+
+    @Test
+    void enforcesSingleRenderPerFrameUntilSetupTerrainResetsGuard() {
+        IrisOptimizeWorldRenderer renderer = new IrisOptimizeWorldRenderer();
+        assertFalse(renderer.isTerrainRenderedThisFrame());
+
+        renderer.beginTerrainFrame();
+        assertTrue(renderer.tryClaimTerrainRenderThisFrame());
+        assertTrue(renderer.isTerrainRenderedThisFrame());
+        assertFalse(renderer.tryClaimTerrainRenderThisFrame(), "Second terrain render in same frame must be blocked");
+
+        renderer.beginTerrainFrame();
+        assertFalse(renderer.isTerrainRenderedThisFrame());
+        assertTrue(renderer.tryClaimTerrainRenderThisFrame(), "setupTerrain reset must allow next frame");
+    }
 }

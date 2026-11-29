@@ -297,6 +297,50 @@ class CoreGlHeadlessIntegrationTest {
                     "Expected 0 HIGH/MEDIUM GL_KHR_debug messages, got: " + debugMessenger.recentMessages()
                 );
             }
+
+            // 5. Verify GlDebugMessenger synchronous flag, GlTimestampProfiler disabled no-op, and fast VanillaGlStateGuard
+            try (GlDebugMessenger asyncMessenger = new GlDebugMessenger(false, false)) {
+                assertFalse(asyncMessenger.isSynchronous());
+                assertFalse(GL11C.glIsEnabled(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS));
+            }
+            try (GlDebugMessenger syncMessenger = new GlDebugMessenger(false, true)) {
+                assertTrue(syncMessenger.isSynchronous());
+                assertTrue(GL11C.glIsEnabled(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS));
+
+                try (GlTimestampProfiler disabledProfiler = new GlTimestampProfiler(3, 4)) {
+                    assertTrue(disabledProfiler.isEnabled());
+                    disabledProfiler.setEnabled(false);
+                    assertFalse(disabledProfiler.isEnabled());
+                    disabledProfiler.beginFrame();
+                    int handle = disabledProfiler.beginPass("DisabledPass");
+                    assertEquals(-1, handle);
+                    disabledProfiler.endPass(handle);
+                    disabledProfiler.endFrame();
+                    assertEquals(0, disabledProfiler.pollAvailableResults());
+                    assertFalse(disabledProfiler.hasPassSample("DisabledPass"));
+                    assertEquals(0, disabledProfiler.registeredPassCount());
+                }
+
+                VanillaGlStateGuard fastGuard = new VanillaGlStateGuard();
+                GlStateTracker fastTracker = new GlStateTracker();
+                GL11C.glEnable(GL30C.GL_FRAMEBUFFER_SRGB);
+                fastGuard.enterKnownVanillaState(fastTracker, 0, 64, 64);
+                assertFalse(GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB));
+                fastTracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+                fastTracker.setDepthFunc(GL11C.GL_GEQUAL);
+                fastGuard.restore(fastTracker);
+                assertEquals(GL45C.GL_NEGATIVE_ONE_TO_ONE, GL11C.glGetInteger(GL45C.GL_CLIP_DEPTH_MODE));
+                assertEquals(GL11C.GL_LEQUAL, GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC));
+                assertFalse(GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB));
+
+                // Full capture/restore also preserves GL_FRAMEBUFFER_SRGB while disabling during pass
+                GL11C.glEnable(GL30C.GL_FRAMEBUFFER_SRGB);
+                fastGuard.capture(fastTracker);
+                assertFalse(GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB));
+                fastGuard.restore(fastTracker);
+                assertTrue(GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB));
+                GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+            }
         } finally {
             if (window != 0L) {
                 GLFW.glfwDestroyWindow(window);

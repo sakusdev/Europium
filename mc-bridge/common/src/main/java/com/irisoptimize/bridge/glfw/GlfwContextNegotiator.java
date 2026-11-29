@@ -49,6 +49,17 @@ public final class GlfwContextNegotiator {
         ErrorClearer errorClearer,
         FallbackLocker fallbackLocker
     ) {
+        return negotiateCreateWindow(forcedFallback, false, hintSetter, original, errorClearer, fallbackLocker);
+    }
+
+    public static long negotiateCreateWindow(
+        boolean forcedFallback,
+        boolean debugContext,
+        HintSetter hintSetter,
+        WindowCreator original,
+        ErrorClearer errorClearer,
+        FallbackLocker fallbackLocker
+    ) {
         Objects.requireNonNull(hintSetter, "hintSetter");
         Objects.requireNonNull(original, "original");
         Objects.requireNonNull(errorClearer, "errorClearer");
@@ -59,7 +70,7 @@ public final class GlfwContextNegotiator {
             return original.createWindow();
         }
 
-        applyGlContextHints(hintSetter, 4, 6);
+        applyGlContextHints(hintSetter, 4, 6, debugContext);
         long handle = original.createWindow();
         if (handle == 0L) {
             int errorCode = errorClearer.clearError();
@@ -69,17 +80,20 @@ public final class GlfwContextNegotiator {
                 IrisOptimizeConstants.MOD_NAME,
                 hexError
             );
-            applyGlContextHints(hintSetter, 3, 2);
+            applyGlContextHints(hintSetter, 3, 2, false);
             fallbackLocker.lockFallback("glfwCreateWindow failed for OpenGL 4.6 Core (GLFW error=0x" + hexError + ")");
             handle = original.createWindow();
         }
         return handle;
     }
 
-    private static void applyGlContextHints(HintSetter hintSetter, int major, int minor) {
+    private static void applyGlContextHints(HintSetter hintSetter, int major, int minor, boolean debugContext) {
         hintSetter.setHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, major);
         hintSetter.setHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, minor);
         hintSetter.setHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
         hintSetter.setHint(GLFW.GLFW_OPENGL_FORWARD_COMPAT, GLFW.GLFW_TRUE);
+        if (debugContext) {
+            hintSetter.setHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+        }
     }
 }

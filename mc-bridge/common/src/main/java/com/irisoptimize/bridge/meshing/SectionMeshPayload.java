@@ -2,6 +2,7 @@ package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
+import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import org.lwjgl.system.MemoryUtil;
 
@@ -30,6 +31,7 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     private long clusterMetaPtr;
     private final int clusterMetaCount;
+    private final int sectionLightEntry;
 
     private boolean closed;
 
@@ -48,6 +50,33 @@ public final class SectionMeshPayload implements AutoCloseable {
         long clusterMetaPtr,
         int clusterMetaCount
     ) {
+        this(
+            secX, secY, secZ,
+            axisOpaquePtr, axisOpaqueCount,
+            axisCutoutPtr, axisCutoutCount,
+            subVoxelOpaquePtr, subVoxelOpaqueCount,
+            subVoxelCutoutPtr, subVoxelCutoutCount,
+            clusterMetaPtr, clusterMetaCount,
+            SectionInfoLayout.encodeUniformLightEntry(15, 0)
+        );
+    }
+
+    public SectionMeshPayload(
+        int secX,
+        int secY,
+        int secZ,
+        long axisOpaquePtr,
+        int axisOpaqueCount,
+        long axisCutoutPtr,
+        int axisCutoutCount,
+        long subVoxelOpaquePtr,
+        int subVoxelOpaqueCount,
+        long subVoxelCutoutPtr,
+        int subVoxelCutoutCount,
+        long clusterMetaPtr,
+        int clusterMetaCount,
+        int sectionLightEntry
+    ) {
         this.secX = secX;
         this.secY = secY;
         this.secZ = secZ;
@@ -61,6 +90,7 @@ public final class SectionMeshPayload implements AutoCloseable {
         this.subVoxelCutoutCount = subVoxelCutoutCount;
         this.clusterMetaPtr = clusterMetaPtr;
         this.clusterMetaCount = clusterMetaCount;
+        this.sectionLightEntry = sectionLightEntry;
     }
 
     /**
@@ -152,6 +182,10 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     public int clusterMetaCount() {
         return clusterMetaCount;
+    }
+
+    public int sectionLightEntry() {
+        return sectionLightEntry;
     }
 
     public int totalQuadCount() {

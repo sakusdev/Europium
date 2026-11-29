@@ -181,8 +181,108 @@ vec2 decodeAxisQuadSpriteUv(vec2 localUV, vec4 atlasUvRect) {
     return atlasUvRect.xy + fract(localUV) * atlasUvRect.zw;
 }
 
+vec2 applyAxisUvOrient(vec2 tileUv, uint uvOrient) {
+    vec2 res = ((uvOrient & 4u) != 0u) ? tileUv.yx : tileUv;
+    if ((uvOrient & 1u) != 0u) {
+        res.x = 1.0 - res.x;
+    }
+    if ((uvOrient & 2u) != 0u) {
+        res.y = 1.0 - res.y;
+    }
+    return res;
+}
+
+vec2 decodeAxisQuadTileUv(vec2 localUV, vec2 sizeWH, uint uvOrient) {
+    vec2 clampedLocal = clamp(localUV, vec2(0.0), max(sizeWH - vec2(1e-5), vec2(0.0)));
+    return applyAxisUvOrient(fract(clampedLocal), uvOrient);
+}
+
 vec2 mapAtlasUv(vec2 normalizedUV, vec4 atlasUvRect) {
     return atlasUvRect.xy + clamp(normalizedUV, 0.0, 1.0) * atlasUvRect.zw;
+}
+
+vec2 mapAtlasUvClamped(vec2 normalizedUV, vec4 atlasUvRect, vec2 atlasSize, float lod) {
+    vec2 rectMin = min(atlasUvRect.xy, atlasUvRect.xy + atlasUvRect.zw);
+    vec2 rectMax = max(atlasUvRect.xy, atlasUvRect.xy + atlasUvRect.zw);
+    vec2 halfTexel = min(0.5 * exp2(max(lod, 0.0)) / max(atlasSize, vec2(1.0)), 0.49 * abs(atlasUvRect.zw));
+    vec2 lo = rectMin + halfTexel;
+    vec2 hi = max(rectMax - halfTexel, lo);
+    vec2 rawUv = atlasUvRect.xy + clamp(normalizedUV, 0.0, 1.0) * atlasUvRect.zw;
+    return clamp(rawUv, lo, hi);
+}
+
+float computeSpriteMaxMip(vec4 atlasUvRect, vec2 atlasSize, int atlasLevels) {
+    vec2 spriteTexels = abs(atlasUvRect.zw) * max(atlasSize, vec2(1.0));
+    float minDim = max(min(spriteTexels.x, spriteTexels.y), 1.0);
+    float maxSpriteMip = floor(log2(minDim));
+    return clamp(maxSpriteMip, 0.0, float(max(atlasLevels - 1, 0)));
+}
+
+float computeAnalyticAtlasLod(vec3 camRelHit, vec3 normal, float texelsPerMeter, float maxMipCap) {
+    float dist = max(length(camRelHit), 1e-4);
+    vec3 viewDir = -camRelHit / dist;
+    float lenN = length(normal);
+    vec3 n = (lenN > 1e-5) ? (normal / lenN) : vec3(0.0, 1.0, 0.0);
+    float ndotv = max(abs(dot(n, viewDir)), 0.2);
+    float projScaleY = length(vec3(u_Frame.currViewProj[0][1], u_Frame.currViewProj[1][1], u_Frame.currViewProj[2][1]));
+    float resY = max(u_Frame.jitterAndRes.w, 1.0);
+    float worldPerPixel = (2.0 * dist) / (resY * max(projScaleY, 1e-4));
+    float texelsPerPixel = (worldPerPixel * max(texelsPerMeter, 0.0)) / sqrt(ndotv);
+    float lod = log2(max(texelsPerPixel, 1e-4));
+    return clamp(lod, 0.0, max(maxMipCap, 0.0));
+}
+
+float computeCutoutLod(
+    vec3 camRelHit,
+    vec3 normal,
+    float texelsPerMeter,
+    vec4 atlasUvRect,
+    vec2 atlasSize,
+    int atlasLevels
+) {
+    float maxMip = min(computeSpriteMaxMip(atlasUvRect, atlasSize, atlasLevels), 3.0);
+    float rawLod = computeAnalyticAtlasLod(camRelHit, normal, texelsPerMeter, maxMip + 0.5);
+    return clamp(rawLod - 0.5, 0.0, maxMip);
+}
+
+vec3 decodeClusterAabbExtent(uint pack) {
+    return vec3(
+        float(pack & 0x3FFu),
+        float((pack >> 10u) & 0x3FFu),
+        float((pack >> 20u) & 0x3FFu)
+    ) / 32.0;
+}
+
+vec2 decodeSectionFallbackLight(uint sectionLightEntry) {
+    if ((sectionLightEntry & 0x80000000u) == 0u) {
+        return vec2(
+            float((sectionLightEntry >> 4u) & 0xFu) / 15.0,
+            float(sectionLightEntry & 0xFu) / 15.0
+        );
+    }
+    return vec2(1.0, 0.0);
+}
+
+vec2 decodeAxisQuadLight(uint sectionAndMeta, uint sectionLightEntry) {
+    uint subFlags = (sectionAndMeta >> 20u) & 0xFFFu;
+    if ((subFlags & 0x100u) != 0u) {
+        return vec2(
+            float((subFlags >> 4u) & 0xFu) / 15.0,
+            float(subFlags & 0xFu) / 15.0
+        );
+    }
+    return decodeSectionFallbackLight(sectionLightEntry);
+}
+
+vec2 decodeSubVoxelQuadLight(uint w6, uint w7, uint sectionLightEntry) {
+    if ((w6 & 0x40000000u) != 0u) {
+        uint flags = (w7 >> 20u) & 0xFFFu;
+        return vec2(
+            float((flags >> 8u) & 0xFu) / 15.0,
+            float((flags >> 4u) & 0xFu) / 15.0
+        );
+    }
+    return decodeSectionFallbackLight(sectionLightEntry);
 }
 
 vec3 decodeMaterialTint(uint tintPacked) {

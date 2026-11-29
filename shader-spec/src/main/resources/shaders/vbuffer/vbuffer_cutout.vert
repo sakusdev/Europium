@@ -40,6 +40,11 @@ layout(location = 1) out vec2 v_LocalUv;
 layout(location = 2) flat out vec4 v_AtlasUvRect;
 layout(location = 3) flat out float v_AlphaCutoff;
 layout(location = 4) flat out uint v_IsAxisQuad;
+layout(location = 5) out vec3 v_CamRelPos;
+layout(location = 6) flat out vec3 v_Normal;
+layout(location = 7) flat out vec2 v_SizeWH;
+layout(location = 8) flat out uint v_UvOrient;
+layout(location = 9) flat out float v_UvPerWorld;
 
 const uint kCornerLUT[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);
 
@@ -57,12 +62,23 @@ void main() {
 
     vec3 localPos;
     vec2 localUv;
+    vec3 normal;
+    vec2 sizeWH;
+    uint uvOrient;
+    float uvPerWorld;
     uint sectionID;
     uint materialID;
     if (u_LayerKind == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIndex];
-        vec3 unusedNormal;
-        decodeAxisQuadCorner(q, cornerIdx, localPos, unusedNormal, localUv);
+        vec3 origin;
+        vec3 axisU;
+        vec3 axisV;
+        decodeAxisQuadBasis(q, origin, axisU, axisV, normal, sizeWH);
+        vec2 c = vec2(float(cornerIdx & 1u), float((cornerIdx >> 1u) & 1u));
+        localPos = origin + axisU * (c.x * sizeWH.x) + axisV * (c.y * sizeWH.y);
+        localUv = c * sizeWH;
+        uvOrient = (q.posAndSize >> 25u) & 0x7u;
+        uvPerWorld = 1.0;
         sectionID = q.sectionAndMeta & 0xFFFFFu;
         materialID = q.materialAndUV & 0xFFFFu;
     } else {
@@ -70,9 +86,18 @@ void main() {
         vec3 p0 = decodeSubVoxelP0(q);
         vec3 e1 = decodeSubVoxelE1(q);
         vec3 e2 = decodeSubVoxelE2(q);
+        normal = normalize(cross(e1, e2));
         vec2 c = vec2(float(cornerIdx & 1u), float((cornerIdx >> 1u) & 1u));
         localPos = p0 + e1 * c.x + e2 * c.y;
         localUv = decodeSubVoxelUv(q, c);
+        sizeWH = vec2(1.0);
+        uvOrient = 0u;
+        vec2 uv0 = vec2(float(q.w5 & 0x3FFu), float((q.w5 >> 10u) & 0x3FFu)) / 1023.0;
+        vec2 uv1 = vec2(float((q.w5 >> 20u) & 0x3FFu), float(q.w6 & 0x3FFu)) / 1023.0;
+        vec2 uv2 = vec2(float((q.w6 >> 10u) & 0x3FFu), float((q.w6 >> 20u) & 0x3FFu)) / 1023.0;
+        float rate1 = length(uv1 - uv0) / max(length(e1), 1e-4);
+        float rate2 = length(uv2 - uv0) / max(length(e2), 1e-4);
+        uvPerWorld = max(max(rate1, rate2), 1e-4);
         sectionID = decodeSubVoxelSectionID(q);
         materialID = decodeSubVoxelMaterialID(q);
     }
@@ -87,4 +112,9 @@ void main() {
     v_AtlasUvRect = mat.atlasUvRect;
     v_AlphaCutoff = mat.alphaCutoff;
     v_IsAxisQuad = (u_LayerKind == 0u) ? 1u : 0u;
+    v_CamRelPos = camRel;
+    v_Normal = normal;
+    v_SizeWH = sizeWH;
+    v_UvOrient = uvOrient;
+    v_UvPerWorld = uvPerWorld;
 }

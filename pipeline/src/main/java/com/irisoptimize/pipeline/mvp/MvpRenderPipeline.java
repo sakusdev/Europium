@@ -32,6 +32,7 @@ import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL30C;
+import org.lwjgl.opengl.GL40C;
 import org.lwjgl.opengl.GL41C;
 import org.lwjgl.opengl.GL42C;
 import org.lwjgl.opengl.GL43C;
@@ -64,12 +65,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
         void onBufferResized(String bufferName, long oldBytes, long newBytes);
     }
 
+    @FunctionalInterface
+    public interface SectionVisibilityPredicate {
+        boolean isSectionVisible(int secX, int secY, int secZ);
+    }
+
     public static final String RES_VBUFFER = "vbuffer";
     public static final String RES_DEPTH = "depth";
     public static final String RES_VBUFFER_FBO = "vbuffer_fbo";
     public static final String RES_HDR_COLOR = "hdr_color";
     public static final String RES_VANILLA_TARGET = "vanilla_target";
+    public static final String RES_VISIBLE_CLUSTERS = "visible_clusters";
+    public static final String RES_COMPACTED_PRIMS = "compacted_prims";
+    public static final String RES_DRAW_INDIRECT = "draw_indirect";
 
+    public static final String PASS_2_CULL = "pass2_cluster_cull";
     public static final String PASS_3A_OPAQUE = "pass3a_vbuffer_opaque";
     public static final String PASS_3B_CUTOUT = "pass3b_vbuffer_cutout";
     public static final String PASS_6A_RESOLVE = "pass6_visibility_resolve";
@@ -77,6 +87,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private static final int LAYER_1A_AXIS = 0;
     private static final int LAYER_1B_SUBVOXEL = 1;
+    private static final long DRAW_INDIRECT_BUFFER_BYTES = 80L;
+    private static final int MAX_DIRTY_SPANS = 4096;
 
     public record Config(
         int maxSections,
@@ -123,17 +135,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private GlBuffer visibleClusterBuffer = new GlBuffer();
     private GlBuffer compactedPrimBuffer = new GlBuffer();
     private GlBuffer materialTableBuffer = new GlBuffer();
+    private GlBuffer drawIndirectBuffer = new GlBuffer();
+    private GlBuffer sectionVisBitsetBuffer = new GlBuffer();
 
     private long axisQuadMirrorPtr;
     private long subVoxelQuadMirrorPtr;
     private long clusterMetaMirrorPtr;
-    private long visibleClusterMirrorPtr;
-    private long compactedPrimMirrorPtr;
+    private long drawIndirectTemplatePtr;
+    private long sectionVisMirrorPtr;
 
     private int axisQuadCapacity;
     private int subVoxelQuadCapacity;
     private int clusterCapacity;
+    private int bucketCapacity;
     private int compactedPrimCapacity;
+    private int sectionVisWordCapacity;
 
     private final RangeFreeListAllocator axisQuadAllocator;
     private final RangeFreeListAllocator subVoxelQuadAllocator;
@@ -145,29 +161,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int[] clusterPrimCounts;
     private boolean[] clusterCutoutFlags;
     private boolean[] clusterActiveFlags;
-    private int[] clusterVisibleIds;
     private int clusterHighWaterMark;
 
     private ResizeListener resizeListener;
     private int bufferResizeCount;
 
-    private int dirtyAxisQuadStart = Integer.MAX_VALUE;
-    private int dirtyAxisQuadEnd;
-    private int dirtySubVoxelQuadStart = Integer.MAX_VALUE;
-    private int dirtySubVoxelQuadEnd;
-    private int dirtyClusterStart = Integer.MAX_VALUE;
-    private int dirtyClusterEnd;
-    private boolean compactedDirty;
+    private final DirtySpanList dirtyAxisQuadSpans = new DirtySpanList();
+    private final DirtySpanList dirtySubVoxelQuadSpans = new DirtySpanList();
+    private final DirtySpanList dirtyClusterSpans = new DirtySpanList();
+    private boolean useSectionVisMask;
+    private boolean sectionVisDirty;
+    private boolean fastStateGuard;
+    private long lastFrameDmaBytes;
+    private int lastVisibleSectionCount;
 
-    private int opaqueAxisBase;
     private int opaqueAxisCount;
-    private int opaqueSubVoxelBase;
     private int opaqueSubVoxelCount;
-    private int cutoutAxisBase;
     private int cutoutAxisCount;
-    private int cutoutSubVoxelBase;
     private int cutoutSubVoxelCount;
 
+    private final int clusterCullProgram;
     private final int vbufferOpaqueProgram;
     private final int vbufferCutoutProgram;
     private final int resolveMvpProgram;
@@ -214,11 +227,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.axisQuadCapacity = config.maxAxisQuads();
         this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
         this.clusterCapacity = config.maxClusters();
-        int maxCompactedCap = (int) (MAX_SSBO_BYTES / 4L);
-        this.compactedPrimCapacity = (int) Math.min(
-            (long) maxCompactedCap,
-            Math.max(16L, (long) config.maxClusters() * VBufferWord.MAX_LOCAL_PRIMS)
-        );
+        int maxBucketBySsbo = (int) (MAX_SSBO_BYTES / 16L);
+        this.bucketCapacity = Math.min(maxBucketBySsbo, Math.max(1024, Math.max(axisQuadCapacity, subVoxelQuadCapacity)));
+        this.compactedPrimCapacity = this.bucketCapacity * 4;
+        this.sectionVisWordCapacity = Math.max(4, (sectionTable.maxSections() + 1 + 31) >>> 5);
 
         this.axisQuadAllocator = new RangeFreeListAllocator(this.axisQuadCapacity);
         this.subVoxelQuadAllocator = new RangeFreeListAllocator(this.subVoxelQuadCapacity);
@@ -232,12 +244,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.visibleClusterBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
         this.compactedPrimBuffer.allocateImmutable((long) compactedPrimCapacity * 4L, 0);
         this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
+        this.drawIndirectBuffer.allocateImmutable(DRAW_INDIRECT_BUFFER_BYTES, 0);
+        this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
+        this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
 
         this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
         this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
         this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, ClusterMetaLayout.SIZE_BYTES);
-        this.visibleClusterMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, 4L);
-        this.compactedPrimMirrorPtr = MemoryUtil.nmemCalloc(compactedPrimCapacity, 4L);
+        this.drawIndirectTemplatePtr = MemoryUtil.nmemCalloc(1, DRAW_INDIRECT_BUFFER_BYTES);
+        for (int b = 0; b < 4; b++) {
+            MemoryUtil.memPutInt(this.drawIndirectTemplatePtr + b * 16L + 4L, 1); // instanceCount = 1
+        }
+        this.sectionVisMirrorPtr = MemoryUtil.nmemCalloc(sectionVisWordCapacity, 4L);
 
         this.clusterSectionIds = new int[clusterCapacity];
         this.clusterLayerKinds = new int[clusterCapacity];
@@ -245,13 +263,19 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.clusterPrimCounts = new int[clusterCapacity];
         this.clusterCutoutFlags = new boolean[clusterCapacity];
         this.clusterActiveFlags = new boolean[clusterCapacity];
-        this.clusterVisibleIds = new int[clusterCapacity];
 
         clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
         clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
 
         GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
         ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
+
+        this.clusterCullProgram = compileComputeShader(
+            compiler,
+            cache,
+            "shaders/cull/cluster_cull_mvp.comp",
+            false
+        );
 
         this.vbufferOpaqueProgram = compileGraphicsShader(
             compiler,
@@ -288,6 +312,47 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.resizeListener = listener;
     }
 
+    public void setFastStateGuard(boolean fastStateGuard) {
+        this.fastStateGuard = fastStateGuard;
+    }
+
+    public void setProfilingEnabled(boolean enabled) {
+        profiler.setEnabled(enabled);
+    }
+
+    /**
+     * Updates the GPU section visibility bitset from the caller's visibility predicate (zero heap allocations).
+     */
+    public void updateVisibleSections(SectionVisibilityPredicate predicate) {
+        ensureOpen();
+        if (predicate == null) {
+            useSectionVisMask = false;
+            lastVisibleSectionCount = sectionTable.loadedSectionCount();
+            return;
+        }
+        ensureSectionVisCapacity();
+        MemoryUtil.memSet(sectionVisMirrorPtr, 0, (long) sectionVisWordCapacity * 4L);
+        int loadedCount = sectionTable.loadedSectionCount();
+        int visCount = 0;
+        for (int i = 0; i < loadedCount; i++) {
+            int secId = sectionTable.loadedSectionIdAt(i);
+            if (predicate.isSectionVisible(
+                sectionTable.sectionCoordX(secId),
+                sectionTable.sectionCoordY(secId),
+                sectionTable.sectionCoordZ(secId)
+            )) {
+                int wordIdx = secId >>> 5;
+                int bit = 1 << (secId & 31);
+                long addr = sectionVisMirrorPtr + (long) wordIdx * 4L;
+                MemoryUtil.memPutInt(addr, MemoryUtil.memGetInt(addr) | bit);
+                visCount++;
+            }
+        }
+        lastVisibleSectionCount = visCount;
+        useSectionVisMask = true;
+        sectionVisDirty = true;
+    }
+
     /**
      * Uploads Layer 1a {@code PackedAxisQuad} primitives for {@code sectionId} from off-heap memory.
      */
@@ -315,8 +380,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long byteOffset = (long) baseQuadOffset * PackedAxisQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * PackedAxisQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, axisQuadMirrorPtr + byteOffset, byteLength);
-        dirtyAxisQuadStart = Math.min(dirtyAxisQuadStart, baseQuadOffset);
-        dirtyAxisQuadEnd = Math.max(dirtyAxisQuadEnd, baseQuadOffset + quadCount);
+        dirtyAxisQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
         allocateClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout);
     }
@@ -348,38 +412,48 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long byteOffset = (long) baseQuadOffset * SubVoxelQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * SubVoxelQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, subVoxelQuadMirrorPtr + byteOffset, byteLength);
-        dirtySubVoxelQuadStart = Math.min(dirtySubVoxelQuadStart, baseQuadOffset);
-        dirtySubVoxelQuadEnd = Math.max(dirtySubVoxelQuadEnd, baseQuadOffset + quadCount);
+        dirtySubVoxelQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
         allocateClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout);
     }
 
     /**
      * Deactivates all uploaded clusters belonging to {@code sectionId}, reclaims their GPU
-     * geometry & cluster slots, and marks the compacted draw list dirty.
+     * geometry & cluster slots, and marks only those cluster slots dirty for DMA.
      */
     public void removeSectionGeometry(int sectionId) {
         ensureOpen();
-        boolean changed = false;
         for (int i = 0; i < clusterHighWaterMark; i++) {
             if (clusterActiveFlags[i] && clusterSectionIds[i] == sectionId) {
                 clusterActiveFlags[i] = false;
                 int primOffset = clusterPrimOffsets[i];
                 int primCount = clusterPrimCounts[i];
+                boolean cutout = clusterCutoutFlags[i];
                 if (clusterLayerKinds[i] == LAYER_1A_AXIS) {
                     axisQuadAllocator.free(primOffset, primCount);
+                    if (cutout) {
+                        cutoutAxisCount -= primCount;
+                    } else {
+                        opaqueAxisCount -= primCount;
+                    }
                 } else {
                     subVoxelQuadAllocator.free(primOffset, primCount);
+                    if (cutout) {
+                        cutoutSubVoxelCount -= primCount;
+                    } else {
+                        opaqueSubVoxelCount -= primCount;
+                    }
                 }
+                MemoryUtil.memPutInt(
+                    clusterMetaMirrorPtr + (long) i * ClusterMetaLayout.SIZE_BYTES + ClusterMetaLayout.OFFSET_LAYER_AND_FLAGS,
+                    0
+                );
+                dirtyClusterSpans.addSpan(i, i + 1);
                 clusterSlotAllocator.free(i);
-                changed = true;
             }
         }
         while (clusterHighWaterMark > 0 && !clusterActiveFlags[clusterHighWaterMark - 1]) {
             clusterHighWaterMark--;
-        }
-        if (changed) {
-            compactedDirty = true;
         }
     }
 
@@ -418,27 +492,52 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (materialRegistry.bufferBytes() > materialTableBuffer.sizeBytes()) {
             materialTableBuffer = growGpuBuffer(materialTableBuffer, materialRegistry.bufferBytes(), "materialTableBuffer");
         }
+        if (useSectionVisMask) {
+            ensureSectionVisCapacity();
+        } else {
+            lastVisibleSectionCount = sectionTable.loadedSectionCount();
+        }
 
         ensureStagingRingCapacity();
 
         profiler.beginFrame();
         stagingRing.beginFrame();
 
-        // Pass 1 (Frame Prologue): FrameUBO + dirty SectionTable / MaterialTable / static geometry DMA
+        // Pass 1 (Frame Prologue): FrameUBO + DrawIndirect reset + dirty SectionTable / MaterialTable / exact-span geometry DMA
+        long dmaBytes = 0L;
         stagingRing.allocate(FrameUboLayout.SIZE_BYTES, FrameUboLayout.ALIGNMENT, stagingAlloc);
         externalFrameState.writeToFrameUbo(stagingAlloc.writePtr);
         dmaTransfer.queueCopy(stagingAlloc.bufferOffset, frameUboBuffer, 0L, FrameUboLayout.SIZE_BYTES);
+        dmaBytes += FrameUboLayout.SIZE_BYTES;
 
-        sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
-        materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
-        queueDirtyGeometryUploads();
+        stageAndQueue(drawIndirectTemplatePtr, drawIndirectBuffer, 0L, DRAW_INDIRECT_BUFFER_BYTES, 4);
+        dmaBytes += DRAW_INDIRECT_BUFFER_BYTES;
+
+        int dirtySecCount = sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
+        dmaBytes += (long) dirtySecCount * SectionInfoLayout.SIZE_BYTES;
+        int dirtyMatCount = materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
+        dmaBytes += (long) dirtyMatCount * MaterialEntryLayout.SIZE_BYTES;
+
+        if (useSectionVisMask && sectionVisDirty) {
+            long visBytes = (long) sectionVisWordCapacity * 4L;
+            stageAndQueue(sectionVisMirrorPtr, sectionVisBitsetBuffer, 0L, visBytes, 4);
+            dmaBytes += visBytes;
+            sectionVisDirty = false;
+        }
+
+        dmaBytes += queueDirtyGeometryUploads();
+        this.lastFrameDmaBytes = dmaBytes;
 
         int copiedCount = dmaTransfer.executePrologueCopies();
         if (copiedCount > 0) {
             GL42C.glMemoryBarrier(GL42C.GL_UNIFORM_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
         }
 
-        stateGuard.capture(tracker);
+        if (fastStateGuard) {
+            stateGuard.enterKnownVanillaState(tracker, vanillaFboId, width, height);
+        } else {
+            stateGuard.capture(tracker);
+        }
         try {
             tracker.bindUboBase(0, frameUboBuffer.id());
             graphExecutor.executeFrame(profiler);
@@ -448,6 +547,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         stagingRing.endFrame();
         profiler.endFrame();
+    }
+
+    private void executePass2Cull(RenderGraphExecutor.PassContext ctx) {
+        if (clusterHighWaterMark <= 0) {
+            return;
+        }
+        tracker.useProgram(clusterCullProgram);
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, clusterMetaBuffer.id());
+        tracker.bindSsboBase(2, visibleClusterBuffer.id());
+        tracker.bindSsboBase(3, compactedPrimBuffer.id());
+        tracker.bindSsboBase(4, drawIndirectBuffer.id());
+        tracker.bindSsboBase(5, sectionVisBitsetBuffer.id());
+
+        GL41C.glProgramUniform1ui(clusterCullProgram, 0, clusterHighWaterMark);
+        GL41C.glProgramUniform1ui(clusterCullProgram, 1, bucketCapacity);
+        GL41C.glProgramUniform1ui(clusterCullProgram, 2, useSectionVisMask ? 1 : 0);
+        GL41C.glProgramUniform1ui(clusterCullProgram, 3, clusterCapacity);
+
+        int groups = (clusterHighWaterMark + 63) >>> 6;
+        GL43C.glDispatchCompute(groups, 1, 1);
     }
 
     private void executePass3aOpaque(RenderGraphExecutor.PassContext ctx) {
@@ -482,15 +602,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
         tracker.bindSsboBase(5, clusterMetaBuffer.id());
 
-        if (opaqueAxisCount > 0) {
-            GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, opaqueAxisBase);
-            GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 1, LAYER_1A_AXIS);
-            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, opaqueAxisCount * 6);
-        }
-        if (opaqueSubVoxelCount > 0) {
-            GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, opaqueSubVoxelBase);
-            GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 1, LAYER_1B_SUBVOXEL);
-            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, opaqueSubVoxelCount * 6);
+        GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
+        try {
+            if (opaqueAxisCount > 0) {
+                GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
+                GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 1, LAYER_1A_AXIS);
+                GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 0L);
+            }
+            if (opaqueSubVoxelCount > 0) {
+                GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, bucketCapacity);
+                GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 1, LAYER_1B_SUBVOXEL);
+                GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 16L);
+            }
+        } finally {
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
         }
     }
 
@@ -521,15 +646,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(5, clusterMetaBuffer.id());
         tracker.bindSsboBase(6, materialTableBuffer.id());
 
-        if (cutoutAxisCount > 0) {
-            GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, cutoutAxisBase);
-            GL41C.glProgramUniform1ui(vbufferCutoutProgram, 1, LAYER_1A_AXIS);
-            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, cutoutAxisCount * 6);
-        }
-        if (cutoutSubVoxelCount > 0) {
-            GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, cutoutSubVoxelBase);
-            GL41C.glProgramUniform1ui(vbufferCutoutProgram, 1, LAYER_1B_SUBVOXEL);
-            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, cutoutSubVoxelCount * 6);
+        GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
+        try {
+            if (cutoutAxisCount > 0) {
+                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, bucketCapacity * 2);
+                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 1, LAYER_1A_AXIS);
+                GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 32L);
+            }
+            if (cutoutSubVoxelCount > 0) {
+                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, bucketCapacity * 3);
+                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 1, LAYER_1B_SUBVOXEL);
+                GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 48L);
+            }
+        } finally {
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
         }
     }
 
@@ -584,14 +714,83 @@ public final class MvpRenderPipeline implements AutoCloseable {
         while (remaining > 0) {
             int slice = Math.min(remaining, VBufferWord.MAX_LOCAL_PRIMS);
             int clusterIdx = allocateClusterSlot();
-            int visIdx = clusterIdx; // Direct 1:1 visible mapping for Phase 1 MVP before Pass 2 culling
+
+            float minX = Float.POSITIVE_INFINITY;
+            float minY = Float.POSITIVE_INFINITY;
+            float minZ = Float.POSITIVE_INFINITY;
+            float maxX = Float.NEGATIVE_INFINITY;
+            float maxY = Float.NEGATIVE_INFINITY;
+            float maxZ = Float.NEGATIVE_INFINITY;
+
+            if (layerKind == LAYER_1A_AXIS) {
+                for (int q = 0; q < slice; q++) {
+                    long qAddr = axisQuadMirrorPtr + (long) (cursor + q) * PackedAxisQuadLayout.SIZE_BYTES;
+                    int w0 = PackedAxisQuadLayout.readPosAndSize(qAddr);
+                    int x = PackedAxisQuadLayout.unpackX(w0);
+                    int y = PackedAxisQuadLayout.unpackY(w0);
+                    int z = PackedAxisQuadLayout.unpackZ(w0);
+                    int w = PackedAxisQuadLayout.unpackWidth(w0);
+                    int h = PackedAxisQuadLayout.unpackHeight(w0);
+                    int fd = PackedAxisQuadLayout.unpackFaceDir(w0);
+                    float qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ;
+                    if (fd == 0 || fd == 1) {
+                        qMinX = x;
+                        qMaxX = x + w;
+                        qMinZ = z;
+                        qMaxZ = z + h;
+                        qMinY = qMaxY = (fd == 0) ? y : (y + 1);
+                    } else if (fd == 2 || fd == 3) {
+                        qMinX = x;
+                        qMaxX = x + w;
+                        qMinY = y;
+                        qMaxY = y + h;
+                        qMinZ = qMaxZ = (fd == 2) ? z : (z + 1);
+                    } else {
+                        qMinZ = z;
+                        qMaxZ = z + w;
+                        qMinY = y;
+                        qMaxY = y + h;
+                        qMinX = qMaxX = (fd == 4) ? x : (x + 1);
+                    }
+                    minX = Math.min(minX, qMinX);
+                    minY = Math.min(minY, qMinY);
+                    minZ = Math.min(minZ, qMinZ);
+                    maxX = Math.max(maxX, qMaxX);
+                    maxY = Math.max(maxY, qMaxY);
+                    maxZ = Math.max(maxZ, qMaxZ);
+                }
+            } else {
+                for (int q = 0; q < slice; q++) {
+                    long qAddr = subVoxelQuadMirrorPtr + (long) (cursor + q) * SubVoxelQuadLayout.SIZE_BYTES;
+                    float p0x = SubVoxelQuadLayout.readP0X(qAddr);
+                    float p0y = SubVoxelQuadLayout.readP0Y(qAddr);
+                    float p0z = SubVoxelQuadLayout.readP0Z(qAddr);
+                    float e1x = SubVoxelQuadLayout.readE1X(qAddr);
+                    float e1y = SubVoxelQuadLayout.readE1Y(qAddr);
+                    float e1z = SubVoxelQuadLayout.readE1Z(qAddr);
+                    float e2x = SubVoxelQuadLayout.readE2X(qAddr);
+                    float e2y = SubVoxelQuadLayout.readE2Y(qAddr);
+                    float e2z = SubVoxelQuadLayout.readE2Z(qAddr);
+                    float qMinX = p0x + Math.min(0.0f, e1x) + Math.min(0.0f, e2x);
+                    float qMinY = p0y + Math.min(0.0f, e1y) + Math.min(0.0f, e2y);
+                    float qMinZ = p0z + Math.min(0.0f, e1z) + Math.min(0.0f, e2z);
+                    float qMaxX = p0x + Math.max(0.0f, e1x) + Math.max(0.0f, e2x);
+                    float qMaxY = p0y + Math.max(0.0f, e1y) + Math.max(0.0f, e2y);
+                    float qMaxZ = p0z + Math.max(0.0f, e1z) + Math.max(0.0f, e2z);
+                    minX = Math.min(minX, qMinX);
+                    minY = Math.min(minY, qMinY);
+                    minZ = Math.min(minZ, qMinZ);
+                    maxX = Math.max(maxX, qMaxX);
+                    maxY = Math.max(maxY, qMaxY);
+                    maxZ = Math.max(maxZ, qMaxZ);
+                }
+            }
 
             long metaAddr = clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES;
-            int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerKind, 0, slice, cutout ? 1 : 0);
-            int extentPack = ClusterMetaLayout.packAabbExtent(16.0f, 16.0f, 16.0f);
-            ClusterMetaLayout.write(metaAddr, layerAndFlags, cursor, sectionId, 0, 0.0f, 0.0f, 0.0f, extentPack);
-
-            MemoryUtil.memPutInt(visibleClusterMirrorPtr + (long) visIdx * 4L, clusterIdx);
+            // Bit 1 of flags (bit 14 of layerAndFlags) marks cluster active for GPU culling
+            int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerKind, 0, slice, (cutout ? 1 : 0) | 0x2);
+            int extentPack = ClusterMetaLayout.packAabbExtent(maxX - minX, maxY - minY, maxZ - minZ);
+            ClusterMetaLayout.write(metaAddr, layerAndFlags, cursor, sectionId, 0, minX, minY, minZ, extentPack);
 
             clusterSectionIds[clusterIdx] = sectionId;
             clusterLayerKinds[clusterIdx] = layerKind;
@@ -599,15 +798,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clusterPrimCounts[clusterIdx] = slice;
             clusterCutoutFlags[clusterIdx] = cutout;
             clusterActiveFlags[clusterIdx] = true;
-            clusterVisibleIds[clusterIdx] = visIdx;
 
-            dirtyClusterStart = Math.min(dirtyClusterStart, clusterIdx);
-            dirtyClusterEnd = Math.max(dirtyClusterEnd, clusterIdx + 1);
+            if (layerKind == LAYER_1A_AXIS) {
+                if (cutout) {
+                    cutoutAxisCount += slice;
+                } else {
+                    opaqueAxisCount += slice;
+                }
+            } else {
+                if (cutout) {
+                    cutoutSubVoxelCount += slice;
+                } else {
+                    opaqueSubVoxelCount += slice;
+                }
+            }
+
+            dirtyClusterSpans.addSpan(clusterIdx, clusterIdx + 1);
 
             cursor += slice;
             remaining -= slice;
         }
-        compactedDirty = true;
     }
 
     private int allocateClusterSlot() {
@@ -625,103 +835,38 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return slot;
     }
 
-    private void queueDirtyGeometryUploads() {
-        if (dirtyAxisQuadEnd > dirtyAxisQuadStart) {
-            long offset = (long) dirtyAxisQuadStart * PackedAxisQuadLayout.SIZE_BYTES;
-            long len = (long) (dirtyAxisQuadEnd - dirtyAxisQuadStart) * PackedAxisQuadLayout.SIZE_BYTES;
+    private long queueDirtyGeometryUploads() {
+        long bytes = 0L;
+        for (int i = 0; i < dirtyAxisQuadSpans.count(); i++) {
+            int start = dirtyAxisQuadSpans.startAt(i);
+            int end = dirtyAxisQuadSpans.endAt(i);
+            long offset = (long) start * PackedAxisQuadLayout.SIZE_BYTES;
+            long len = (long) (end - start) * PackedAxisQuadLayout.SIZE_BYTES;
             stageAndQueue(axisQuadMirrorPtr + offset, axisQuadBuffer, offset, len, PackedAxisQuadLayout.ALIGNMENT);
-            dirtyAxisQuadStart = Integer.MAX_VALUE;
-            dirtyAxisQuadEnd = 0;
-        } else {
-            dirtyAxisQuadStart = Integer.MAX_VALUE;
-            dirtyAxisQuadEnd = 0;
+            bytes += len;
         }
+        dirtyAxisQuadSpans.clear();
 
-        if (dirtySubVoxelQuadEnd > dirtySubVoxelQuadStart) {
-            long offset = (long) dirtySubVoxelQuadStart * SubVoxelQuadLayout.SIZE_BYTES;
-            long len = (long) (dirtySubVoxelQuadEnd - dirtySubVoxelQuadStart) * SubVoxelQuadLayout.SIZE_BYTES;
+        for (int i = 0; i < dirtySubVoxelQuadSpans.count(); i++) {
+            int start = dirtySubVoxelQuadSpans.startAt(i);
+            int end = dirtySubVoxelQuadSpans.endAt(i);
+            long offset = (long) start * SubVoxelQuadLayout.SIZE_BYTES;
+            long len = (long) (end - start) * SubVoxelQuadLayout.SIZE_BYTES;
             stageAndQueue(subVoxelQuadMirrorPtr + offset, subVoxelQuadBuffer, offset, len, SubVoxelQuadLayout.ALIGNMENT);
-            dirtySubVoxelQuadStart = Integer.MAX_VALUE;
-            dirtySubVoxelQuadEnd = 0;
-        } else {
-            dirtySubVoxelQuadStart = Integer.MAX_VALUE;
-            dirtySubVoxelQuadEnd = 0;
+            bytes += len;
         }
+        dirtySubVoxelQuadSpans.clear();
 
-        if (dirtyClusterEnd > dirtyClusterStart) {
-            long metaOffset = (long) dirtyClusterStart * ClusterMetaLayout.SIZE_BYTES;
-            long metaLen = (long) (dirtyClusterEnd - dirtyClusterStart) * ClusterMetaLayout.SIZE_BYTES;
+        for (int i = 0; i < dirtyClusterSpans.count(); i++) {
+            int start = dirtyClusterSpans.startAt(i);
+            int end = dirtyClusterSpans.endAt(i);
+            long metaOffset = (long) start * ClusterMetaLayout.SIZE_BYTES;
+            long metaLen = (long) (end - start) * ClusterMetaLayout.SIZE_BYTES;
             stageAndQueue(clusterMetaMirrorPtr + metaOffset, clusterMetaBuffer, metaOffset, metaLen, ClusterMetaLayout.ALIGNMENT);
-
-            long visOffset = (long) dirtyClusterStart * 4L;
-            long visLen = (long) (dirtyClusterEnd - dirtyClusterStart) * 4L;
-            stageAndQueue(visibleClusterMirrorPtr + visOffset, visibleClusterBuffer, visOffset, visLen, 4);
-
-            dirtyClusterStart = Integer.MAX_VALUE;
-            dirtyClusterEnd = 0;
-        } else {
-            dirtyClusterStart = Integer.MAX_VALUE;
-            dirtyClusterEnd = 0;
+            bytes += metaLen;
         }
-
-        if (compactedDirty) {
-            int totalPrims = countActivePrims();
-            ensureCompactedPrimCapacity(totalPrims);
-            int writtenPrims = rebuildCompactedPrimMirror();
-            if (writtenPrims > 0) {
-                stageAndQueue(compactedPrimMirrorPtr, compactedPrimBuffer, 0L, (long) writtenPrims * 4L, 4);
-            }
-            compactedDirty = false;
-        }
-    }
-
-    private int countActivePrims() {
-        int total = 0;
-        for (int i = 0; i < clusterHighWaterMark; i++) {
-            if (clusterActiveFlags[i]) {
-                total += clusterPrimCounts[i];
-            }
-        }
-        return total;
-    }
-
-    private int rebuildCompactedPrimMirror() {
-        int cursor = 0;
-        opaqueAxisBase = cursor;
-        cursor = appendCompactedBucket(cursor, LAYER_1A_AXIS, false);
-        opaqueAxisCount = cursor - opaqueAxisBase;
-
-        opaqueSubVoxelBase = cursor;
-        cursor = appendCompactedBucket(cursor, LAYER_1B_SUBVOXEL, false);
-        opaqueSubVoxelCount = cursor - opaqueSubVoxelBase;
-
-        cutoutAxisBase = cursor;
-        cursor = appendCompactedBucket(cursor, LAYER_1A_AXIS, true);
-        cutoutAxisCount = cursor - cutoutAxisBase;
-
-        cutoutSubVoxelBase = cursor;
-        cursor = appendCompactedBucket(cursor, LAYER_1B_SUBVOXEL, true);
-        cutoutSubVoxelCount = cursor - cutoutSubVoxelBase;
-
-        return cursor;
-    }
-
-    private int appendCompactedBucket(int cursor, int targetLayerKind, boolean targetCutout) {
-        for (int i = 0; i < clusterHighWaterMark; i++) {
-            if (!clusterActiveFlags[i]
-                || clusterLayerKinds[i] != targetLayerKind
-                || clusterCutoutFlags[i] != targetCutout) {
-                continue;
-            }
-            int visId = clusterVisibleIds[i];
-            int count = clusterPrimCounts[i];
-            for (int p = 0; p < count; p++) {
-                int word = VBufferWord.pack(visId, p, targetCutout);
-                MemoryUtil.memPutInt(compactedPrimMirrorPtr + (long) cursor * 4L, word);
-                cursor++;
-            }
-        }
-        return cursor;
+        dirtyClusterSpans.clear();
+        return bytes;
     }
 
     private void growAxisQuadBuffer(int neededQuads) {
@@ -739,6 +884,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         axisQuadBuffer = growGpuBuffer(axisQuadBuffer, newBytes, "axisQuadBuffer");
         axisQuadAllocator.growCapacity(newCap);
         axisQuadCapacity = newCap;
+        ensureCompactedBucketCapacity(newCap);
     }
 
     private void growSubVoxelQuadBuffer(int neededQuads) {
@@ -756,6 +902,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         subVoxelQuadBuffer = growGpuBuffer(subVoxelQuadBuffer, newBytes, "subVoxelQuadBuffer");
         subVoxelQuadAllocator.growCapacity(newCap);
         subVoxelQuadCapacity = newCap;
+        ensureCompactedBucketCapacity(newCap);
     }
 
     private void growClusterBuffers() {
@@ -769,9 +916,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         clusterMetaMirrorPtr = reallocAndZeroTail(clusterMetaMirrorPtr, oldMetaBytes, newMetaBytes);
         clusterMetaBuffer = growGpuBuffer(clusterMetaBuffer, newMetaBytes, "clusterMetaBuffer");
 
-        long oldVisBytes = (long) clusterCapacity * 4L;
         long newVisBytes = (long) newCap * 4L;
-        visibleClusterMirrorPtr = reallocAndZeroTail(visibleClusterMirrorPtr, oldVisBytes, newVisBytes);
         visibleClusterBuffer = growGpuBuffer(visibleClusterBuffer, newVisBytes, "visibleClusterBuffer");
 
         clusterSectionIds = Arrays.copyOf(clusterSectionIds, newCap);
@@ -780,48 +925,48 @@ public final class MvpRenderPipeline implements AutoCloseable {
         clusterPrimCounts = Arrays.copyOf(clusterPrimCounts, newCap);
         clusterCutoutFlags = Arrays.copyOf(clusterCutoutFlags, newCap);
         clusterActiveFlags = Arrays.copyOf(clusterActiveFlags, newCap);
-        clusterVisibleIds = Arrays.copyOf(clusterVisibleIds, newCap);
 
         clusterSlotAllocator.growCapacity(newCap);
         clusterCapacity = newCap;
     }
 
-    private void ensureCompactedPrimCapacity(int requiredPrims) {
-        if (requiredPrims <= compactedPrimCapacity) {
+    private void ensureCompactedBucketCapacity(int requiredBucketPrims) {
+        int maxBucketBySsbo = (int) (MAX_SSBO_BYTES / 16L);
+        int clamped = Math.min(maxBucketBySsbo, requiredBucketPrims);
+        if (clamped <= bucketCapacity) {
             return;
         }
-        int maxPrimsCap = (int) (MAX_SSBO_BYTES / 4L);
-        if (requiredPrims > maxPrimsCap) {
-            throw new IllegalStateException(
-                "CompactedPrimBuffer exceeded 128 MB SSBO cap: requiredPrims=" + requiredPrims
-            );
-        }
-        int newCap = (int) Math.min((long) maxPrimsCap, Math.max((long) compactedPrimCapacity * 2L, (long) requiredPrims));
-        long oldBytes = (long) compactedPrimCapacity * 4L;
-        long newBytes = (long) newCap * 4L;
-        compactedPrimMirrorPtr = reallocAndZeroTail(compactedPrimMirrorPtr, oldBytes, newBytes);
+        int newBucketCap = Math.min(maxBucketBySsbo, Math.max(bucketCapacity * 2, clamped));
+        int newTotalCap = newBucketCap * 4;
+        long newBytes = (long) newTotalCap * 4L;
         compactedPrimBuffer = growGpuBuffer(compactedPrimBuffer, newBytes, "compactedPrimBuffer");
-        compactedPrimCapacity = newCap;
+        bucketCapacity = newBucketCap;
+        compactedPrimCapacity = newTotalCap;
+    }
+
+    private void ensureSectionVisCapacity() {
+        int requiredWords = Math.max(4, (sectionTable.maxSections() + 1 + 31) >>> 5);
+        if (requiredWords <= sectionVisWordCapacity) {
+            return;
+        }
+        long oldBytes = (long) sectionVisWordCapacity * 4L;
+        long newBytes = (long) requiredWords * 4L;
+        sectionVisMirrorPtr = reallocAndZeroTail(sectionVisMirrorPtr, oldBytes, newBytes);
+        sectionVisBitsetBuffer = growGpuBuffer(sectionVisBitsetBuffer, newBytes, "sectionVisBitsetBuffer");
+        sectionVisWordCapacity = requiredWords;
+        sectionVisDirty = true;
     }
 
     private void ensureStagingRingCapacity() {
-        long required = FrameUboLayout.SIZE_BYTES;
+        long required = FrameUboLayout.SIZE_BYTES + DRAW_INDIRECT_BUFFER_BYTES;
         required += (long) sectionTable.dirtyCount() * SectionInfoLayout.SIZE_BYTES;
         required += (long) materialRegistry.dirtyCount() * MaterialEntryLayout.SIZE_BYTES;
-        if (dirtyAxisQuadEnd > dirtyAxisQuadStart) {
-            required += (long) (dirtyAxisQuadEnd - dirtyAxisQuadStart) * PackedAxisQuadLayout.SIZE_BYTES;
+        if (useSectionVisMask && sectionVisDirty) {
+            required += (long) sectionVisWordCapacity * 4L;
         }
-        if (dirtySubVoxelQuadEnd > dirtySubVoxelQuadStart) {
-            required += (long) (dirtySubVoxelQuadEnd - dirtySubVoxelQuadStart) * SubVoxelQuadLayout.SIZE_BYTES;
-        }
-        if (dirtyClusterEnd > dirtyClusterStart) {
-            long dirtyClusters = dirtyClusterEnd - dirtyClusterStart;
-            required += dirtyClusters * ClusterMetaLayout.SIZE_BYTES;
-            required += dirtyClusters * 4L;
-        }
-        if (compactedDirty) {
-            required += (long) countActivePrims() * 4L;
-        }
+        required += dirtyAxisQuadSpans.totalBytes(PackedAxisQuadLayout.SIZE_BYTES);
+        required += dirtySubVoxelQuadSpans.totalBytes(SubVoxelQuadLayout.SIZE_BYTES);
+        required += dirtyClusterSpans.totalBytes(ClusterMetaLayout.SIZE_BYTES);
         required += 4096L;
 
         long oldSlotBytes = stagingRing.slotCapacityBytes();
@@ -912,14 +1057,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
         );
 
         RenderGraphDag dag = new RenderGraphDag()
-            .addPass(new RenderGraphPass(PASS_3A_OPAQUE, Set.of(), Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO), false, 6, 0))
-            .addPass(new RenderGraphPass(PASS_3B_CUTOUT, Set.of(), Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO), false, 7, 0))
-            .addPass(new RenderGraphPass(PASS_6A_RESOLVE, Set.of(RES_VBUFFER, RES_DEPTH), Set.of(RES_HDR_COLOR), false, 6, 4))
+            .addPass(new RenderGraphPass(PASS_2_CULL, Set.of(), Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT), false, 6, 0))
+            .addPass(new RenderGraphPass(PASS_3A_OPAQUE, Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT), Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO), false, 6, 0))
+            .addPass(new RenderGraphPass(PASS_3B_CUTOUT, Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT), Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO), false, 7, 0))
+            .addPass(new RenderGraphPass(PASS_6A_RESOLVE, Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS), Set.of(RES_HDR_COLOR), false, 6, 4))
             .addPass(new RenderGraphPass(PASS_9_COMPOSITE, Set.of(RES_HDR_COLOR, RES_DEPTH), Set.of(RES_VANILLA_TARGET), true, 0, 0));
 
         graphExecutor.registerPass(
+            PASS_2_CULL,
+            List.of(
+                ResourceAccess.write(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.write(RES_COMPACTED_PRIMS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.write(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.SSBO)
+            ),
+            this::executePass2Cull
+        );
+        graphExecutor.registerPass(
             PASS_3A_OPAQUE,
             List.of(
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_COMPACTED_PRIMS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
                 ResourceAccess.write(RES_VBUFFER, ResourceAccess.ResourceStage.COLOR_ATTACHMENT),
                 ResourceAccess.write(RES_DEPTH, ResourceAccess.ResourceStage.DEPTH_ATTACHMENT),
                 ResourceAccess.write(RES_VBUFFER_FBO, ResourceAccess.ResourceStage.COLOR_ATTACHMENT)
@@ -929,6 +1087,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
         graphExecutor.registerPass(
             PASS_3B_CUTOUT,
             List.of(
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_COMPACTED_PRIMS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
                 ResourceAccess.write(RES_VBUFFER, ResourceAccess.ResourceStage.COLOR_ATTACHMENT),
                 ResourceAccess.write(RES_DEPTH, ResourceAccess.ResourceStage.DEPTH_ATTACHMENT),
                 ResourceAccess.write(RES_VBUFFER_FBO, ResourceAccess.ResourceStage.COLOR_ATTACHMENT)
@@ -940,6 +1101,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             List.of(
                 ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
                 ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
                 ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
             ),
             this::executePass6aResolve
@@ -1026,6 +1188,93 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public int bufferResizeCount() {
         return bufferResizeCount;
+    }
+
+    public long lastFrameDmaBytes() {
+        return lastFrameDmaBytes;
+    }
+
+    public int lastVisibleSectionCount() {
+        return lastVisibleSectionCount;
+    }
+
+    public int loadedSectionCount() {
+        return sectionTable.loadedSectionCount();
+    }
+
+    public GlBuffer drawIndirectBuffer() {
+        return drawIndirectBuffer;
+    }
+
+    private static final class DirtySpanList {
+        private final int[] starts = new int[MAX_DIRTY_SPANS];
+        private final int[] ends = new int[MAX_DIRTY_SPANS];
+        private int count;
+
+        void addSpan(int start, int end) {
+            if (end <= start) {
+                return;
+            }
+            int mergedIdx = -1;
+            for (int i = 0; i < count; i++) {
+                if (start <= ends[i] && end >= starts[i]) {
+                    if (mergedIdx < 0) {
+                        starts[i] = Math.min(starts[i], start);
+                        ends[i] = Math.max(ends[i], end);
+                        start = starts[i];
+                        end = ends[i];
+                        mergedIdx = i;
+                    } else {
+                        starts[mergedIdx] = Math.min(starts[mergedIdx], starts[i]);
+                        ends[mergedIdx] = Math.max(ends[mergedIdx], ends[i]);
+                        start = starts[mergedIdx];
+                        end = ends[mergedIdx];
+                        int last = --count;
+                        if (i != last) {
+                            starts[i] = starts[last];
+                            ends[i] = ends[last];
+                        }
+                        i--;
+                    }
+                }
+            }
+            if (mergedIdx >= 0) {
+                return;
+            }
+            if (count < MAX_DIRTY_SPANS) {
+                starts[count] = start;
+                ends[count] = end;
+                count++;
+            } else {
+                int last = count - 1;
+                starts[last] = Math.min(starts[last], start);
+                ends[last] = Math.max(ends[last], end);
+            }
+        }
+
+        int count() {
+            return count;
+        }
+
+        int startAt(int index) {
+            return starts[index];
+        }
+
+        int endAt(int index) {
+            return ends[index];
+        }
+
+        long totalBytes(int strideBytes) {
+            long total = 0L;
+            for (int i = 0; i < count; i++) {
+                total += (long) (ends[i] - starts[i]) * strideBytes;
+            }
+            return total;
+        }
+
+        void clear() {
+            count = 0;
+        }
     }
 
     private static GlslPreprocessor createClasspathPreprocessor() {
@@ -1119,6 +1368,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
+            GL20C.glDeleteProgram(clusterCullProgram);
             GL20C.glDeleteProgram(vbufferOpaqueProgram);
             GL20C.glDeleteProgram(vbufferCutoutProgram);
             GL20C.glDeleteProgram(resolveMvpProgram);
@@ -1137,6 +1387,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             visibleClusterBuffer.close();
             compactedPrimBuffer.close();
             materialTableBuffer.close();
+            drawIndirectBuffer.close();
+            sectionVisBitsetBuffer.close();
 
             sectionTable.close();
             materialRegistry.close();
@@ -1144,8 +1396,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(axisQuadMirrorPtr);
             MemoryUtil.nmemFree(subVoxelQuadMirrorPtr);
             MemoryUtil.nmemFree(clusterMetaMirrorPtr);
-            MemoryUtil.nmemFree(visibleClusterMirrorPtr);
-            MemoryUtil.nmemFree(compactedPrimMirrorPtr);
+            MemoryUtil.nmemFree(drawIndirectTemplatePtr);
+            MemoryUtil.nmemFree(sectionVisMirrorPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
         }

@@ -2,6 +2,7 @@ package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
+import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import com.irisoptimize.pipeline.VBufferWord;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
@@ -56,6 +57,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private int currentSecX;
     private int currentSecY;
     private int currentSecZ;
+    private int sectionSkySum;
+    private int sectionBlockSum;
+    private int sectionQuadLightCount;
     private boolean active;
     private boolean closed;
 
@@ -88,6 +92,17 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         Material material,
         TerrainRenderPass resolvedPass,
         BlockState state
+    ) {
+        captureBlockRendererQuad(vertices, sprite, material, resolvedPass, state, false);
+    }
+
+    public void captureBlockRendererQuad(
+        ChunkVertexEncoder.Vertex[] vertices,
+        TextureAtlasSprite sprite,
+        Material material,
+        TerrainRenderPass resolvedPass,
+        BlockState state,
+        boolean noShade
     ) {
         if (!active || closed || vertices == null || vertices.length < 4) {
             return;
@@ -125,6 +140,19 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         ChunkVertexEncoder.Vertex vtx2 = vertices[2];
         ChunkVertexEncoder.Vertex vtx3 = vertices[3];
 
+        int sumSky = 0;
+        int sumBlock = 0;
+        for (int i = 0; i < 4; i++) {
+            int light = vertices[i].light;
+            sumSky += (light >>> 20) & 0xF;
+            sumBlock += (light >>> 4) & 0xF;
+        }
+        int avgSky = Math.min(15, (sumSky + 2) >>> 2);
+        int avgBlock = Math.min(15, (sumBlock + 2) >>> 2);
+        sectionSkySum += avgSky;
+        sectionBlockSum += avgBlock;
+        sectionQuadLightCount++;
+
         float nu0 = (vtx0.u - uMin) / safeUSpan;
         float nv0 = (vtx0.v - vMin) / safeVSpan;
         float nu1 = (vtx1.u - uMin) / safeUSpan;
@@ -146,7 +174,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             cutout,
             false,
             emissive,
-            false,
+            noShade,
+            avgSky,
+            avgBlock,
+            true,
             this
         );
     }
@@ -238,10 +269,11 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int secX = currentSecX;
         int secY = currentSecY;
         int secZ = currentSecZ;
+        int secLightEntry = computeSectionLightEntry();
 
         if (aoCount == 0 && acCount == 0 && soCount == 0 && scCount == 0) {
             resetCursors();
-            return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0);
+            return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, secLightEntry);
         }
 
         long aoPtr = copyExact(axisOpaqueBuf, (long) aoCount * PackedAxisQuadLayout.SIZE_BYTES);
@@ -258,8 +290,19 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             acPtr, acCount,
             soPtr, soCount,
             scPtr, scCount,
-            clPtr, clCount
+            clPtr, clCount,
+            secLightEntry
         );
+    }
+
+    private int computeSectionLightEntry() {
+        if (sectionQuadLightCount <= 0) {
+            return SectionInfoLayout.encodeUniformLightEntry(15, 0);
+        }
+        int half = sectionQuadLightCount >>> 1;
+        int avgSky = Math.min(15, (sectionSkySum + half) / sectionQuadLightCount);
+        int avgBlock = Math.min(15, (sectionBlockSum + half) / sectionQuadLightCount);
+        return SectionInfoLayout.encodeUniformLightEntry(avgSky, avgBlock);
     }
 
     public void abortAndReset() {
@@ -283,6 +326,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         subOpaqueCount = 0;
         subCutoutCount = 0;
         clusterScratchCount = 0;
+        sectionSkySum = 0;
+        sectionBlockSum = 0;
+        sectionQuadLightCount = 0;
         axisOpaqueCluster.reset();
         axisCutoutCluster.reset();
         subOpaqueCluster.reset();

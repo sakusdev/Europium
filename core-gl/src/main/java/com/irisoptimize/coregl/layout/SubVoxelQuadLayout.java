@@ -36,8 +36,13 @@ public final class SubVoxelQuadLayout {
     public static final int FLAG_DOUBLE_SIDED = 1 << 1;
     public static final int FLAG_EMISSIVE = 1 << 2;
     public static final int FLAG_NO_SHADE = 1 << 3;
+    public static final int W6_FLAG_HAS_QUAD_LIGHT = 1 << 30;
 
     private SubVoxelQuadLayout() {
+    }
+
+    public static int packFlagsWithLight(int baseFlags4, int skyLight, int blockLight) {
+        return (baseFlags4 & 0xF) | ((blockLight & 0xF) << 4) | ((skyLight & 0xF) << 8);
     }
 
     public static int encodeP0(float value) {

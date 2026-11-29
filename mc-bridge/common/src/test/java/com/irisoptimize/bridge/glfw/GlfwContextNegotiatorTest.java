@@ -208,6 +208,41 @@ class GlfwContextNegotiatorTest {
         assertFalse(IrisOptimizeBootstrap.isActiveGl46());
     }
 
+    @Test
+    void glDebugAndProfileLogFlagsDefaultFalseAndGateDebugContextHint() {
+        assertFalse(IrisOptimizeBootstrap.isGlDebugEnabled("false", null));
+        assertFalse(IrisOptimizeBootstrap.isGlDebugEnabled(null, "0"));
+        assertTrue(IrisOptimizeBootstrap.isGlDebugEnabled("true", null));
+        assertTrue(IrisOptimizeBootstrap.isGlDebugEnabled("false", "1"));
+
+        assertFalse(IrisOptimizeBootstrap.isProfileLogEnabled("false", null));
+        assertFalse(IrisOptimizeBootstrap.isProfileLogEnabled(null, "false"));
+        assertTrue(IrisOptimizeBootstrap.isProfileLogEnabled("true", null));
+        assertTrue(IrisOptimizeBootstrap.isProfileLogEnabled("false", "true"));
+
+        List<String> noDebugHints = new ArrayList<>();
+        GlfwContextNegotiator.negotiateCreateWindow(
+            false,
+            false,
+            (hint, value) -> noDebugHints.add(hint + "=" + value),
+            () -> 1L,
+            () -> 0,
+            r -> {}
+        );
+        assertFalse(noDebugHints.contains(GLFW.GLFW_OPENGL_DEBUG_CONTEXT + "=" + GLFW.GLFW_TRUE));
+
+        List<String> debugHints = new ArrayList<>();
+        GlfwContextNegotiator.negotiateCreateWindow(
+            false,
+            true,
+            (hint, value) -> debugHints.add(hint + "=" + value),
+            () -> 1L,
+            () -> 0,
+            r -> {}
+        );
+        assertTrue(debugHints.contains(GLFW.GLFW_OPENGL_DEBUG_CONTEXT + "=" + GLFW.GLFW_TRUE));
+    }
+
     private static GlCapabilityLimits passingGl46Limits() {
         return new GlCapabilityLimits(
             4, 6,

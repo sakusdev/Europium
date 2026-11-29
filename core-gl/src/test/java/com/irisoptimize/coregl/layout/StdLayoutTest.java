@@ -447,4 +447,25 @@ class StdLayoutTest {
             MemoryUtil.nmemFree(ptr);
         }
     }
+
+    @Test
+    void packedAxisAndSubVoxelLightAndOrientPackingHelpers() {
+        int flags = PackedAxisQuadLayout.packFlags(true, PackedAxisQuadLayout.UV_ORIENT_FLIP_V | PackedAxisQuadLayout.UV_ORIENT_SWAP_UV);
+        int posAndSize = PackedAxisQuadLayout.packPosAndSize(1, 2, 3, 1, 1, 3, false, flags);
+        assertEquals(flags, PackedAxisQuadLayout.unpackFlags(posAndSize));
+        assertEquals(
+            PackedAxisQuadLayout.UV_ORIENT_FLIP_V | PackedAxisQuadLayout.UV_ORIENT_SWAP_UV,
+            PackedAxisQuadLayout.unpackUvOrient(posAndSize)
+        );
+        int lightSubFlags = PackedAxisQuadLayout.packQuadLightSubFlags(13, 7);
+        assertEquals(0x1D7, lightSubFlags);
+
+        int subFlags12 = SubVoxelQuadLayout.packFlagsWithLight(
+            SubVoxelQuadLayout.FLAG_CUTOUT | SubVoxelQuadLayout.FLAG_NO_SHADE,
+            11,
+            14
+        );
+        assertEquals(0xBE9, subFlags12);
+        assertTrue((SubVoxelQuadLayout.W6_FLAG_HAS_QUAD_LIGHT & (1 << 30)) != 0);
+    }
 }

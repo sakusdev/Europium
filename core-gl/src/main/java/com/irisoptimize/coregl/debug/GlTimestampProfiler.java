@@ -36,6 +36,7 @@ public final class GlTimestampProfiler implements AutoCloseable {
 
     private long frameCounter;
     private int currentSlot;
+    private boolean enabled = true;
     private boolean frameActive;
     private boolean closed;
 
@@ -65,11 +66,22 @@ public final class GlTimestampProfiler implements AutoCloseable {
         this.slotPendingRead = new boolean[framesInFlight];
     }
 
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
     /**
      * Begins a profiling frame, non-blockingly polling any ready timestamp queries from prior frames.
      */
     public void beginFrame() {
         ensureOpen();
+        if (!enabled) {
+            return;
+        }
         if (frameActive) {
             throw new IllegalStateException("beginFrame called while previous frame is still active");
         }
@@ -86,6 +98,9 @@ public final class GlTimestampProfiler implements AutoCloseable {
      */
     public int beginPass(String passName) {
         ensureOpen();
+        if (!enabled) {
+            return -1;
+        }
         if (!frameActive) {
             throw new IllegalStateException("beginPass called outside beginFrame/endFrame");
         }
@@ -110,10 +125,13 @@ public final class GlTimestampProfiler implements AutoCloseable {
      */
     public void endPass(int localPassHandle) {
         ensureOpen();
+        if (localPassHandle < 0 || !enabled) {
+            return;
+        }
         if (!frameActive) {
             throw new IllegalStateException("endPass called outside beginFrame/endFrame");
         }
-        if (localPassHandle < 0 || localPassHandle >= slotPassCounts[currentSlot]) {
+        if (localPassHandle >= slotPassCounts[currentSlot]) {
             throw new IllegalArgumentException("Invalid localPassHandle: " + localPassHandle);
         }
         int endQuery = queryId(currentSlot, localPassHandle, 1);
@@ -122,6 +140,10 @@ public final class GlTimestampProfiler implements AutoCloseable {
 
     public void endFrame() {
         ensureOpen();
+        if (!enabled) {
+            frameActive = false;
+            return;
+        }
         if (!frameActive) {
             throw new IllegalStateException("endFrame called without active frame");
         }
@@ -137,6 +159,9 @@ public final class GlTimestampProfiler implements AutoCloseable {
      */
     public int pollAvailableResults() {
         ensureOpen();
+        if (!enabled) {
+            return 0;
+        }
         int harvestedSlots = 0;
         for (int offset = 1; offset <= framesInFlight; offset++) {
             int slot = (int) ((frameCounter + offset) % framesInFlight);

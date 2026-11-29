@@ -12,6 +12,7 @@ build/
 run/
 run-*/
 .loom/
+.lwjgl/
 logs/
 
 # IDE / Editor

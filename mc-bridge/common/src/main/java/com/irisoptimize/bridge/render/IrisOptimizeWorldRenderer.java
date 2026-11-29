@@ -11,6 +11,7 @@ import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
+import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.BuilderTaskOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import net.minecraft.client.Minecraft;
@@ -46,10 +47,18 @@ public final class IrisOptimizeWorldRenderer {
     private int syncedMaterialCount;
     private boolean hasPrevFrame;
     private boolean loggedSkippedDegenerateFrame;
+    private boolean terrainRenderedThisFrame;
+    private RenderSectionManager cachedVisibilityManager;
+    private MvpRenderPipeline.SectionVisibilityPredicate cachedVisibilityPredicate;
     private double prevCamX;
     private double prevCamY;
     private double prevCamZ;
     private int frameIndex;
+
+    private long lastProfileLogNs;
+    private int profileFrameCount;
+    private long profileCpuSumNs;
+    private long profileDmaBytesSum;
 
     IrisOptimizeWorldRenderer() {
     }
@@ -162,7 +171,9 @@ public final class IrisOptimizeWorldRenderer {
 
         int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
         if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
-            sectionId = active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
+            sectionId = active.sectionTable().loadSection(secX, secY, secZ, payload.sectionLightEntry());
+        } else {
+            active.sectionTable().updateLightEntry(sectionId, payload.sectionLightEntry());
         }
 
         active.removeSectionGeometry(sectionId);
@@ -219,6 +230,22 @@ public final class IrisOptimizeWorldRenderer {
         out16[15] = m.m33();
     }
 
+    public void beginTerrainFrame() {
+        terrainRenderedThisFrame = false;
+    }
+
+    public boolean isTerrainRenderedThisFrame() {
+        return terrainRenderedThisFrame;
+    }
+
+    boolean tryClaimTerrainRenderThisFrame() {
+        if (terrainRenderedThisFrame) {
+            return false;
+        }
+        terrainRenderedThisFrame = true;
+        return true;
+    }
+
     /**
      * Render-thread terrain entry point invoked from {@code SodiumWorldRenderer.drawChunkLayer}
      * on {@code RenderType.solid()} with zero per-frame heap allocations.
@@ -229,7 +256,17 @@ public final class IrisOptimizeWorldRenderer {
         double camY,
         double camZ
     ) {
-        if (!RendererFallbackHooks.shouldExecuteMvpRender() || matrices == null) {
+        renderTerrainFrameFromSodium(null, matrices, camX, camY, camZ);
+    }
+
+    public void renderTerrainFrameFromSodium(
+        RenderSectionManager renderSectionManager,
+        ChunkRenderMatrices matrices,
+        double camX,
+        double camY,
+        double camZ
+    ) {
+        if (terrainRenderedThisFrame || !RendererFallbackHooks.shouldExecuteMvpRender() || matrices == null) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -253,6 +290,21 @@ public final class IrisOptimizeWorldRenderer {
         float sunDirX = (float) -Math.sin(sunAngle);
         float sunDirY = (float) Math.cos(sunAngle);
         float sunDirZ = 0.25f;
+        float skyBrightness = level != null ? level.getSkyDarken(partialTick) : 1.0f;
+
+        MvpRenderPipeline active = ensurePipelineInitialized();
+        if (active == null) {
+            return;
+        }
+        if (renderSectionManager != null) {
+            if (cachedVisibilityManager != renderSectionManager) {
+                cachedVisibilityManager = renderSectionManager;
+                cachedVisibilityPredicate = renderSectionManager::isSectionVisible;
+            }
+            active.updateVisibleSections(cachedVisibilityPredicate);
+        } else {
+            active.updateVisibleSections(null);
+        }
 
         renderTerrainFrame(
             mainTarget.frameBufferId,
@@ -267,7 +319,7 @@ public final class IrisOptimizeWorldRenderer {
             sunDirX,
             sunDirY,
             sunDirZ,
-            1.0f,
+            skyBrightness,
             currTick,
             partialTick
         );
@@ -293,7 +345,7 @@ public final class IrisOptimizeWorldRenderer {
         int currTick,
         float partialTick
     ) {
-        if (!RendererFallbackHooks.shouldExecuteMvpRender()) {
+        if (terrainRenderedThisFrame || !RendererFallbackHooks.shouldExecuteMvpRender()) {
             return;
         }
         if (width <= 0 || height <= 0 || blockAtlasTexId <= 0) {
@@ -322,10 +374,16 @@ public final class IrisOptimizeWorldRenderer {
         )) {
             return;
         }
+        terrainRenderedThisFrame = true;
 
         syncedMaterialCount = materialMapper.syncToRegistry(active.materialRegistry(), syncedMaterialCount);
 
+        boolean profileLog = IrisOptimizeBootstrap.isProfileLogEnabled();
+        long t0 = profileLog ? System.nanoTime() : 0L;
         active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
+        if (profileLog) {
+            recordProfileSample(active, System.nanoTime() - t0);
+        }
 
         commitFrameHistory(camX, camY, camZ, currView16);
     }
@@ -458,6 +516,8 @@ public final class IrisOptimizeWorldRenderer {
                 false
             );
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
+            this.pipeline.setFastStateGuard(true);
+            this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
                 LOGGER.info("Resized GPU buffer {} ({} -> {} bytes)", bufferName, oldBytes, newBytes)
             );
@@ -481,10 +541,59 @@ public final class IrisOptimizeWorldRenderer {
     void resetFrameTracking() {
         hasPrevFrame = false;
         loggedSkippedDegenerateFrame = false;
+        terrainRenderedThisFrame = false;
         frameIndex = 0;
+        lastProfileLogNs = 0L;
+        profileFrameCount = 0;
+        profileCpuSumNs = 0L;
+        profileDmaBytesSum = 0L;
+    }
+
+    private void recordProfileSample(MvpRenderPipeline active, long cpuNs) {
+        long now = System.nanoTime();
+        if (lastProfileLogNs == 0L) {
+            lastProfileLogNs = now;
+        }
+        profileFrameCount++;
+        profileCpuSumNs += cpuNs;
+        profileDmaBytesSum += active.lastFrameDmaBytes();
+
+        long elapsedNs = now - lastProfileLogNs;
+        if (elapsedNs >= 1_000_000_000L && profileFrameCount > 0) {
+            double fps = profileFrameCount * (1_000_000_000.0 / elapsedNs);
+            double avgCpuMs = (profileCpuSumNs / (double) profileFrameCount) / 1_000_000.0;
+            double avgDmaKb = (profileDmaBytesSum / (double) profileFrameCount) / 1024.0;
+            var prof = active.profiler();
+            LOGGER.info(
+                String.format(
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] clusters=%d gpuMs=[cull=%.3f p3a=%.3f p3b=%.3f res=%.3f comp=%.3f]",
+                    fps,
+                    avgCpuMs,
+                    avgDmaKb,
+                    active.lastVisibleSectionCount(),
+                    active.loadedSectionCount(),
+                    active.opaqueAxisQuadCount(),
+                    active.opaqueSubVoxelQuadCount(),
+                    active.cutoutAxisQuadCount(),
+                    active.cutoutSubVoxelQuadCount(),
+                    active.allocatedClusterCount(),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_2_CULL),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3A_OPAQUE),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_3B_CUTOUT),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE),
+                    prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)
+                )
+            );
+            lastProfileLogNs = now;
+            profileFrameCount = 0;
+            profileCpuSumNs = 0L;
+            profileDmaBytesSum = 0L;
+        }
     }
 
     private void destroyPipeline() {
+        cachedVisibilityManager = null;
+        cachedVisibilityPredicate = null;
         if (pipeline != null) {
             try {
                 pipeline.close();

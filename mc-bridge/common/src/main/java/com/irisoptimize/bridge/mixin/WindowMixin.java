@@ -36,6 +36,7 @@ public abstract class WindowMixin {
     ) {
         return GlfwContextNegotiator.negotiateCreateWindow(
             IrisOptimizeBootstrap.isForcedFallbackConfigured(),
+            IrisOptimizeBootstrap.isGlDebugEnabled(),
             GLFW::glfwWindowHint,
             () -> original.call(width, height, title, monitor, share),
             () -> GLFW.glfwGetError(null),
@@ -54,5 +55,6 @@ public abstract class WindowMixin {
     )
     private void irisoptimize$evaluateCurrentGlContext(CallbackInfo ci) {
         IrisOptimizeBootstrap.evaluateCurrentGlContext();
+        IrisOptimizeBootstrap.configureGlDebugOutput();
     }
 }

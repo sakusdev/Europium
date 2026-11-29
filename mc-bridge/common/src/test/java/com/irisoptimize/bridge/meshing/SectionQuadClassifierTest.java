@@ -225,4 +225,93 @@ class SectionQuadClassifierTest {
             }
         }
     }
+
+    @Test
+    void classifiesAllSixCubeFacesWithStandardRotatedAndFlippedMcUvsIntoPackedAxisQuad() {
+        RecordingSink sink = new RecordingSink();
+
+        // Standard MC UV layouts (including V-flipped top-down UVs, 90-degree rotated logs, and U-flipped faces)
+        // -Y (faceDir 0) at (2, 4, 6), plane y = 4, outward normal (0, -1, 0), flipped V
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            2.0f, 4.0f, 6.0f, 0.0f, 1.0f,
+            3.0f, 4.0f, 6.0f, 1.0f, 1.0f,
+            3.0f, 4.0f, 7.0f, 1.0f, 0.0f,
+            2.0f, 4.0f, 7.0f, 0.0f, 0.0f,
+            1, 10, 0, false, false, false, false, 15, 0, true, sink
+        ));
+
+        // +Y (faceDir 1) at (2, 4, 6), plane y = 5, outward normal (0, +1, 0), 90-deg rotated (swap+flip)
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            2.0f, 5.0f, 7.0f, 1.0f, 0.0f,
+            3.0f, 5.0f, 7.0f, 1.0f, 1.0f,
+            3.0f, 5.0f, 6.0f, 0.0f, 1.0f,
+            2.0f, 5.0f, 6.0f, 0.0f, 0.0f,
+            2, 10, 0, false, false, false, false, 14, 3, true, sink
+        ));
+
+        // -Z (faceDir 2) at (2, 4, 6), plane z = 6, outward normal (0, 0, -1), MC top-down V
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            3.0f, 4.0f, 6.0f, 0.0f, 1.0f,
+            2.0f, 4.0f, 6.0f, 1.0f, 1.0f,
+            2.0f, 5.0f, 6.0f, 1.0f, 0.0f,
+            3.0f, 5.0f, 6.0f, 0.0f, 0.0f,
+            3, 10, 0, false, false, false, false, 12, 4, true, sink
+        ));
+
+        // +Z (faceDir 3) at (2, 4, 6), plane z = 7, outward normal (0, 0, +1), MC top-down V
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            2.0f, 4.0f, 7.0f, 0.0f, 1.0f,
+            3.0f, 4.0f, 7.0f, 1.0f, 1.0f,
+            3.0f, 5.0f, 7.0f, 1.0f, 0.0f,
+            2.0f, 5.0f, 7.0f, 0.0f, 0.0f,
+            4, 10, 0, false, false, false, false, 11, 5, true, sink
+        ));
+
+        // -X (faceDir 4) at (2, 4, 6), plane x = 2, outward normal (-1, 0, 0), MC top-down V
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            2.0f, 4.0f, 6.0f, 0.0f, 1.0f,
+            2.0f, 4.0f, 7.0f, 1.0f, 1.0f,
+            2.0f, 5.0f, 7.0f, 1.0f, 0.0f,
+            2.0f, 5.0f, 6.0f, 0.0f, 0.0f,
+            5, 10, 0, false, false, false, false, 10, 6, true, sink
+        ));
+
+        // +X (faceDir 5) at (2, 4, 6), plane x = 3, outward normal (+1, 0, 0), MC top-down V
+        assertEquals(SectionQuadClassifier.KIND_PACKED_AXIS, SectionQuadClassifier.classifyAndEmit(
+            3.0f, 4.0f, 7.0f, 0.0f, 1.0f,
+            3.0f, 4.0f, 6.0f, 1.0f, 1.0f,
+            3.0f, 5.0f, 6.0f, 1.0f, 0.0f,
+            3.0f, 5.0f, 7.0f, 0.0f, 0.0f,
+            6, 10, 0, false, false, false, false, 9, 7, true, sink
+        ));
+
+        assertEquals(6, sink.axisQuads.size());
+        assertTrue(sink.subQuads.isEmpty());
+        for (int face = 0; face < 6; face++) {
+            RecordingSink.AxisRecord rec = sink.axisQuads.get(face);
+            assertEquals(face, PackedAxisQuadLayout.unpackFaceDir(rec.posAndSize()));
+            assertEquals(2, PackedAxisQuadLayout.unpackX(rec.posAndSize()));
+            assertEquals(4, PackedAxisQuadLayout.unpackY(rec.posAndSize()));
+            assertEquals(6, PackedAxisQuadLayout.unpackZ(rec.posAndSize()));
+            assertTrue((PackedAxisQuadLayout.unpackSubFlags(rec.sectionAndMeta()) & 0x100) != 0);
+        }
+    }
+
+    @Test
+    void propagatesPerQuadLightIntoSubVoxelQuadW6AndW7() {
+        RecordingSink sink = new RecordingSink();
+        int kind = SectionQuadClassifier.classifyAndEmit(
+            1.0f, 0.5f, 2.0f, 0.0f, 0.0f,
+            2.0f, 0.5f, 2.0f, 1.0f, 0.0f,
+            2.0f, 0.5f, 3.0f, 1.0f, 1.0f,
+            1.0f, 0.5f, 3.0f, 0.0f, 1.0f,
+            77, 123, 0, true, false, false, true, 13, 9, true, sink
+        );
+        assertEquals(SectionQuadClassifier.KIND_SUB_VOXEL, kind);
+        assertEquals(1, sink.subQuads.size());
+        RecordingSink.SubRecord sub = sink.subQuads.get(0);
+        assertTrue((sub.w6() & SubVoxelQuadLayout.W6_FLAG_HAS_QUAD_LIGHT) != 0);
+        int flags12 = (sub.w7() >>> 20) & 0xFFF;
+        assertEquals(SubVoxelQuadLayout.packFlagsWithLight(SubVoxelQuadLayout.FLAG_CUTOUT | SubVoxelQuadLayout.FLAG_NO_SHADE, 13, 9), flags12);
+    }
 }

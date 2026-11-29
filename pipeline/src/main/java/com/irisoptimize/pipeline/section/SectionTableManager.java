@@ -48,6 +48,9 @@ public final class SectionTableManager implements AutoCloseable {
     private final int[] gridSecZ;
 
     private int[] sectionToGridCell;
+    private int[] loadedSectionIds;
+    private int[] sectionIdToDenseIndex;
+    private int loadedSectionListCount;
     private int[] dirtySectionIds;
     private boolean[] dirtySectionFlags;
     private int dirtySectionCount;
@@ -96,6 +99,10 @@ public final class SectionTableManager implements AutoCloseable {
         this.sectionToGridCell = new int[maxSections + 1];
         Arrays.fill(this.sectionToGridCell, -1);
 
+        this.loadedSectionIds = new int[maxSections];
+        this.sectionIdToDenseIndex = new int[maxSections + 1];
+        Arrays.fill(this.sectionIdToDenseIndex, -1);
+
         this.dirtySectionIds = new int[maxSections + 1];
         this.dirtySectionFlags = new boolean[maxSections + 1];
     }
@@ -143,6 +150,10 @@ public final class SectionTableManager implements AutoCloseable {
         gridSecY[cell] = secY;
         gridSecZ[cell] = secZ;
         sectionToGridCell[sectionId] = cell;
+
+        int denseIdx = loadedSectionListCount++;
+        loadedSectionIds[denseIdx] = sectionId;
+        sectionIdToDenseIndex[sectionId] = denseIdx;
 
         SectionInfoLayout.write(entryAddr(sectionId), secX << 4, secY << 4, secZ << 4, lightEntry);
         markSectionDirty(sectionId);
@@ -195,6 +206,16 @@ public final class SectionTableManager implements AutoCloseable {
             gridSecZ[cell] = 0;
         }
         sectionToGridCell[sectionId] = -1;
+        int denseIdx = sectionIdToDenseIndex[sectionId];
+        if (denseIdx >= 0) {
+            int lastIdx = --loadedSectionListCount;
+            if (denseIdx != lastIdx) {
+                int movedId = loadedSectionIds[lastIdx];
+                loadedSectionIds[denseIdx] = movedId;
+                sectionIdToDenseIndex[movedId] = denseIdx;
+            }
+            sectionIdToDenseIndex[sectionId] = -1;
+        }
         SectionInfoLayout.write(entryAddr(sectionId), 0, 0, 0, 0);
         markSectionDirty(sectionId);
         idAllocator.free(sectionId - 1);
@@ -294,7 +315,27 @@ public final class SectionTableManager implements AutoCloseable {
     }
 
     public int loadedSectionCount() {
-        return idAllocator.allocatedCount();
+        return loadedSectionListCount;
+    }
+
+    public int loadedSectionIdAt(int idx) {
+        ensureOpen();
+        if (idx < 0 || idx >= loadedSectionListCount) {
+            throw new IndexOutOfBoundsException("loaded section idx out of range [0, " + loadedSectionListCount + "): " + idx);
+        }
+        return loadedSectionIds[idx];
+    }
+
+    public int sectionCoordX(int sectionId) {
+        return originBlockX(sectionId) >> 4;
+    }
+
+    public int sectionCoordY(int sectionId) {
+        return originBlockY(sectionId) >> 4;
+    }
+
+    public int sectionCoordZ(int sectionId) {
+        return originBlockZ(sectionId) >> 4;
     }
 
     public int maxSections() {
@@ -340,6 +381,11 @@ public final class SectionTableManager implements AutoCloseable {
         int[] nextSectionToGridCell = Arrays.copyOf(sectionToGridCell, newMax + 1);
         Arrays.fill(nextSectionToGridCell, oldMax + 1, newMax + 1, -1);
         this.sectionToGridCell = nextSectionToGridCell;
+
+        this.loadedSectionIds = Arrays.copyOf(loadedSectionIds, newMax);
+        int[] nextDense = Arrays.copyOf(sectionIdToDenseIndex, newMax + 1);
+        Arrays.fill(nextDense, oldMax + 1, newMax + 1, -1);
+        this.sectionIdToDenseIndex = nextDense;
 
         this.dirtySectionIds = Arrays.copyOf(dirtySectionIds, newMax + 1);
         this.dirtySectionFlags = Arrays.copyOf(dirtySectionFlags, newMax + 1);

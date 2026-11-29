@@ -21,7 +21,24 @@ public final class PackedAxisQuadLayout {
     public static final int OFFSET_MATERIAL_AND_UV = 4;
     public static final int OFFSET_SECTION_AND_META = 8;
 
+    public static final int FLAG_CUTOUT = 1;
+    public static final int UV_ORIENT_FLIP_U = 1;
+    public static final int UV_ORIENT_FLIP_V = 2;
+    public static final int UV_ORIENT_SWAP_UV = 4;
+
     private PackedAxisQuadLayout() {
+    }
+
+    public static int packFlags(boolean cutout, int uvOrient) {
+        return (cutout ? FLAG_CUTOUT : 0) | ((uvOrient & 0x7) << 1);
+    }
+
+    public static int unpackUvOrient(int posAndSize) {
+        return (posAndSize >>> 25) & 0x7;
+    }
+
+    public static int packQuadLightSubFlags(int skyLight, int blockLight) {
+        return 0x100 | ((skyLight & 0xF) << 4) | (blockLight & 0xF);
     }
 
     public static int packPosAndSize(

@@ -89,6 +89,48 @@ public final class SectionQuadClassifier {
         boolean noShade,
         QuadSink sink
     ) {
+        return classifyAndEmit(
+            x0, y0, z0, u0, v0,
+            x1, y1, z1, u1, v1,
+            x2, y2, z2, u2, v2,
+            x3, y3, z3, u3, v3,
+            materialId,
+            chunkSectionId,
+            tintType,
+            cutout,
+            doubleSided,
+            emissive,
+            noShade,
+            0,
+            0,
+            false,
+            sink
+        );
+    }
+
+    /**
+     * Classifies a CCW quad {@code (v0 -> v1 -> v2 -> v3)} with normalized sprite UVs {@code [0, 1]}
+     * and per-quad light into either Layer 1a {@code PackedAxisQuad} or Layer 1b {@code SubVoxelQuad}.
+     *
+     * @return {@link #KIND_PACKED_AXIS}, {@link #KIND_SUB_VOXEL}, or {@link #KIND_SKIPPED} if degenerate.
+     */
+    public static int classifyAndEmit(
+        float x0, float y0, float z0, float u0, float v0,
+        float x1, float y1, float z1, float u1, float v1,
+        float x2, float y2, float z2, float u2, float v2,
+        float x3, float y3, float z3, float u3, float v3,
+        int materialId,
+        int chunkSectionId,
+        int tintType,
+        boolean cutout,
+        boolean doubleSided,
+        boolean emissive,
+        boolean noShade,
+        int skyLight,
+        int blockLight,
+        boolean hasQuadLight,
+        QuadSink sink
+    ) {
         // Compute outward normal from CCW loop v0 -> v1 -> v2 -> v3: (v1 - v0) x (v3 - v0)
         float e1x = x1 - x0;
         float e1y = y1 - y0;
@@ -140,7 +182,8 @@ public final class SectionQuadClassifier {
                 x3, y3, z3, u3, v3,
                 nx, ny, nz,
                 minX, minY, minZ, maxX, maxY, maxZ,
-                materialId, chunkSectionId, cutout, sink
+                materialId, chunkSectionId, cutout,
+                skyLight, blockLight, hasQuadLight, sink
             );
             if (axisResult == KIND_PACKED_AXIS) {
                 return KIND_PACKED_AXIS;
@@ -154,10 +197,13 @@ public final class SectionQuadClassifier {
             return KIND_SKIPPED;
         }
 
-        int flags = (cutout ? SubVoxelQuadLayout.FLAG_CUTOUT : 0)
+        int baseFlags4 = (cutout ? SubVoxelQuadLayout.FLAG_CUTOUT : 0)
             | (doubleSided ? SubVoxelQuadLayout.FLAG_DOUBLE_SIDED : 0)
             | (emissive ? SubVoxelQuadLayout.FLAG_EMISSIVE : 0)
             | (noShade ? SubVoxelQuadLayout.FLAG_NO_SHADE : 0);
+        int flags12 = hasQuadLight
+            ? SubVoxelQuadLayout.packFlagsWithLight(baseFlags4, skyLight, blockLight)
+            : baseFlags4;
 
         int w0 = SubVoxelQuadLayout.packHalfPair(SubVoxelQuadLayout.encodeP0(x0), SubVoxelQuadLayout.encodeP0(y0));
         int w1 = SubVoxelQuadLayout.packHalfPair(SubVoxelQuadLayout.encodeP0(z0), SubVoxelQuadLayout.encodeEdge(e1x));
@@ -170,8 +216,9 @@ public final class SectionQuadClassifier {
             | ((tintType & 0x3) << 30);
         int w6 = (SubVoxelQuadLayout.encodeUv10(v1) & 0x3FF)
             | ((SubVoxelQuadLayout.encodeUv10(u3) & 0x3FF) << 10)
-            | ((SubVoxelQuadLayout.encodeUv10(v3) & 0x3FF) << 20);
-        int w7 = (chunkSectionId & 0xFFFFF) | ((flags & 0xFFF) << 20);
+            | ((SubVoxelQuadLayout.encodeUv10(v3) & 0x3FF) << 20)
+            | (hasQuadLight ? SubVoxelQuadLayout.W6_FLAG_HAS_QUAD_LIGHT : 0);
+        int w7 = (chunkSectionId & 0xFFFFF) | ((flags12 & 0xFFF) << 20);
 
         sink.acceptSubVoxel(w0, w1, w2, w3, w4, w5, w6, w7, minX, minY, minZ, maxX, maxY, maxZ, cutout);
         return KIND_SUB_VOXEL;
@@ -188,6 +235,9 @@ public final class SectionQuadClassifier {
         int materialId,
         int chunkSectionId,
         boolean cutout,
+        int skyLight,
+        int blockLight,
+        boolean hasQuadLight,
         QuadSink sink
     ) {
         int faceDir;
@@ -321,19 +371,27 @@ public final class SectionQuadClassifier {
             }
         }
 
-        int matchedMask = 0;
-        matchedMask |= matchAxisCorner(x0, y0, z0, u0, v0, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h);
-        matchedMask |= matchAxisCorner(x1, y1, z1, u1, v1, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h);
-        matchedMask |= matchAxisCorner(x2, y2, z2, u2, v2, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h);
-        matchedMask |= matchAxisCorner(x3, y3, z3, u3, v3, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h);
-        if (matchedMask != 0b1111) {
+        int matchedOrient = -1;
+        for (int orient = 0; orient < 8; orient++) {
+            int matchedMask = 0;
+            matchedMask |= matchAxisCorner(x0, y0, z0, u0, v0, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h, orient);
+            matchedMask |= matchAxisCorner(x1, y1, z1, u1, v1, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h, orient);
+            matchedMask |= matchAxisCorner(x2, y2, z2, u2, v2, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h, orient);
+            matchedMask |= matchAxisCorner(x3, y3, z3, u3, v3, ox, oy, oz, ux, uy, uz, vx, vy, vz, w, h, orient);
+            if (matchedMask == 0b1111) {
+                matchedOrient = orient;
+                break;
+            }
+        }
+        if (matchedOrient < 0) {
             return KIND_SKIPPED;
         }
 
-        int flags = cutout ? 1 : 0;
+        int flags = PackedAxisQuadLayout.packFlags(cutout, matchedOrient);
+        int subFlags = hasQuadLight ? PackedAxisQuadLayout.packQuadLightSubFlags(skyLight, blockLight) : 0;
         int posAndSize = PackedAxisQuadLayout.packPosAndSize(bx, by, bz, w, h, faceDir, false, flags);
         int materialAndUv = PackedAxisQuadLayout.packMaterialAndUv(materialId, 0);
-        int sectionAndMeta = PackedAxisQuadLayout.packSectionAndMeta(chunkSectionId, 0);
+        int sectionAndMeta = PackedAxisQuadLayout.packSectionAndMeta(chunkSectionId, subFlags);
 
         sink.acceptPackedAxis(
             posAndSize,
@@ -356,7 +414,8 @@ public final class SectionQuadClassifier {
         float ox, float oy, float oz,
         float ux, float uy, float uz,
         float vx, float vy, float vz,
-        int w, int h
+        int w, int h,
+        int uvOrient
     ) {
         for (int c = 0; c < 4; c++) {
             float cx = c & 1;
@@ -364,11 +423,19 @@ public final class SectionQuadClassifier {
             float px = ox + ux * (cx * w) + vx * (cy * h);
             float py = oy + uy * (cx * w) + vy * (cy * h);
             float pz = oz + uz * (cx * w) + vz * (cy * h);
+            float tu = (uvOrient & PackedAxisQuadLayout.UV_ORIENT_SWAP_UV) != 0 ? cy : cx;
+            float tv = (uvOrient & PackedAxisQuadLayout.UV_ORIENT_SWAP_UV) != 0 ? cx : cy;
+            if ((uvOrient & PackedAxisQuadLayout.UV_ORIENT_FLIP_U) != 0) {
+                tu = 1.0f - tu;
+            }
+            if ((uvOrient & PackedAxisQuadLayout.UV_ORIENT_FLIP_V) != 0) {
+                tv = 1.0f - tv;
+            }
             if (Math.abs(x - px) <= POS_EPS
                 && Math.abs(y - py) <= POS_EPS
                 && Math.abs(z - pz) <= POS_EPS
-                && Math.abs(u - cx) <= UV_EPS
-                && Math.abs(v - cy) <= UV_EPS) {
+                && Math.abs(u - tu) <= UV_EPS
+                && Math.abs(v - tv) <= UV_EPS) {
                 return 1 << c;
             }
         }

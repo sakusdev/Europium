@@ -43,13 +43,34 @@ public final class VanillaGlStateGuard {
     private int elementArrayBufferBinding;
     private int drawIndirectBufferBinding;
     private int parameterBufferBinding;
+    private boolean framebufferSrgb;
 
+    private boolean fastMode;
+    private int fastFboId;
+    private int fastWidth;
+    private int fastHeight;
     private boolean captured;
+
+    /**
+     * Enters known-state fast vanilla guard mode with ZERO {@code glGet*} calls.
+     */
+    public void enterKnownVanillaState(GlStateTracker tracker, int vanillaFboId, int width, int height) {
+        fastMode = true;
+        fastFboId = vanillaFboId;
+        fastWidth = width;
+        fastHeight = height;
+        captured = true;
+        GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+        if (tracker != null) {
+            tracker.invalidateAll();
+        }
+    }
 
     /**
      * Captures the current GL state and invalidates {@code tracker} (if non-null) on frame entry.
      */
     public void capture(GlStateTracker tracker) {
+        fastMode = false;
         drawFramebufferBinding = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
         readFramebufferBinding = GL11C.glGetInteger(GL30C.GL_READ_FRAMEBUFFER_BINDING);
         GL11C.glGetIntegerv(GL11C.GL_VIEWPORT, viewport);
@@ -76,7 +97,9 @@ public final class VanillaGlStateGuard {
         elementArrayBufferBinding = GL11C.glGetInteger(GL15C.GL_ELEMENT_ARRAY_BUFFER_BINDING);
         drawIndirectBufferBinding = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
         parameterBufferBinding = GL11C.glGetInteger(GL46C.GL_PARAMETER_BUFFER_BINDING);
+        framebufferSrgb = GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB);
 
+        GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
         captured = true;
         if (tracker != null) {
             tracker.invalidateAll();
@@ -84,7 +107,7 @@ public final class VanillaGlStateGuard {
     }
 
     /**
-     * Restores the previously captured GL state and invalidates {@code tracker} (if non-null) on frame exit.
+     * Restores the previously captured GL state (or fast vanilla baseline) and invalidates {@code tracker} on exit.
      */
     public void restore(GlStateTracker tracker) {
         if (!captured) {
@@ -92,33 +115,54 @@ public final class VanillaGlStateGuard {
         }
         captured = false;
 
-        GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawFramebufferBinding);
-        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebufferBinding);
-        GL11C.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-        setCapability(GL11C.GL_SCISSOR_TEST, scissorTest);
-        GL11C.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
-        GL30C.glBindVertexArray(vertexArrayBinding);
-        GL20C.glUseProgram(currentProgram);
-        GL45C.glClipControl(clipOrigin, clipDepthMode);
-        setCapability(GL11C.GL_DEPTH_TEST, depthTest);
-        GL11C.glDepthMask(depthWriteMask);
-        GL11C.glDepthFunc(depthFunc);
-        setCapability(GL11C.GL_CULL_FACE, cullFace);
-        GL11C.glCullFace(cullFaceMode);
-        GL11C.glFrontFace(frontFace);
-        setCapability(GL11C.GL_BLEND, blend);
-        GL14C.glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
-        GL11C.glColorMask(
-            colorWriteMask[0] != 0,
-            colorWriteMask[1] != 0,
-            colorWriteMask[2] != 0,
-            colorWriteMask[3] != 0
-        );
-        GL13C.glActiveTexture(activeTexture);
-        GL15C.glBindBuffer(GL15C.GL_ARRAY_BUFFER, arrayBufferBinding);
-        GL15C.glBindBuffer(GL15C.GL_ELEMENT_ARRAY_BUFFER, elementArrayBufferBinding);
-        GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBufferBinding);
-        GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, parameterBufferBinding);
+        if (fastMode) {
+            fastMode = false;
+            GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, fastFboId);
+            GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, fastFboId);
+            GL11C.glViewport(0, 0, fastWidth, fastHeight);
+            GL30C.glBindVertexArray(0);
+            GL20C.glUseProgram(0);
+            GL45C.glClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_NEGATIVE_ONE_TO_ONE);
+            GL11C.glEnable(GL11C.GL_DEPTH_TEST);
+            GL11C.glDepthMask(true);
+            GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+            GL11C.glEnable(GL11C.GL_CULL_FACE);
+            GL11C.glCullFace(GL11C.GL_BACK);
+            GL11C.glFrontFace(GL11C.GL_CCW);
+            GL11C.glDisable(GL11C.GL_BLEND);
+            GL11C.glColorMask(true, true, true, true);
+            GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+        } else {
+            GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawFramebufferBinding);
+            GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebufferBinding);
+            GL11C.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            setCapability(GL11C.GL_SCISSOR_TEST, scissorTest);
+            GL11C.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
+            GL30C.glBindVertexArray(vertexArrayBinding);
+            GL20C.glUseProgram(currentProgram);
+            GL45C.glClipControl(clipOrigin, clipDepthMode);
+            setCapability(GL11C.GL_DEPTH_TEST, depthTest);
+            GL11C.glDepthMask(depthWriteMask);
+            GL11C.glDepthFunc(depthFunc);
+            setCapability(GL11C.GL_CULL_FACE, cullFace);
+            GL11C.glCullFace(cullFaceMode);
+            GL11C.glFrontFace(frontFace);
+            setCapability(GL11C.GL_BLEND, blend);
+            GL14C.glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
+            GL11C.glColorMask(
+                colorWriteMask[0] != 0,
+                colorWriteMask[1] != 0,
+                colorWriteMask[2] != 0,
+                colorWriteMask[3] != 0
+            );
+            GL13C.glActiveTexture(activeTexture);
+            GL15C.glBindBuffer(GL15C.GL_ARRAY_BUFFER, arrayBufferBinding);
+            GL15C.glBindBuffer(GL15C.GL_ELEMENT_ARRAY_BUFFER, elementArrayBufferBinding);
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBufferBinding);
+            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, parameterBufferBinding);
+            setCapability(GL30C.GL_FRAMEBUFFER_SRGB, framebufferSrgb);
+        }
 
         if (tracker != null) {
             tracker.invalidateAll();

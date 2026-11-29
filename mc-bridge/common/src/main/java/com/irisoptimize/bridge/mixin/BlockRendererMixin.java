@@ -1,6 +1,7 @@
 package com.irisoptimize.bridge.mixin;
 
 import com.irisoptimize.bridge.meshing.IrisOptCaptureTarget;
+import com.irisoptimize.bridge.meshing.IrisOptShadeHolder;
 import com.irisoptimize.bridge.meshing.MeshingCaptureContext;
 import com.irisoptimize.bridge.render.RendererFallbackHooks;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -122,6 +123,7 @@ public abstract class BlockRendererMixin {
             return;
         }
         BlockState state = ((AbstractBlockRenderContextAccessor) this).irisOpt$getBlockState();
-        ctx.captureBlockRendererQuad(this.vertices, sprite, material, pass, state);
+        boolean noShade = ((IrisOptShadeHolder) this).irisOpt$consumeLastQuadNoShade();
+        ctx.captureBlockRendererQuad(this.vertices, sprite, material, pass, state, noShade);
     }
 }

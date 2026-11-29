@@ -11,14 +11,27 @@ layout(location = 1) in vec2 v_LocalUv;
 layout(location = 2) flat in vec4 v_AtlasUvRect;
 layout(location = 3) flat in float v_AlphaCutoff;
 layout(location = 4) flat in uint v_IsAxisQuad;
+layout(location = 5) in vec3 v_CamRelPos;
+layout(location = 6) flat in vec3 v_Normal;
+layout(location = 7) flat in vec2 v_SizeWH;
+layout(location = 8) flat in uint v_UvOrient;
+layout(location = 9) flat in float v_UvPerWorld;
 
 layout(location = 0) out uint o_VBuffer;
 
 void main() {
-    vec2 atlasUv = (v_IsAxisQuad != 0u)
-        ? decodeAxisQuadSpriteUv(v_LocalUv, v_AtlasUvRect)
-        : mapAtlasUv(v_LocalUv, v_AtlasUvRect);
-    float alpha = textureLod(u_BlockAtlas, atlasUv, 0.0).a;
+    vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));
+    int atlasLevels = textureQueryLevels(u_BlockAtlas);
+
+    vec2 tileUv = (v_IsAxisQuad != 0u)
+        ? decodeAxisQuadTileUv(v_LocalUv, v_SizeWH, v_UvOrient)
+        : clamp(v_LocalUv, 0.0, 1.0);
+    float spriteTexels = max(abs(v_AtlasUvRect.z) * atlasSize.x, abs(v_AtlasUvRect.w) * atlasSize.y);
+    float texelsPerMeter = v_UvPerWorld * spriteTexels;
+    float lod = computeCutoutLod(v_CamRelPos, v_Normal, texelsPerMeter, v_AtlasUvRect, atlasSize, atlasLevels);
+    vec2 atlasUv = mapAtlasUvClamped(tileUv, v_AtlasUvRect, atlasSize, lod);
+
+    float alpha = textureLod(u_BlockAtlas, atlasUv, lod).a;
     if (alpha < v_AlphaCutoff) {
         discard;
     }

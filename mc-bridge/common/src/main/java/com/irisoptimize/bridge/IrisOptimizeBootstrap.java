@@ -4,6 +4,9 @@ import com.irisoptimize.bridge.compat.DistantHorizonsCompat;
 import com.irisoptimize.bridge.glfw.GlfwContextNegotiator;
 import com.irisoptimize.coregl.GlCapabilityLimits;
 import com.irisoptimize.coregl.RendererFallbackState;
+import com.irisoptimize.coregl.debug.GlDebugMessenger;
+import org.lwjgl.opengl.GL11C;
+import org.lwjgl.opengl.GL43C;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -19,6 +22,10 @@ import java.util.function.Supplier;
 public final class IrisOptimizeBootstrap {
     public static final String FORCE_FALLBACK_PROPERTY = "irisoptimize.forceFallback";
     public static final String FORCE_FALLBACK_ENV = "IRISOPTIMIZE_FORCE_FALLBACK";
+    public static final String GL_DEBUG_PROPERTY = "irisoptimize.glDebug";
+    public static final String GL_DEBUG_ENV = "IRISOPTIMIZE_GL_DEBUG";
+    public static final String PROFILE_LOG_PROPERTY = "irisoptimize.profileLog";
+    public static final String PROFILE_LOG_ENV = "IRISOPTIMIZE_PROFILE_LOG";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -27,6 +34,7 @@ public final class IrisOptimizeBootstrap {
     private static final AtomicBoolean FALLBACK_LOCKED = new AtomicBoolean(false);
     private static volatile DistantHorizonsCompat dhCompat = new DistantHorizonsCompat(id -> false);
     private static volatile boolean initialized;
+    private static volatile GlDebugMessenger activeDebugMessenger;
 
     private IrisOptimizeBootstrap() {
     }
@@ -54,10 +62,50 @@ public final class IrisOptimizeBootstrap {
     }
 
     public static boolean isForcedFallbackConfigured(String propertyValue, String envValue) {
+        return isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static boolean isGlDebugEnabled() {
+        return isGlDebugEnabled(
+            System.getProperty(GL_DEBUG_PROPERTY, "false"),
+            System.getenv(GL_DEBUG_ENV)
+        );
+    }
+
+    public static boolean isGlDebugEnabled(String propertyValue, String envValue) {
+        return isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static boolean isProfileLogEnabled() {
+        return isProfileLogEnabled(
+            System.getProperty(PROFILE_LOG_PROPERTY, "false"),
+            System.getenv(PROFILE_LOG_ENV)
+        );
+    }
+
+    public static boolean isProfileLogEnabled(String propertyValue, String envValue) {
+        return isFlagConfigured(propertyValue, envValue);
+    }
+
+    private static boolean isFlagConfigured(String propertyValue, String envValue) {
         if (Boolean.parseBoolean(propertyValue)) {
             return true;
         }
         return envValue != null && ("1".equals(envValue) || "true".equalsIgnoreCase(envValue));
+    }
+
+    public static void configureGlDebugOutput() {
+        if (!isActiveGl46()) {
+            return;
+        }
+        if (isGlDebugEnabled()) {
+            if (activeDebugMessenger == null) {
+                activeDebugMessenger = new GlDebugMessenger(false, true);
+                LOGGER.info("{} installed synchronous GL_KHR_debug messenger.", IrisOptimizeConstants.MOD_NAME);
+            }
+        } else {
+            GL11C.glDisable(GL43C.GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        }
     }
 
     /**
@@ -141,5 +189,13 @@ public final class IrisOptimizeBootstrap {
         FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
         dhCompat = new DistantHorizonsCompat(id -> false);
         initialized = false;
+        GlDebugMessenger messenger = activeDebugMessenger;
+        activeDebugMessenger = null;
+        if (messenger != null) {
+            try {
+                messenger.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 }

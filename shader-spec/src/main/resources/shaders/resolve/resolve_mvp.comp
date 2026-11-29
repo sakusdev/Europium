@@ -63,9 +63,17 @@ void main() {
     vec4 relH = u_Frame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
     vec3 camRelHit = relH.xyz / relH.w;
 
+    vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));
+    int atlasLevels = textureQueryLevels(u_BlockAtlas);
+
     vec3 normal;
-    vec2 atlasUv;
+    vec2 tileUv;
+    float uvPerWorld;
     uint materialID;
+    bool isCutout;
+    bool noShade;
+    bool emissive;
+    vec2 light01;
 
     if (layerID == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIdx];
@@ -82,8 +90,13 @@ void main() {
         decodeAxisQuadBasis(q, origin, axisU, axisV, normal, sizeWH);
         vec2 localUV = vec2(dot(localHit - origin, axisU), dot(localHit - origin, axisV));
 
-        MaterialEntry mat = b_Materials[materialID];
-        atlasUv = decodeAxisQuadSpriteUv(localUV, mat.atlasUvRect);
+        uint uvOrient = (q.posAndSize >> 25u) & 0x7u;
+        tileUv = decodeAxisQuadTileUv(localUV, sizeWH, uvOrient);
+        uvPerWorld = 1.0;
+        isCutout = ((q.posAndSize >> 24u) & 1u) != 0u;
+        noShade = false;
+        emissive = false;
+        light01 = decodeAxisQuadLight(q.sectionAndMeta, sec.lightEntry);
     } else {
         SubVoxelQuad q = b_SubVoxelQuads[primIdx];
         materialID = decodeSubVoxelMaterialID(q);
@@ -106,17 +119,102 @@ void main() {
         float de2 = dot(d, e2);
         vec2 st = clamp(vec2((de1 * c - de2 * b) / det, (a * de2 - b * de1) / det), 0.0, 1.0);
 
-        vec2 localUV = decodeSubVoxelUv(q, st);
-        MaterialEntry mat = b_Materials[materialID];
-        atlasUv = mapAtlasUv(localUV, mat.atlasUvRect);
+        tileUv = clamp(decodeSubVoxelUv(q, st), 0.0, 1.0);
+        vec2 uv0 = vec2(float(q.w5 & 0x3FFu), float((q.w5 >> 10u) & 0x3FFu)) / 1023.0;
+        vec2 uv1 = vec2(float((q.w5 >> 20u) & 0x3FFu), float(q.w6 & 0x3FFu)) / 1023.0;
+        vec2 uv2 = vec2(float((q.w6 >> 10u) & 0x3FFu), float((q.w6 >> 20u) & 0x3FFu)) / 1023.0;
+        float rate1 = length(uv1 - uv0) / max(length(e1), 1e-4);
+        float rate2 = length(uv2 - uv0) / max(length(e2), 1e-4);
+        uvPerWorld = max(max(rate1, rate2), 1e-4);
+
+        uint subFlags = (q.w7 >> 20u) & 0xFFFu;
+        isCutout = (subFlags & 1u) != 0u;
+        emissive = (subFlags & 4u) != 0u;
+        noShade = (subFlags & 8u) != 0u;
+        light01 = decodeSubVoxelQuadLight(q.w6, q.w7, sec.lightEntry);
     }
 
     MaterialEntry mat = b_Materials[materialID];
-    vec3 albedo = textureLod(u_BlockAtlas, atlasUv, 0.0).rgb * decodeMaterialTint(mat.tintPacked);
-    fp16 shade = computeMvpDirectionalShade(
-        fp16vec3(normal),
-        fp16vec3(normalize(u_Frame.sunDirAndIntensity.xyz)),
-        fp16(u_Frame.sunDirAndIntensity.w)
+    isCutout = isCutout || (mat.alphaCutoff > 0.0);
+
+    if (isCutout && dot(normal, -camRelHit) < 0.0) {
+        normal = -normal;
+    }
+
+    float spriteTexels = max(abs(mat.atlasUvRect.z) * atlasSize.x, abs(mat.atlasUvRect.w) * atlasSize.y);
+    float texelsPerMeter = uvPerWorld * spriteTexels;
+    float lod = isCutout
+        ? computeCutoutLod(camRelHit, normal, texelsPerMeter, mat.atlasUvRect, atlasSize, atlasLevels)
+        : computeAnalyticAtlasLod(
+            camRelHit,
+            normal,
+            texelsPerMeter,
+            computeSpriteMaxMip(mat.atlasUvRect, atlasSize, atlasLevels)
+        );
+
+    vec2 atlasUv = mapAtlasUvClamped(tileUv, mat.atlasUvRect, atlasSize, lod);
+    vec4 texel = textureLod(u_BlockAtlas, atlasUv, lod);
+
+    // Cutout white-dot guard: prevent transparent-pixel (255,255,255) RGB bleed at foliage edges
+    if (isCutout && texel.a < mat.alphaCutoff) {
+        vec4 bestTexel = texel;
+        vec2 rectMin = min(mat.atlasUvRect.xy, mat.atlasUvRect.xy + mat.atlasUvRect.zw);
+        vec2 rectMax = max(mat.atlasUvRect.xy, mat.atlasUvRect.xy + mat.atlasUvRect.zw);
+        vec2 safeAtlas = max(atlasSize, vec2(1.0));
+        vec2 halfTexel = min(0.5 * exp2(max(lod, 0.0)) / safeAtlas, 0.49 * abs(mat.atlasUvRect.zw));
+        vec2 lo = rectMin + halfTexel;
+        vec2 hi = max(rectMax - halfTexel, lo);
+        vec2 stepLod = exp2(max(lod, 0.0)) / safeAtlas;
+        vec2 offsets[4] = vec2[4](
+            vec2(stepLod.x, 0.0),
+            vec2(-stepLod.x, 0.0),
+            vec2(0.0, stepLod.y),
+            vec2(0.0, -stepLod.y)
+        );
+        for (int k = 0; k < 4; k++) {
+            vec4 cand = textureLod(u_BlockAtlas, clamp(atlasUv + offsets[k], lo, hi), lod);
+            if (cand.a > bestTexel.a) {
+                bestTexel = cand;
+            }
+        }
+        if (bestTexel.a < mat.alphaCutoff) {
+            vec2 uv0 = mapAtlasUvClamped(tileUv, mat.atlasUvRect, atlasSize, 0.0);
+            vec2 half0 = min(0.5 / safeAtlas, 0.49 * abs(mat.atlasUvRect.zw));
+            vec2 lo0 = rectMin + half0;
+            vec2 hi0 = max(rectMax - half0, lo0);
+            vec2 step0 = 1.0 / safeAtlas;
+            vec4 center0 = textureLod(u_BlockAtlas, uv0, 0.0);
+            if (center0.a > bestTexel.a) {
+                bestTexel = center0;
+            }
+            vec2 offsets0[4] = vec2[4](
+                vec2(step0.x, 0.0),
+                vec2(-step0.x, 0.0),
+                vec2(0.0, step0.y),
+                vec2(0.0, -step0.y)
+            );
+            for (int k = 0; k < 4; k++) {
+                vec4 cand0 = textureLod(u_BlockAtlas, clamp(uv0 + offsets0[k], lo0, hi0), 0.0);
+                if (cand0.a > bestTexel.a) {
+                    bestTexel = cand0;
+                }
+            }
+        }
+        texel = bestTexel;
+    }
+
+    fp16 dirShade = (noShade || emissive)
+        ? fp16(1.0)
+        : computeVanillaDirectionalShade(fp16vec3(normal));
+    fp16 skyBrightness = fp16(clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0));
+    fp16vec3 lightColor = emissive
+        ? fp16vec3(1.0)
+        : computeVanillaLightmapColor(fp16(light01.x), fp16(light01.y), skyBrightness);
+
+    vec3 finalRgb = clamp(
+        texel.rgb * decodeMaterialTint(mat.tintPacked) * vec3(lightColor) * float(dirShade),
+        vec3(0.0),
+        vec3(1.0)
     );
-    imageStore(u_HdrOut, pixel, vec4(vec3(fp16vec3(albedo) * shade), 1.0));
+    imageStore(u_HdrOut, pixel, vec4(finalRgb, 1.0));
 }

@@ -245,6 +245,35 @@ class SectionTableManagerTest {
             assertEquals(SectionTableManager.UNLOADED_SECTION_ID, mgr.getSectionId(-3, -2, -1));
             assertEquals(secondId, mgr.getSectionId(1, -2, -1));
             assertEquals(1, mgr.loadedSectionCount());
+            assertEquals(secondId, mgr.loadedSectionIdAt(0));
+            assertEquals(1, mgr.sectionCoordX(secondId));
+            assertEquals(-2, mgr.sectionCoordY(secondId));
+            assertEquals(-1, mgr.sectionCoordZ(secondId));
+        }
+    }
+
+    @Test
+    void denseLoadedSectionListMaintainsConsistencyThroughLoadAndUnload() {
+        try (SectionTableManager mgr = new SectionTableManager()) {
+            int light = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+            int s1 = mgr.loadSection(1, 2, 3, light);
+            int s2 = mgr.loadSection(-4, 0, 5, light);
+            int s3 = mgr.loadSection(7, -1, -2, light);
+            assertEquals(3, mgr.loadedSectionCount());
+
+            mgr.unloadSectionById(s1);
+            assertEquals(2, mgr.loadedSectionCount());
+
+            Set<Integer> remaining = new HashSet<>();
+            for (int i = 0; i < mgr.loadedSectionCount(); i++) {
+                int id = mgr.loadedSectionIdAt(i);
+                remaining.add(id);
+                assertTrue(mgr.isSectionLoaded(id));
+            }
+            assertEquals(Set.of(s2, s3), remaining);
+            assertEquals(-4, mgr.sectionCoordX(s2));
+            assertEquals(0, mgr.sectionCoordY(s2));
+            assertEquals(5, mgr.sectionCoordZ(s2));
         }
     }
 
