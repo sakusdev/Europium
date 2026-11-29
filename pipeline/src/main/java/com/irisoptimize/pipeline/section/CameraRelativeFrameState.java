@@ -20,6 +20,12 @@ public final class CameraRelativeFrameState {
     private final float[] prevViewProj = new float[16];
     private final float[] invCurrViewProj = new float[16];
 
+    // Pre-allocated candidate scratch buffers for atomic, zero-allocation tryUpdateFromMatrices
+    private final float[] candidateRevProj = new float[16];
+    private final float[] candidateCurrViewProj = new float[16];
+    private final float[] candidatePrevViewProj = new float[16];
+    private final float[] candidateInvCurrViewProj = new float[16];
+
     private int camBlockX;
     private int camBlockY;
     private int camBlockZ;
@@ -80,6 +86,51 @@ public final class CameraRelativeFrameState {
     }
 
     /**
+     * Atomically validates and updates camera coordinates and Reversed-Z matrices from caller-supplied
+     * column-major 4x4 camera-origin matrices without heap allocation.
+     *
+     * @return {@code true} if all inputs and resulting matrices are finite and {@code currViewProj} is
+     * invertible; {@code false} otherwise (leaving all prior valid frame state untouched).
+     */
+    public boolean tryUpdateFromMatrices(
+        double camX,
+        double camY,
+        double camZ,
+        double prevCamX,
+        double prevCamY,
+        double prevCamZ,
+        float[] currView16,
+        float[] prevView16,
+        float[] vanillaProj16
+    ) {
+        if (!Double.isFinite(camX) || !Double.isFinite(camY) || !Double.isFinite(camZ)
+            || !Double.isFinite(prevCamX) || !Double.isFinite(prevCamY) || !Double.isFinite(prevCamZ)
+            || !ReversedZMath.isFiniteMat4(currView16)
+            || !ReversedZMath.isFiniteMat4(prevView16)
+            || !ReversedZMath.isFiniteMat4(vanillaProj16)) {
+            return false;
+        }
+
+        ReversedZMath.buildReversedZProjection(vanillaProj16, candidateRevProj);
+        ReversedZMath.multiplyMat4(candidateRevProj, currView16, candidateCurrViewProj);
+        ReversedZMath.multiplyMat4(candidateRevProj, prevView16, candidatePrevViewProj);
+        if (!ReversedZMath.isFiniteMat4(candidatePrevViewProj)
+            || !ReversedZMath.invertMat4(candidateCurrViewProj, candidateInvCurrViewProj)) {
+            return false;
+        }
+
+        updateCameraPosition(camX, camY, camZ, prevCamX, prevCamY, prevCamZ);
+        System.arraycopy(vanillaProj16, 0, vanillaProj, 0, 16);
+        System.arraycopy(candidateRevProj, 0, revProj, 0, 16);
+        System.arraycopy(currView16, 0, currView, 0, 16);
+        System.arraycopy(prevView16, 0, prevView, 0, 16);
+        System.arraycopy(candidateCurrViewProj, 0, currViewProj, 0, 16);
+        System.arraycopy(candidatePrevViewProj, 0, prevViewProj, 0, 16);
+        System.arraycopy(candidateInvCurrViewProj, 0, invCurrViewProj, 0, 16);
+        return true;
+    }
+
+    /**
      * Updates camera coordinates and builds Reversed-Z {@code currViewProj}, {@code prevViewProj},
      * and {@code invCurrViewProj} from caller-supplied column-major 4x4 camera-origin matrices.
      */
@@ -94,16 +145,18 @@ public final class CameraRelativeFrameState {
         float[] prevView16,
         float[] vanillaProj16
     ) {
-        updateCameraPosition(camX, camY, camZ, prevCamX, prevCamY, prevCamZ);
-        System.arraycopy(currView16, 0, currView, 0, 16);
-        System.arraycopy(prevView16, 0, prevView, 0, 16);
-        System.arraycopy(vanillaProj16, 0, vanillaProj, 0, 16);
-
-        ReversedZMath.buildReversedZProjection(vanillaProj, revProj);
-        ReversedZMath.multiplyMat4(revProj, currView, currViewProj);
-        ReversedZMath.multiplyMat4(revProj, prevView, prevViewProj);
-        if (!ReversedZMath.invertMat4(currViewProj, invCurrViewProj)) {
-            throw new IllegalStateException("Singular currViewProj matrix cannot be inverted");
+        if (!tryUpdateFromMatrices(
+            camX,
+            camY,
+            camZ,
+            prevCamX,
+            prevCamY,
+            prevCamZ,
+            currView16,
+            prevView16,
+            vanillaProj16
+        )) {
+            throw new IllegalStateException("Singular or non-finite currViewProj matrix cannot be inverted");
         }
     }
 

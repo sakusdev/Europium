@@ -31,6 +31,7 @@ dependencies {
         testRuntimeOnly "org.lwjgl:lwjgl-jemalloc:${lwjglVersion}:${classifier}"
     }
 
+    testImplementation 'org.joml:joml:1.10.5'
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'

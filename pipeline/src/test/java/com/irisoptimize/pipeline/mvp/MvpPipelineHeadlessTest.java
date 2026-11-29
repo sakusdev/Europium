@@ -8,6 +8,8 @@ import com.irisoptimize.coregl.dsa.GlVertexArray;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.math.ReversedZMath;
+import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.glfw.GLFW;
@@ -312,6 +314,197 @@ class MvpPipelineHeadlessTest {
                         assertEquals(expectedVanillaDepth, cutDepth, 1e-3f);
                     } finally {
                         MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                    }
+                }
+
+                assertEquals(
+                    0,
+                    debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages()
+                );
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void depthWritebackMatchesVanillaForBothFiniteAndInfiniteFarProjections() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-depth-writeback-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    vanillaColorTex.allocateImmutable(1, GL11C.GL_RGBA8, WIDTH, HEIGHT);
+                    vanillaColorTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaColorTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+
+                    vanillaDepthTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, WIDTH, HEIGHT);
+                    vanillaDepthTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaDepthTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+
+                    vanillaFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, vanillaColorTex, 0);
+                    vanillaFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, vanillaDepthTex, 0);
+                    vanillaFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    vanillaFbo.assertComplete();
+
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0,
+                        4,
+                        0,
+                        SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    // Large 16x16 opaque quad (+Z face at z=4+1=5 -> world z=5.0)
+                    long axisPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(
+                            axisPtr,
+                            0, 0, 4,
+                            16, 16,
+                            3,
+                            false,
+                            0,
+                            matRed,
+                            0,
+                            secId,
+                            0
+                        );
+                        pipeline.uploadAxisQuads(secId, axisPtr, 1, false);
+                    } finally {
+                        MemoryUtil.nmemFree(axisPtr);
+                    }
+
+                    GL45C.glClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_NEGATIVE_ONE_TO_ONE);
+                    GL11C.glDepthFunc(GL11C.GL_LEQUAL);
+                    GL11C.glViewport(0, 0, WIDTH, HEIGHT);
+
+                    float[] view = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(
+                        0.0f, 0.0f, -1.0f,
+                        0.0f, 1.0f, 0.0f,
+                        view
+                    );
+                    float zNear = 0.05f;
+                    float zFar = 768.0f;
+                    float fov = (float) Math.toRadians(70.0);
+                    float aspect = (float) WIDTH / (float) HEIGHT;
+
+                    float[] finiteVanillaProj = new float[16];
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(fov, aspect, zNear, zFar, finiteVanillaProj);
+
+                    float[] infVanillaProj = new float[16];
+                    float f = 1.0f / (float) Math.tan(fov * 0.5);
+                    infVanillaProj[0] = f / aspect;
+                    infVanillaProj[5] = f;
+                    infVanillaProj[10] = -1.0f;
+                    infVanillaProj[11] = -1.0f;
+                    infVanillaProj[14] = -2.0f * zNear;
+
+                    float[] zeroFovProj = new float[16];
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(0.0f, aspect, zNear, zFar, zeroFovProj);
+
+                    double camX = 8.0;
+                    double camY = 72.0;
+                    double camZ = 25.0; // distance to quad plane (z=5.0) is 20.0
+
+                    // Confirm pre-tick fov=0 projection is rejected cleanly on live pipeline frameState
+                    assertFalse(pipeline.frameState().tryUpdateFromMatrices(
+                        camX, camY, camZ,
+                        camX, camY, camZ,
+                        view, view, zeroFovProj
+                    ));
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        float[][] projections = {finiteVanillaProj, infVanillaProj};
+                        for (int p = 0; p < projections.length; p++) {
+                            float[] proj = projections[p];
+                            clearColorBuf.position(0).limit(4);
+                            clearDepthBuf.position(0).limit(1);
+                            GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                            GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+
+                            assertTrue(pipeline.frameState().tryUpdateFromMatrices(
+                                camX, camY, camZ,
+                                camX, camY, camZ,
+                                view, view, proj
+                            ));
+                            pipeline.frameState().setLightingAndTiming(
+                                0.0f, 0.0f, 1.0f, 1.0f,
+                                0.0f, 0.0f,
+                                WIDTH, HEIGHT,
+                                1 + p, 0.0f, 1.0f, p
+                            );
+
+                            pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                            GL11C.glFinish();
+
+                            depthReadback.clear();
+                            GL45C.glGetTextureImage(
+                                vanillaDepthTex.id(),
+                                0,
+                                GL11C.GL_DEPTH_COMPONENT,
+                                GL11C.GL_FLOAT,
+                                depthReadback
+                            );
+
+                            int centerPixelX = WIDTH / 2;
+                            int centerPixelY = HEIGHT / 2;
+                            float gpuDepth = depthReadback.get(centerPixelY * WIDTH + centerPixelX);
+
+                            // Exact vanilla NDC depth for view-space z = -20.0
+                            float[] vanViewProj = new float[16];
+                            ReversedZMath.multiplyMat4(proj, view, vanViewProj);
+                            float clipZ = vanViewProj[10] * -20.0f + vanViewProj[14];
+                            float clipW = vanViewProj[11] * -20.0f + vanViewProj[15];
+                            float expectedVanillaDepth = 0.5f * (clipZ / clipW) + 0.5f;
+
+                            assertEquals(
+                                expectedVanillaDepth,
+                                gpuDepth,
+                                1e-5f,
+                                (p == 0 ? "Finite Far" : "Infinite Far") + " GPU depth writeback mismatch"
+                            );
+                        }
+                    } finally {
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(depthReadback);
                     }
                 }

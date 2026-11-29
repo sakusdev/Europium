@@ -115,4 +115,78 @@ class SectionTableManagerTest {
             }
         }
     }
+
+    @Test
+    void tryUpdateFromMatricesRejectsZeroFovWithoutCorruptingPriorValidState() {
+        CameraRelativeFrameState state = new CameraRelativeFrameState();
+        float[] view1 = new float[16];
+        CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view1);
+        float[] proj70 = new float[16];
+        CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+            (float) Math.toRadians(70.0),
+            854.0f / 480.0f,
+            0.05f,
+            768.0f,
+            proj70
+        );
+
+        assertTrue(state.tryUpdateFromMatrices(
+            128.25, 70.5, -256.75,
+            128.0, 70.5, -257.0,
+            view1, view1, proj70
+        ));
+
+        float[] savedCurrVp = state.currViewProj().clone();
+        float[] savedPrevVp = state.prevViewProj().clone();
+        float[] savedInvCurrVp = state.invCurrViewProj().clone();
+        int savedBlockX = state.camBlockX();
+        int savedBlockY = state.camBlockY();
+        int savedBlockZ = state.camBlockZ();
+        float savedFracX = state.camFracX();
+        float savedFracY = state.camFracY();
+        float savedFracZ = state.camFracZ();
+        float savedDeltaX = state.camDeltaToPrevX();
+        float savedDeltaY = state.camDeltaToPrevY();
+        float savedDeltaZ = state.camDeltaToPrevZ();
+
+        // fov=0 produces +Infinity on diagonal -> tryUpdateFromMatrices returns false and leaves prior state untouched
+        float[] projZeroFov = new float[16];
+        CameraRelativeFrameState.buildVanillaPerspectiveMatrix(0.0f, 854.0f / 480.0f, 0.05f, 768.0f, projZeroFov);
+        assertFalse(state.tryUpdateFromMatrices(
+            999.5, 100.0, 999.5,
+            128.25, 70.5, -256.75,
+            view1, view1, projZeroFov
+        ));
+
+        assertArrayEquals(savedCurrVp, state.currViewProj());
+        assertArrayEquals(savedPrevVp, state.prevViewProj());
+        assertArrayEquals(savedInvCurrVp, state.invCurrViewProj());
+        assertEquals(savedBlockX, state.camBlockX());
+        assertEquals(savedBlockY, state.camBlockY());
+        assertEquals(savedBlockZ, state.camBlockZ());
+        assertEquals(savedFracX, state.camFracX());
+        assertEquals(savedFracY, state.camFracY());
+        assertEquals(savedFracZ, state.camFracZ());
+        assertEquals(savedDeltaX, state.camDeltaToPrevX());
+        assertEquals(savedDeltaY, state.camDeltaToPrevY());
+        assertEquals(savedDeltaZ, state.camDeltaToPrevZ());
+
+        assertThrows(IllegalStateException.class, () -> state.updateFromMatrices(
+            999.5, 100.0, 999.5,
+            128.25, 70.5, -256.75,
+            view1, view1, projZeroFov
+        ));
+
+        // Subsequent valid 70-degree frame succeeds cleanly
+        float[] view2 = new float[16];
+        CameraRelativeFrameState.buildLookDirectionViewMatrix(0.2f, -0.1f, -0.97f, 0.0f, 1.0f, 0.0f, view2);
+        assertTrue(state.tryUpdateFromMatrices(
+            130.5, 71.25, -255.0,
+            128.25, 70.5, -256.75,
+            view2, view1, proj70
+        ));
+        assertEquals(130, state.camBlockX());
+        assertEquals(0.5f, state.camFracX(), 0.0f);
+        assertEquals(2.25f, state.camDeltaToPrevX(), 1e-6f);
+    }
 }

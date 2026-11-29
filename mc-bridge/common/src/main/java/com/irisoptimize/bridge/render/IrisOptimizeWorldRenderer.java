@@ -7,6 +7,7 @@ import com.irisoptimize.bridge.meshing.SectionMeshPayload;
 import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
+import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
@@ -16,6 +17,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import org.joml.Matrix4fc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,12 +45,13 @@ public final class IrisOptimizeWorldRenderer {
     private boolean pipelineInitAttempted;
     private int syncedMaterialCount;
     private boolean hasPrevFrame;
+    private boolean loggedSkippedDegenerateFrame;
     private double prevCamX;
     private double prevCamY;
     private double prevCamZ;
     private int frameIndex;
 
-    private IrisOptimizeWorldRenderer() {
+    IrisOptimizeWorldRenderer() {
     }
 
     public static IrisOptimizeWorldRenderer getInstance() {
@@ -171,6 +174,34 @@ public final class IrisOptimizeWorldRenderer {
     }
 
     /**
+     * Extracts a JOML {@link Matrix4fc} into a column-major {@code float[16]} without heap allocation.
+     */
+    public static void extractColumnMajor(Matrix4fc m, float[] out16) {
+        if (m == null) {
+            throw new IllegalArgumentException("m must not be null");
+        }
+        if (out16 == null || out16.length < 16) {
+            throw new IllegalArgumentException("out16 must have length >= 16");
+        }
+        out16[0] = m.m00();
+        out16[1] = m.m01();
+        out16[2] = m.m02();
+        out16[3] = m.m03();
+        out16[4] = m.m10();
+        out16[5] = m.m11();
+        out16[6] = m.m12();
+        out16[7] = m.m13();
+        out16[8] = m.m20();
+        out16[9] = m.m21();
+        out16[10] = m.m22();
+        out16[11] = m.m23();
+        out16[12] = m.m30();
+        out16[13] = m.m31();
+        out16[14] = m.m32();
+        out16[15] = m.m33();
+    }
+
+    /**
      * Render-thread terrain entry point invoked from {@code SodiumWorldRenderer.drawChunkLayer}
      * on {@code RenderType.solid()} with zero per-frame heap allocations.
      */
@@ -194,8 +225,8 @@ public final class IrisOptimizeWorldRenderer {
             return;
         }
 
-        matrices.modelView().get(currViewScratch);
-        matrices.projection().get(projScratch);
+        extractColumnMajor(matrices.modelView(), currViewScratch);
+        extractColumnMajor(matrices.projection(), projScratch);
 
         ClientLevel level = mc.level;
         float partialTick = mc.getTimer().getGameTimeDeltaPartialTick(true);
@@ -255,28 +286,74 @@ public final class IrisOptimizeWorldRenderer {
             return;
         }
 
-        if (!hasPrevFrame) {
-            System.arraycopy(currView16, 0, prevViewScratch, 0, 16);
-            prevCamX = camX;
-            prevCamY = camY;
-            prevCamZ = camZ;
-            hasPrevFrame = true;
+        if (!tryPrepareFrameState(
+            active.frameState(),
+            width,
+            height,
+            camX,
+            camY,
+            camZ,
+            currView16,
+            vanillaProj16,
+            sunDirX,
+            sunDirY,
+            sunDirZ,
+            sunIntensity,
+            currTick,
+            partialTick
+        )) {
+            return;
         }
 
         syncedMaterialCount = materialMapper.syncToRegistry(active.materialRegistry(), syncedMaterialCount);
 
-        active.frameState().updateFromMatrices(
+        active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
+
+        commitFrameHistory(camX, camY, camZ, currView16);
+    }
+
+    boolean tryPrepareFrameState(
+        CameraRelativeFrameState frameState,
+        int width,
+        int height,
+        double camX,
+        double camY,
+        double camZ,
+        float[] currView16,
+        float[] vanillaProj16,
+        float sunDirX,
+        float sunDirY,
+        float sunDirZ,
+        float sunIntensity,
+        int currTick,
+        float partialTick
+    ) {
+        float[] effectivePrevView = hasPrevFrame ? prevViewScratch : currView16;
+        double effectivePrevCamX = hasPrevFrame ? prevCamX : camX;
+        double effectivePrevCamY = hasPrevFrame ? prevCamY : camY;
+        double effectivePrevCamZ = hasPrevFrame ? prevCamZ : camZ;
+
+        if (!frameState.tryUpdateFromMatrices(
             camX,
             camY,
             camZ,
-            prevCamX,
-            prevCamY,
-            prevCamZ,
+            effectivePrevCamX,
+            effectivePrevCamY,
+            effectivePrevCamZ,
             currView16,
-            prevViewScratch,
+            effectivePrevView,
             vanillaProj16
-        );
-        active.frameState().setLightingAndTiming(
+        )) {
+            if (!loggedSkippedDegenerateFrame) {
+                loggedSkippedDegenerateFrame = true;
+                LOGGER.info(
+                    "Skipping terrain frame with degenerate/pre-tick projection or view matrix (e.g. initial fov=0 before first client tick)"
+                );
+            }
+            return false;
+        }
+
+        frameState.setLightingAndTiming(
             sunDirX,
             sunDirY,
             sunDirZ,
@@ -290,14 +367,32 @@ public final class IrisOptimizeWorldRenderer {
             1.0f,
             frameIndex
         );
+        return true;
+    }
 
-        active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
-
+    void commitFrameHistory(double camX, double camY, double camZ, float[] currView16) {
         System.arraycopy(currView16, 0, prevViewScratch, 0, 16);
         prevCamX = camX;
         prevCamY = camY;
         prevCamZ = camZ;
+        hasPrevFrame = true;
         frameIndex++;
+    }
+
+    boolean hasPrevFrame() {
+        return hasPrevFrame;
+    }
+
+    boolean loggedSkippedDegenerateFrame() {
+        return loggedSkippedDegenerateFrame;
+    }
+
+    int frameIndex() {
+        return frameIndex;
+    }
+
+    float[] prevViewScratch() {
+        return prevViewScratch;
     }
 
     public void onLevelLoad() {
@@ -337,10 +432,10 @@ public final class IrisOptimizeWorldRenderer {
             MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
                 SectionTableManager.DEFAULT_MAX_SECTIONS,
                 SpriteMaterialMapper.DEFAULT_CAPACITY,
-                524_288,
-                524_288,
-                32_768,
-                16L * 1024L * 1024L,
+                2_097_152,
+                2_097_152,
+                65_536,
+                32L * 1024L * 1024L,
                 null,
                 false
             );
@@ -362,8 +457,9 @@ public final class IrisOptimizeWorldRenderer {
         }
     }
 
-    private void resetFrameTracking() {
+    void resetFrameTracking() {
         hasPrevFrame = false;
+        loggedSkippedDegenerateFrame = false;
         frameIndex = 0;
     }
 

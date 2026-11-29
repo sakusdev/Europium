@@ -7,9 +7,24 @@ package com.irisoptimize.coregl.math;
  * <p>Column-major layout: element at {@code (row, col)} resides at {@code m[col * 4 + row]}.
  */
 public final class ReversedZMath {
-    private static final float SINGULAR_DET_EPSILON = 1e-20f;
+    private static final double SINGULAR_DET_EPSILON = 1e-30;
 
     private ReversedZMath() {
+    }
+
+    /**
+     * Returns {@code true} iff {@code m != null && m.length >= 16} and all 16 elements are finite.
+     */
+    public static boolean isFiniteMat4(float[] m) {
+        if (m == null || m.length < 16) {
+            return false;
+        }
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(m[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -78,56 +93,83 @@ public final class ReversedZMath {
     }
 
     /**
-     * Inverts a column-major 4x4 matrix into {@code out}.
+     * Inverts a column-major 4x4 matrix into {@code out} using {@code double}-precision determinant
+     * and cofactor arithmetic with zero heap allocations.
      *
      * <p>Safe when {@code out == m}.
      *
-     * @return {@code true} if invertible, {@code false} if singular/non-finite (leaves {@code out} untouched).
+     * @return {@code true} if invertible and finite, {@code false} if singular or non-finite (leaves {@code out} untouched).
      */
     public static boolean invertMat4(float[] m, float[] out) {
-        validateMat16(m, "m");
-        validateMat16(out, "out");
-
-        float m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
-        float m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
-        float m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
-        float m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
-
-        float b00 = m00 * m11 - m01 * m10;
-        float b01 = m00 * m12 - m02 * m10;
-        float b02 = m00 * m13 - m03 * m10;
-        float b03 = m01 * m12 - m02 * m11;
-        float b04 = m01 * m13 - m03 * m11;
-        float b05 = m02 * m13 - m03 * m12;
-        float b06 = m20 * m31 - m21 * m30;
-        float b07 = m20 * m32 - m22 * m30;
-        float b08 = m20 * m33 - m23 * m30;
-        float b09 = m21 * m32 - m22 * m31;
-        float b10 = m21 * m33 - m23 * m31;
-        float b11 = m22 * m33 - m23 * m32;
-
-        float det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-        if (!Float.isFinite(det) || Math.abs(det) <= SINGULAR_DET_EPSILON) {
+        if (!isFiniteMat4(m)) {
             return false;
         }
-        float invDet = 1.0f / det;
+        validateMat16(out, "out");
 
-        out[0] = (m11 * b11 - m12 * b10 + m13 * b09) * invDet;
-        out[1] = (-m01 * b11 + m02 * b10 - m03 * b09) * invDet;
-        out[2] = (m31 * b05 - m32 * b04 + m33 * b03) * invDet;
-        out[3] = (-m21 * b05 + m22 * b04 - m23 * b03) * invDet;
-        out[4] = (-m10 * b11 + m12 * b08 - m13 * b07) * invDet;
-        out[5] = (m00 * b11 - m02 * b08 + m03 * b07) * invDet;
-        out[6] = (-m30 * b05 + m32 * b02 - m33 * b01) * invDet;
-        out[7] = (m20 * b05 - m22 * b02 + m23 * b01) * invDet;
-        out[8] = (m10 * b10 - m11 * b08 + m13 * b06) * invDet;
-        out[9] = (-m00 * b10 + m01 * b08 - m03 * b06) * invDet;
-        out[10] = (m30 * b04 - m31 * b02 + m33 * b00) * invDet;
-        out[11] = (-m20 * b04 + m21 * b02 - m23 * b00) * invDet;
-        out[12] = (-m10 * b09 + m11 * b07 - m12 * b06) * invDet;
-        out[13] = (m00 * b09 - m01 * b07 + m02 * b06) * invDet;
-        out[14] = (-m30 * b03 + m31 * b01 - m32 * b00) * invDet;
-        out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * invDet;
+        double m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+        double m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+        double m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+        double m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+
+        double b00 = m00 * m11 - m01 * m10;
+        double b01 = m00 * m12 - m02 * m10;
+        double b02 = m00 * m13 - m03 * m10;
+        double b03 = m01 * m12 - m02 * m11;
+        double b04 = m01 * m13 - m03 * m11;
+        double b05 = m02 * m13 - m03 * m12;
+        double b06 = m20 * m31 - m21 * m30;
+        double b07 = m20 * m32 - m22 * m30;
+        double b08 = m20 * m33 - m23 * m30;
+        double b09 = m21 * m32 - m22 * m31;
+        double b10 = m21 * m33 - m23 * m31;
+        double b11 = m22 * m33 - m23 * m32;
+
+        double det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+        if (!Double.isFinite(det) || Math.abs(det) <= SINGULAR_DET_EPSILON) {
+            return false;
+        }
+        double invDet = 1.0 / det;
+
+        float r0 = (float) ((m11 * b11 - m12 * b10 + m13 * b09) * invDet);
+        float r1 = (float) ((-m01 * b11 + m02 * b10 - m03 * b09) * invDet);
+        float r2 = (float) ((m31 * b05 - m32 * b04 + m33 * b03) * invDet);
+        float r3 = (float) ((-m21 * b05 + m22 * b04 - m23 * b03) * invDet);
+        float r4 = (float) ((-m10 * b11 + m12 * b08 - m13 * b07) * invDet);
+        float r5 = (float) ((m00 * b11 - m02 * b08 + m03 * b07) * invDet);
+        float r6 = (float) ((-m30 * b05 + m32 * b02 - m33 * b01) * invDet);
+        float r7 = (float) ((m20 * b05 - m22 * b02 + m23 * b01) * invDet);
+        float r8 = (float) ((m10 * b10 - m11 * b08 + m13 * b06) * invDet);
+        float r9 = (float) ((-m00 * b10 + m01 * b08 - m03 * b06) * invDet);
+        float r10 = (float) ((m30 * b04 - m31 * b02 + m33 * b00) * invDet);
+        float r11 = (float) ((-m20 * b04 + m21 * b02 - m23 * b00) * invDet);
+        float r12 = (float) ((-m10 * b09 + m11 * b07 - m12 * b06) * invDet);
+        float r13 = (float) ((m00 * b09 - m01 * b07 + m02 * b06) * invDet);
+        float r14 = (float) ((-m30 * b03 + m31 * b01 - m32 * b00) * invDet);
+        float r15 = (float) ((m20 * b03 - m21 * b01 + m22 * b00) * invDet);
+
+        if (!Float.isFinite(r0) || !Float.isFinite(r1) || !Float.isFinite(r2) || !Float.isFinite(r3)
+            || !Float.isFinite(r4) || !Float.isFinite(r5) || !Float.isFinite(r6) || !Float.isFinite(r7)
+            || !Float.isFinite(r8) || !Float.isFinite(r9) || !Float.isFinite(r10) || !Float.isFinite(r11)
+            || !Float.isFinite(r12) || !Float.isFinite(r13) || !Float.isFinite(r14) || !Float.isFinite(r15)) {
+            return false;
+        }
+
+        out[0] = r0;
+        out[1] = r1;
+        out[2] = r2;
+        out[3] = r3;
+        out[4] = r4;
+        out[5] = r5;
+        out[6] = r6;
+        out[7] = r7;
+        out[8] = r8;
+        out[9] = r9;
+        out[10] = r10;
+        out[11] = r11;
+        out[12] = r12;
+        out[13] = r13;
+        out[14] = r14;
+        out[15] = r15;
         return true;
     }
 
