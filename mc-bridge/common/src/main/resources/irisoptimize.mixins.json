@@ -4,6 +4,16 @@
   "package": "com.irisoptimize.bridge.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "AbstractBlockRenderContextAccessor",
+    "BlockRendererMixin",
+    "ChunkBuildBuffersMixin",
+    "ChunkBuildContextMixin",
+    "ChunkBuildOutputMixin",
+    "ChunkBuilderMeshingTaskMixin",
+    "ChunkBuilderTaskAccessor",
+    "DefaultChunkRendererMixin",
+    "RenderSectionManagerMixin",
+    "SodiumWorldRendererMixin",
     "WindowMixin"
   ],
   "injectors": {

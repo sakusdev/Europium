@@ -11,6 +11,7 @@ def sodiumNeoforgeVersion = property('sodium_neoforge_version')
 def flywheelVersion = property('flywheel_version')
 def minecraftVersion = property('minecraft_version')
 def mixinVersion = property('mixin_version')
+def lwjglVersion = property('lwjgl_version')
 def junitVersion = property('junit_version')
 
 dependencies {
@@ -22,6 +23,13 @@ dependencies {
     compileOnly "io.github.llamalad7:mixinextras-common:0.4.1"
     compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
     compileOnly "dev.engine-room.flywheel:flywheel-common-mojmap-api-${minecraftVersion}:${flywheelVersion}"
+
+    ['natives-windows', 'natives-linux', 'natives-macos', 'natives-macos-arm64'].each { String classifier ->
+        testRuntimeOnly "org.lwjgl:lwjgl:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-opengl:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-glfw:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-jemalloc:${lwjglVersion}:${classifier}"
+    }
 
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
     testImplementation 'org.junit.jupiter:junit-jupiter'
