@@ -67,35 +67,8 @@ public final class RangeFreeListAllocator {
      * validating bounds and non-overlap and coalescing adjacent free segments.
      */
     public void free(int offset, int length) {
-        if (length <= 0) {
-            throw new IllegalArgumentException("length must be > 0, got " + length);
-        }
-        if (offset < 0 || (long) offset + length > capacity) {
-            throw new IndexOutOfBoundsException(
-                "Interval [" + offset + ", " + ((long) offset + length) + ") out of bounds [0, " + capacity + ")"
-            );
-        }
-
+        int idx = validateFreeRange(offset, length);
         int freeEnd = offset + length;
-        int idx = lowerBound(offset);
-
-        if (idx > 0) {
-            int prevEnd = starts[idx - 1] + lengths[idx - 1];
-            if (prevEnd > offset) {
-                throw new IllegalStateException(
-                    "Double free or overlap with predecessor [" + starts[idx - 1] + ", " + prevEnd
-                        + ") for [" + offset + ", " + freeEnd + ")"
-                );
-            }
-        }
-        if (idx < segmentCount) {
-            if (freeEnd > starts[idx]) {
-                throw new IllegalStateException(
-                    "Double free or overlap with successor [" + starts[idx] + ", " + (starts[idx] + lengths[idx])
-                        + ") for [" + offset + ", " + freeEnd + ")"
-                );
-            }
-        }
 
         boolean mergePrev = idx > 0 && (starts[idx - 1] + lengths[idx - 1] == offset);
         boolean mergeNext = idx < segmentCount && (freeEnd == starts[idx]);
@@ -126,6 +99,73 @@ public final class RangeFreeListAllocator {
         }
 
         allocatedUnits -= length;
+    }
+
+    /**
+     * Searches free segments from index {@code 0} upward for the lowest {@code starts[i]} where
+     * {@code lengths[i] >= length} AND {@code starts[i] + length <= oldOffset} (strict non-overlap
+     * for {@code glCopyNamedBufferSubData}). If found, allocates {@code newOffset}, frees
+     * {@code [oldOffset, oldOffset + length)}, and returns {@code newOffset}; otherwise returns
+     * {@link #INVALID_OFFSET} without mutating state.
+     */
+    public int tryRelocateNonOverlapping(int oldOffset, int length) {
+        validateFreeRange(oldOffset, length);
+        for (int i = 0; i < segmentCount; i++) {
+            int candidateStart = starts[i];
+            if ((long) candidateStart + length > oldOffset) {
+                break;
+            }
+            int segLen = lengths[i];
+            if (segLen >= length) {
+                if (segLen == length) {
+                    int remaining = segmentCount - i - 1;
+                    if (remaining > 0) {
+                        System.arraycopy(starts, i + 1, starts, i, remaining);
+                        System.arraycopy(lengths, i + 1, lengths, i, remaining);
+                    }
+                    segmentCount--;
+                } else {
+                    starts[i] = candidateStart + length;
+                    lengths[i] = segLen - length;
+                }
+                allocatedUnits += length;
+                free(oldOffset, length);
+                return candidateStart;
+            }
+        }
+        return INVALID_OFFSET;
+    }
+
+    private int validateFreeRange(int offset, int length) {
+        if (length <= 0) {
+            throw new IllegalArgumentException("length must be > 0, got " + length);
+        }
+        if (offset < 0 || (long) offset + length > capacity) {
+            throw new IndexOutOfBoundsException(
+                "Interval [" + offset + ", " + ((long) offset + length) + ") out of bounds [0, " + capacity + ")"
+            );
+        }
+        int freeEnd = offset + length;
+        int idx = lowerBound(offset);
+
+        if (idx > 0) {
+            int prevEnd = starts[idx - 1] + lengths[idx - 1];
+            if (prevEnd > offset) {
+                throw new IllegalStateException(
+                    "Double free or overlap with predecessor [" + starts[idx - 1] + ", " + prevEnd
+                        + ") for [" + offset + ", " + freeEnd + ")"
+                );
+            }
+        }
+        if (idx < segmentCount) {
+            if (freeEnd > starts[idx]) {
+                throw new IllegalStateException(
+                    "Double free or overlap with successor [" + starts[idx] + ", " + (starts[idx] + lengths[idx])
+                        + ") for [" + offset + ", " + freeEnd + ")"
+                );
+            }
+        }
+        return idx;
     }
 
     /**
@@ -166,6 +206,26 @@ public final class RangeFreeListAllocator {
 
     public int freeSegmentCount() {
         return segmentCount;
+    }
+
+    public int firstFreeSegmentStart() {
+        return segmentCount == 0 ? INVALID_OFFSET : starts[0];
+    }
+
+    public int firstFreeSegmentLength() {
+        return segmentCount == 0 ? 0 : lengths[0];
+    }
+
+    public boolean hasHoles() {
+        return segmentCount > 1 || (segmentCount == 1 && starts[0] + lengths[0] < capacity);
+    }
+
+    public float fragmentationRatio() {
+        int free = freeUnits();
+        if (free <= 0) {
+            return 0.0f;
+        }
+        return 1.0f - ((float) maxContiguousFree() / (float) free);
     }
 
     public int maxContiguousFree() {

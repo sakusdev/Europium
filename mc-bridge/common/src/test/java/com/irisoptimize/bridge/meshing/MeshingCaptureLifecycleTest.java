@@ -1,6 +1,8 @@
 package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
+import com.irisoptimize.coregl.buffer.WorkerStagingPool;
+import com.irisoptimize.coregl.debug.GlDebugMessenger;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import org.junit.jupiter.api.Assumptions;
@@ -172,6 +174,156 @@ class MeshingCaptureLifecycleTest {
             GLFW.glfwTerminate();
             errorCallback.free();
         }
+    }
+
+    @Test
+    void workerStagingStagesDirectSlicesAndFallsBackCleanlyOnExhaustionAndReload() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(64, 64, "iris-bridge-worker-staging-fallback-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+                int matId = mapper.getOrRegister(0.0f, 0.0f, 0.5f, 0.5f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+                IrisOptimizeWorldRenderer renderer = IrisOptimizeWorldRenderer.getInstance();
+
+                // Tiny 256B worker staging slot to deterministically exercise exhaustion fallback
+                MvpRenderPipeline.Config tinyCfg = new MvpRenderPipeline.Config(
+                    64, 64, 256, 256, 64, 4096L, null, false, 256L
+                );
+
+                SectionMeshPayload staleFromPipeline1;
+                try (MvpRenderPipeline pipeline1 = new MvpRenderPipeline(64, 64, tinyCfg)) {
+                    renderer.installSectionEvictionHook(pipeline1);
+                    int preRegSec1 = pipeline1.sectionTable().loadSection(2, 4, -3, 0);
+                    int preRegSec2 = pipeline1.sectionTable().loadSection(3, 4, -3, 0);
+                    try (MeshingCaptureContext ctx = new MeshingCaptureContext(
+                        mapper,
+                        pipeline1::workerStagingPool,
+                        (sx, sy, sz) -> pipeline1.sectionTable().getSectionId(sx, sy, sz)
+                    )) {
+                        // 1. Direct staging succeeds -> host pointer is 0L, StagedSlice is attached
+                        SectionMeshPayload staged = runSingleSectionTask(ctx, 2, 4, -3, matId);
+                        try {
+                            assertTrue(staged.hasAnyStagedSlice());
+                            assertNotNull(staged.axisOpaqueStaged());
+                            assertEquals(0L, staged.axisOpaquePtr());
+                            assertEquals(preRegSec1, staged.axisOpaqueStaged().sectionId());
+                            assertEquals(pipeline1.stagingEpoch(), staged.axisOpaqueStaged().epoch());
+
+                            renderer.applySectionPayload(pipeline1, 2, 4, -3, staged);
+                            assertEquals(1, pipeline1.allocatedAxisQuadCount());
+                            assertEquals(preRegSec1, renderer.getPreRegisteredSectionId(2, 4, -3));
+                        } finally {
+                            staged.close();
+                        }
+
+                        // Ring-grid wrap collision (2 + 128 = 130) must evict (2,4,-3) from preRegisteredSectionIds and reclaim geometry
+                        try (MeshingCaptureContext hostCtx = new MeshingCaptureContext(mapper, () -> null, (sx, sy, sz) -> 0);
+                             SectionMeshPayload wrappedPayload = runSingleSectionTask(hostCtx, 130, 4, -3, matId)) {
+                            renderer.applySectionPayload(pipeline1, 130, 4, -3, wrappedPayload);
+                        }
+                        assertEquals(SectionTableManager.UNLOADED_SECTION_ID, renderer.getPreRegisteredSectionId(2, 4, -3));
+                        assertNotEquals(SectionTableManager.UNLOADED_SECTION_ID, renderer.getPreRegisteredSectionId(130, 4, -3));
+                        assertEquals(1, pipeline1.allocatedAxisQuadCount());
+                        // Re-register (2, 4, -3) so the remaining test checks work cleanly
+                        preRegSec1 = pipeline1.sectionTable().loadSection(2, 4, -3, 0);
+                        try (MeshingCaptureContext hostCtx = new MeshingCaptureContext(mapper, () -> null, (sx, sy, sz) -> 0);
+                             SectionMeshPayload restorePayload = runSingleSectionTask(hostCtx, 2, 4, -3, matId)) {
+                            renderer.applySectionPayload(pipeline1, 2, 4, -3, restorePayload);
+                        }
+                        preRegSec1 = pipeline1.sectionTable().getSectionId(2, 4, -3);
+
+                        // 2. Exhaust remaining slot bytes so next worker task overflows -> transparent host fallback
+                        WorkerStagingPool.Slice filler = new WorkerStagingPool.Slice();
+                        assertTrue(pipeline1.workerStagingPool().tryClaimSlice(240, 4, filler));
+                        pipeline1.workerStagingPool().finishWrite(filler);
+
+                        try (SectionMeshPayload fallbackPayload = runSingleSectionTask(ctx, 3, 4, -3, matId)) {
+                            assertFalse(fallbackPayload.hasAnyStagedSlice());
+                            assertNotEquals(0L, fallbackPayload.axisOpaquePtr());
+                            renderer.applySectionPayload(pipeline1, 3, 4, -3, fallbackPayload);
+                            assertEquals(2, pipeline1.allocatedAxisQuadCount());
+                        }
+
+                        // 3. Stage a payload under pipeline1's epoch, then reload to pipeline2
+                        pipeline1.workerStagingPool().rotateAndFlushActiveSlot();
+                        staleFromPipeline1 = runSingleSectionTask(ctx, 2, 4, -3, matId);
+                        assertTrue(staleFromPipeline1.hasAnyStagedSlice());
+                        assertEquals(preRegSec1, staleFromPipeline1.axisOpaqueStaged().sectionId());
+                    }
+                }
+
+                // pipeline1 is now closed; pipeline2 has a new stagingEpoch
+                try (MvpRenderPipeline pipeline2 = new MvpRenderPipeline(64, 64, tinyCfg)) {
+                    pipeline2.sectionTable().loadSection(2, 4, -3, 0);
+                    try (staleFromPipeline1) {
+                        assertNotEquals(pipeline2.stagingEpoch(), staleFromPipeline1.axisOpaqueStaged().epoch());
+                        // Must safely ignore stale staged slice without touching closed pipeline1 staging pool
+                        renderer.applySectionPayload(pipeline2, 2, 4, -3, staleFromPipeline1);
+                        assertEquals(0, pipeline2.allocatedAxisQuadCount());
+                    }
+                }
+
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void unregisteredSectionAndSlotRingMathExhaustionFallBackSafelyWithoutGl() {
+        SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+        int matId = mapper.getOrRegister(0.0f, 0.0f, 0.5f, 0.5f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+
+        // When workerStagingSupplier returns null or section ID == 0 (unregistered), host copy fallback applies
+        try (MeshingCaptureContext ctx = new MeshingCaptureContext(mapper, () -> null, (sx, sy, sz) -> 0)) {
+            try (SectionMeshPayload payload = runSingleSectionTask(ctx, -100, 4, 250, matId)) {
+                assertFalse(payload.hasAnyStagedSlice());
+                assertNotEquals(0L, payload.axisOpaquePtr());
+                assertEquals(1, payload.axisOpaqueCount());
+            }
+        }
+
+        // Verify SlotRingMath exhaustion & close drain safety on pure CPU
+        WorkerStagingPool.SlotRingMath ring = new WorkerStagingPool.SlotRingMath(64L, 3);
+        WorkerStagingPool.Slice s1 = new WorkerStagingPool.Slice();
+        assertTrue(ring.tryClaimSlice(48, 4, s1));
+        assertFalse(ring.tryClaimSlice(32, 4, new WorkerStagingPool.Slice()));
+        ring.finishWrite(s1);
+        ring.beginCloseAndDrainWriters();
+        assertFalse(ring.tryClaimSlice(16, 4, new WorkerStagingPool.Slice()));
+        assertEquals(0, ring.inFlightWriterCount(0));
+
+        // Verify IrisOptimizeWorldRenderer section key packing handles negative/large coords losslessly
+        long k1 = IrisOptimizeWorldRenderer.packSectionKey(-62500, -4, 62500);
+        long k2 = IrisOptimizeWorldRenderer.packSectionKey(-62500, 4, 62500);
+        long k3 = IrisOptimizeWorldRenderer.packSectionKey(62500, -4, -62500);
+        assertNotEquals(k1, k2);
+        assertNotEquals(k1, k3);
+        assertEquals(SectionTableManager.UNLOADED_SECTION_ID,
+            IrisOptimizeWorldRenderer.getInstance().getPreRegisteredSectionId(999_999, 12, -999_999));
     }
 
     private static SectionMeshPayload runSingleSectionTask(

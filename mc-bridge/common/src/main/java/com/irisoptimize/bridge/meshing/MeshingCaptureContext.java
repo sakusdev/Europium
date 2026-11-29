@@ -1,10 +1,13 @@
 package com.irisoptimize.bridge.meshing;
 
+import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
+import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import com.irisoptimize.pipeline.VBufferWord;
+import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
@@ -15,6 +18,8 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.function.Supplier;
+
 /**
  * Per-{@code ChunkBuildContext} off-heap meshing capture accumulator (ZERO GL calls, ZERO WC reads).
  *
@@ -22,12 +27,21 @@ import org.lwjgl.system.MemoryUtil;
  * {@code ChunkBuildContext} (worker or main-thread {@code localContext}) owns an independent instance.
  */
 public final class MeshingCaptureContext implements AutoCloseable, SectionQuadClassifier.QuadSink {
+    @FunctionalInterface
+    public interface SectionIdLookup {
+        int getSectionId(int secX, int secY, int secZ);
+    }
+
     private static final int INITIAL_BUCKET_CAP = 512;
     private static final int INITIAL_CLUSTER_CAP = 32;
-    private static final int LAYER_1A_AXIS = 0;
-    private static final int LAYER_1B_SUBVOXEL = 1;
+    private static final int LAYER_1A_AXIS = MvpRenderPipeline.LAYER_1A_AXIS;
+    private static final int LAYER_1B_SUBVOXEL = MvpRenderPipeline.LAYER_1B_SUBVOXEL;
 
     private final SpriteMaterialMapper materialMapper;
+    private final Supplier<WorkerStagingPool> workerStagingSupplier;
+    private final SectionIdLookup sectionIdLookup;
+    private final WorkerStagingPool.Slice stagingSliceScratch = new WorkerStagingPool.Slice();
+    private SectionMeshPayload.StagedSlice lastStagedSlice;
 
     private long axisOpaqueBuf;
     private int axisOpaqueCap;
@@ -64,7 +78,21 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private boolean closed;
 
     public MeshingCaptureContext(SpriteMaterialMapper materialMapper) {
+        this(
+            materialMapper,
+            () -> IrisOptimizeWorldRenderer.getInstance().activeWorkerStaging(),
+            IrisOptimizeWorldRenderer.getInstance()::getPreRegisteredSectionId
+        );
+    }
+
+    public MeshingCaptureContext(
+        SpriteMaterialMapper materialMapper,
+        Supplier<WorkerStagingPool> workerStagingSupplier,
+        SectionIdLookup sectionIdLookup
+    ) {
         this.materialMapper = materialMapper;
+        this.workerStagingSupplier = workerStagingSupplier;
+        this.sectionIdLookup = sectionIdLookup;
     }
 
     public void beginSection(int secX, int secY, int secZ) {
@@ -276,23 +304,95 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             return new SectionMeshPayload(secX, secY, secZ, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0, secLightEntry);
         }
 
-        long aoPtr = copyExact(axisOpaqueBuf, (long) aoCount * PackedAxisQuadLayout.SIZE_BYTES);
-        long acPtr = copyExact(axisCutoutBuf, (long) acCount * PackedAxisQuadLayout.SIZE_BYTES);
-        long soPtr = copyExact(subOpaqueBuf, (long) soCount * SubVoxelQuadLayout.SIZE_BYTES);
-        long scPtr = copyExact(subCutoutBuf, (long) scCount * SubVoxelQuadLayout.SIZE_BYTES);
-        long clPtr = copyExact(clusterScratchBuf, (long) clCount * ClusterMetaLayout.SIZE_BYTES);
+        WorkerStagingPool pool = workerStagingSupplier != null ? workerStagingSupplier.get() : null;
+        int preRegSecId = (pool != null && !pool.isClosed() && sectionIdLookup != null)
+            ? sectionIdLookup.getSectionId(secX, secY, secZ)
+            : 0;
+
+        long aoPtr = stageOrCopyBucket(
+            pool, preRegSecId, axisOpaqueBuf, aoCount,
+            PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, LAYER_1A_AXIS, true
+        );
+        SectionMeshPayload.StagedSlice aoStaged = lastStagedSlice;
+
+        long acPtr = stageOrCopyBucket(
+            pool, preRegSecId, axisCutoutBuf, acCount,
+            PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, LAYER_1A_AXIS, true
+        );
+        SectionMeshPayload.StagedSlice acStaged = lastStagedSlice;
+
+        long soPtr = stageOrCopyBucket(
+            pool, preRegSecId, subOpaqueBuf, soCount,
+            SubVoxelQuadLayout.SIZE_BYTES, SubVoxelQuadLayout.ALIGNMENT, LAYER_1B_SUBVOXEL, false
+        );
+        SectionMeshPayload.StagedSlice soStaged = lastStagedSlice;
+
+        long scPtr = stageOrCopyBucket(
+            pool, preRegSecId, subCutoutBuf, scCount,
+            SubVoxelQuadLayout.SIZE_BYTES, SubVoxelQuadLayout.ALIGNMENT, LAYER_1B_SUBVOXEL, false
+        );
+        SectionMeshPayload.StagedSlice scStaged = lastStagedSlice;
+        lastStagedSlice = null;
+
+        boolean anyHostCopy = aoPtr != 0L || acPtr != 0L || soPtr != 0L || scPtr != 0L;
+        long clPtr = anyHostCopy ? copyExact(clusterScratchBuf, (long) clCount * ClusterMetaLayout.SIZE_BYTES) : 0L;
+        int outClCount = anyHostCopy ? clCount : 0;
 
         resetCursors();
 
         return new SectionMeshPayload(
             secX, secY, secZ,
-            aoPtr, aoCount,
-            acPtr, acCount,
-            soPtr, soCount,
-            scPtr, scCount,
-            clPtr, clCount,
+            aoPtr, aoCount, aoStaged,
+            acPtr, acCount, acStaged,
+            soPtr, soCount, soStaged,
+            scPtr, scCount, scStaged,
+            clPtr, outClCount,
             secLightEntry
         );
+    }
+
+    private long stageOrCopyBucket(
+        WorkerStagingPool pool,
+        int preRegSecId,
+        long srcBuf,
+        int count,
+        int strideBytes,
+        int align,
+        int layerKind,
+        boolean isAxis
+    ) {
+        if (count <= 0 || srcBuf == 0L) {
+            lastStagedSlice = null;
+            return 0L;
+        }
+        long byteLength = (long) count * strideBytes;
+        if (pool != null && !pool.isClosed() && preRegSecId > 0 && byteLength <= Integer.MAX_VALUE) {
+            int maskedSecId = preRegSecId & 0xFFFFF;
+            if (isAxis) {
+                SectionMeshPayload.patchAxisSectionIds(srcBuf, count, maskedSecId);
+            } else {
+                SectionMeshPayload.patchSubVoxelSectionIds(srcBuf, count, maskedSecId);
+            }
+            if (pool.tryClaimSlice((int) byteLength, align, stagingSliceScratch)) {
+                try {
+                    MemoryUtil.memCopy(srcBuf, stagingSliceScratch.writePtr, byteLength);
+                    pool.commitSlice(stagingSliceScratch, layerKind, 0L, maskedSecId);
+                    lastStagedSlice = new SectionMeshPayload.StagedSlice(
+                        stagingSliceScratch.slot,
+                        stagingSliceScratch.bufferOffset,
+                        stagingSliceScratch.byteLength,
+                        stagingSliceScratch.epoch,
+                        stagingSliceScratch.slotCycle,
+                        maskedSecId
+                    );
+                    return 0L;
+                } finally {
+                    pool.finishWrite(stagingSliceScratch);
+                }
+            }
+        }
+        lastStagedSlice = null;
+        return copyExact(srcBuf, byteLength);
     }
 
     private int computeSectionLightEntry() {

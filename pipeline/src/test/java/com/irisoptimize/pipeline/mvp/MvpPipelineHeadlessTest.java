@@ -1,6 +1,7 @@
 package com.irisoptimize.pipeline.mvp;
 
 import com.irisoptimize.coregl.GlCapabilityLimits;
+import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
 import com.irisoptimize.coregl.dsa.GlFramebuffer;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
@@ -26,6 +27,10 @@ import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -1348,6 +1353,338 @@ class MvpPipelineHeadlessTest {
                     } finally {
                         MemoryUtil.memFree(colorReadback);
                         MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void uploadsGeometryFromBackgroundThreadsViaWorkerStagingPoolAndRendersPixels() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-worker-staging-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    64, 64, 256, 256, 64, 64L * 1024L, null, false, 64L * 1024L
+                );
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matGreen = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_green", 0.5f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secAxis = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    int secSub = pipeline.sectionTable().loadSection(
+                        1, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    WorkerStagingPool pool = pipeline.workerStagingPool();
+                    ExecutorService workers = Executors.newFixedThreadPool(2);
+                    try {
+                        List<Callable<WorkerStagingPool.Slice>> jobs = List.of(
+                            () -> {
+                                WorkerStagingPool.Slice slice = new WorkerStagingPool.Slice();
+                                assertTrue(pool.tryClaimSlice(PackedAxisQuadLayout.SIZE_BYTES, PackedAxisQuadLayout.ALIGNMENT, slice));
+                                try {
+                                    PackedAxisQuadLayout.write(
+                                        slice.writePtr,
+                                        2, 2, 4, 4, 4, 3, false, 0, matRed, 0, secAxis, 0
+                                    );
+                                    pool.commitSlice(slice, MvpRenderPipeline.LAYER_1A_AXIS, 0L, secAxis);
+                                    return slice;
+                                } finally {
+                                    pool.finishWrite(slice);
+                                }
+                            },
+                            () -> {
+                                WorkerStagingPool.Slice slice = new WorkerStagingPool.Slice();
+                                assertTrue(pool.tryClaimSlice(SubVoxelQuadLayout.SIZE_BYTES, SubVoxelQuadLayout.ALIGNMENT, slice));
+                                try {
+                                    SubVoxelQuadLayout.write(
+                                        slice.writePtr,
+                                        2.0f, 2.0f, 5.0f,
+                                        4.0f, 0.0f, 0.0f,
+                                        0.0f, 4.0f, 0.0f,
+                                        matGreen,
+                                        0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                                        0, secSub, 0
+                                    );
+                                    pool.commitSlice(slice, MvpRenderPipeline.LAYER_1B_SUBVOXEL, 0L, secSub);
+                                    return slice;
+                                } finally {
+                                    pool.finishWrite(slice);
+                                }
+                            }
+                        );
+
+                        List<Future<WorkerStagingPool.Slice>> futures = workers.invokeAll(jobs);
+                        WorkerStagingPool.Slice axisSlice = futures.get(0).get();
+                        WorkerStagingPool.Slice subSlice = futures.get(1).get();
+
+                        pipeline.uploadQuadsFromWorkerStaging(
+                            secAxis, MvpRenderPipeline.LAYER_1A_AXIS, false, axisSlice.slot, axisSlice.bufferOffset, 1
+                        );
+                        pipeline.uploadQuadsFromWorkerStaging(
+                            secSub, MvpRenderPipeline.LAYER_1B_SUBVOXEL, false, subSlice.slot, subSlice.bufferOffset, 1
+                        );
+                    } finally {
+                        workers.shutdownNow();
+                    }
+
+                    double camX = 12.0, camY = 68.0, camZ = 28.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        for (int frame = 0; frame < 3; frame++) {
+                            renderAndReadCenter(
+                                pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, frame, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                            );
+                            assertEquals(0, pool.pendingCompletionCount(), "completionQueue must be drained every frame");
+                        }
+                        assertEquals(1L, pool.totalFlushCount(), "All worker writes in frame 0 must issue exactly 1 flush");
+
+                        int[] axisPx = projectWorldPointToPixel(pipeline, 4.0, 68.0, 5.0);
+                        int[] subPx = projectWorldPointToPixel(pipeline, 20.0, 68.0, 5.0);
+                        int axisIdx = (axisPx[1] * WIDTH + axisPx[0]) * 4;
+                        int subIdx = (subPx[1] * WIDTH + subPx[0]) * 4;
+
+                        assertTrue((colorReadback.get(axisIdx) & 0xFF) >= 160 && (colorReadback.get(axisIdx + 1) & 0xFF) < 70);
+                        assertTrue((colorReadback.get(subIdx + 1) & 0xFF) >= 160 && (colorReadback.get(subIdx) & 0xFF) < 70);
+                        assertSkyPixel(colorReadback, depthReadback, 4, HEIGHT - 4);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void idleFrameDefragmentationCompactsFragmentedBuffersAndPreservesRenderedPixels() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-idle-defrag-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matGreen = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_green", 0.5f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+
+                    int secHole0 = pipeline.sectionTable().loadSection(10, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secVis1 = pipeline.sectionTable().loadSection(0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secHole2 = pipeline.sectionTable().loadSection(11, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+                    int secVis3 = pipeline.sectionTable().loadSection(1, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0));
+
+                    long axisPtr = MemoryUtil.nmemAlloc(6L * PackedAxisQuadLayout.SIZE_BYTES);
+                    long subPtr = MemoryUtil.nmemAlloc(4L * SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        for (int i = 0; i < 6; i++) {
+                            PackedAxisQuadLayout.write(
+                                axisPtr + (long) i * PackedAxisQuadLayout.SIZE_BYTES,
+                                0, 0, 0, 1, 1, 3, false, 0, matRed, 0, secHole0, 0
+                            );
+                        }
+                        for (int i = 0; i < 4; i++) {
+                            SubVoxelQuadLayout.write(
+                                subPtr + (long) i * SubVoxelQuadLayout.SIZE_BYTES,
+                                0.0f, 0.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                                matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secHole0, 0
+                            );
+                        }
+                        pipeline.uploadAxisQuads(secHole0, axisPtr, 4, false);
+                        pipeline.uploadSubVoxelQuads(secHole0, subPtr, 3, false);
+
+                        // Visible cluster 1: 2 red axis quads + 1 green subvoxel quad
+                        PackedAxisQuadLayout.write(axisPtr, 1, 2, 4, 3, 3, 3, false, 0, matRed, 0, secVis1, 0);
+                        PackedAxisQuadLayout.write(
+                            axisPtr + PackedAxisQuadLayout.SIZE_BYTES,
+                            4, 2, 4, 2, 3, 3, false, 0, matRed, 0, secVis1, 0
+                        );
+                        pipeline.uploadAxisQuads(secVis1, axisPtr, 2, false);
+                        SubVoxelQuadLayout.write(
+                            subPtr,
+                            7.0f, 2.0f, 5.0f, 3.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f,
+                            matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secVis1, 0
+                        );
+                        pipeline.uploadSubVoxelQuads(secVis1, subPtr, 1, false);
+
+                        // Hole 2
+                        for (int i = 0; i < 6; i++) {
+                            PackedAxisQuadLayout.write(
+                                axisPtr + (long) i * PackedAxisQuadLayout.SIZE_BYTES,
+                                0, 0, 0, 1, 1, 3, false, 0, matRed, 0, secHole2, 0
+                            );
+                        }
+                        for (int i = 0; i < 4; i++) {
+                            SubVoxelQuadLayout.write(
+                                subPtr + (long) i * SubVoxelQuadLayout.SIZE_BYTES,
+                                0.0f, 0.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                                matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secHole2, 0
+                            );
+                        }
+                        pipeline.uploadAxisQuads(secHole2, axisPtr, 5, false);
+                        pipeline.uploadSubVoxelQuads(secHole2, subPtr, 4, false);
+
+                        // Visible cluster 3: 2 red axis quads + 2 green subvoxel quads
+                        PackedAxisQuadLayout.write(axisPtr, 1, 2, 4, 3, 3, 3, false, 0, matRed, 0, secVis3, 0);
+                        PackedAxisQuadLayout.write(
+                            axisPtr + PackedAxisQuadLayout.SIZE_BYTES,
+                            4, 2, 4, 2, 3, 3, false, 0, matRed, 0, secVis3, 0
+                        );
+                        pipeline.uploadAxisQuads(secVis3, axisPtr, 2, false);
+                        SubVoxelQuadLayout.write(
+                            subPtr,
+                            7.0f, 2.0f, 5.0f, 3.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f,
+                            matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secVis3, 0
+                        );
+                        SubVoxelQuadLayout.write(
+                            subPtr + SubVoxelQuadLayout.SIZE_BYTES,
+                            10.0f, 2.0f, 5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f,
+                            matGreen, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, secVis3, 0
+                        );
+                        pipeline.uploadSubVoxelQuads(secVis3, subPtr, 2, false);
+                    } finally {
+                        MemoryUtil.nmemFree(axisPtr);
+                        MemoryUtil.nmemFree(subPtr);
+                    }
+
+                    // Fragment both buffers by freeing secHole0 and secHole2
+                    pipeline.removeSectionGeometry(secHole0);
+                    pipeline.removeSectionGeometry(secHole2);
+                    assertEquals(3, pipeline.axisQuadFreeSegmentCount());
+                    assertEquals(3, pipeline.subVoxelQuadFreeSegmentCount());
+
+                    double camX = 14.0, camY = 67.5, camZ = 28.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer beforeColor = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer beforeDepth = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    ByteBuffer afterColor = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer afterDepth = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Frame 0 has dirty edits (uploads + removals), so auto defrag does not run yet
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, beforeColor, beforeDepth
+                        );
+                        assertEquals(0L, pipeline.defragMoveCount());
+
+                        // Run idle frames -> auto defragIdleStep compacts holes down to 1 trailing free segment
+                        for (int f = 1; f <= 3; f++) {
+                            renderAndReadCenter(
+                                pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, f, clearColorBuf, clearDepthBuf, afterColor, afterDepth
+                            );
+                        }
+                        assertTrue(pipeline.defragMoveCount() >= 4L, "Expected >= 4 defrag moves, got " + pipeline.defragMoveCount());
+                        assertEquals(1, pipeline.axisQuadFreeSegmentCount());
+                        assertEquals(1, pipeline.subVoxelQuadFreeSegmentCount());
+
+                        // Verify pixel-for-pixel identical color and depth after defragmentation
+                        assertEquals(0, beforeColor.compareTo(afterColor), "Color pixels changed after defragmentation");
+                        for (int p = 0; p < WIDTH * HEIGHT; p++) {
+                            assertEquals(beforeDepth.get(p), afterDepth.get(p), 1e-6f, "Depth mismatch at pixel " + p);
+                        }
+                    } finally {
+                        MemoryUtil.memFree(beforeColor);
+                        MemoryUtil.memFree(beforeDepth);
+                        MemoryUtil.memFree(afterColor);
+                        MemoryUtil.memFree(afterDepth);
                         MemoryUtil.memFree(clearColorBuf);
                         MemoryUtil.memFree(clearDepthBuf);
                     }

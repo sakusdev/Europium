@@ -13,21 +13,74 @@ import org.lwjgl.system.MemoryUtil;
  * with zero OpenGL calls on worker threads) and deterministically freed via {@link #close()}.
  */
 public final class SectionMeshPayload implements AutoCloseable {
+    /**
+     * Token describing a quad bucket already copied by a worker thread into {@code WorkerStagingPool}.
+     */
+    public static final class StagedSlice {
+        private final int slot;
+        private final long bufferOffset;
+        private final int byteLength;
+        private final long epoch;
+        private final long slotCycle;
+        private final int sectionId;
+
+        public StagedSlice(int slot, long bufferOffset, int byteLength, long epoch, long slotCycle, int sectionId) {
+            this.slot = slot;
+            this.bufferOffset = bufferOffset;
+            this.byteLength = byteLength;
+            this.epoch = epoch;
+            this.slotCycle = slotCycle;
+            this.sectionId = sectionId;
+        }
+
+        public int slot() {
+            return slot;
+        }
+
+        public long bufferOffset() {
+            return bufferOffset;
+        }
+
+        public int byteLength() {
+            return byteLength;
+        }
+
+        public long epoch() {
+            return epoch;
+        }
+
+        public long slotCycle() {
+            return slotCycle;
+        }
+
+        public int sectionId() {
+            return sectionId;
+        }
+
+        public boolean isValid() {
+            return slot >= 0 && byteLength > 0 && epoch > 0L && sectionId > 0;
+        }
+    }
+
     private final int secX;
     private final int secY;
     private final int secZ;
 
     private long axisOpaquePtr;
     private final int axisOpaqueCount;
+    private final StagedSlice axisOpaqueStaged;
 
     private long axisCutoutPtr;
     private final int axisCutoutCount;
+    private final StagedSlice axisCutoutStaged;
 
     private long subVoxelOpaquePtr;
     private final int subVoxelOpaqueCount;
+    private final StagedSlice subVoxelOpaqueStaged;
 
     private long subVoxelCutoutPtr;
     private final int subVoxelCutoutCount;
+    private final StagedSlice subVoxelCutoutStaged;
 
     private long clusterMetaPtr;
     private final int clusterMetaCount;
@@ -77,17 +130,52 @@ public final class SectionMeshPayload implements AutoCloseable {
         int clusterMetaCount,
         int sectionLightEntry
     ) {
+        this(
+            secX, secY, secZ,
+            axisOpaquePtr, axisOpaqueCount, null,
+            axisCutoutPtr, axisCutoutCount, null,
+            subVoxelOpaquePtr, subVoxelOpaqueCount, null,
+            subVoxelCutoutPtr, subVoxelCutoutCount, null,
+            clusterMetaPtr, clusterMetaCount,
+            sectionLightEntry
+        );
+    }
+
+    public SectionMeshPayload(
+        int secX,
+        int secY,
+        int secZ,
+        long axisOpaquePtr,
+        int axisOpaqueCount,
+        StagedSlice axisOpaqueStaged,
+        long axisCutoutPtr,
+        int axisCutoutCount,
+        StagedSlice axisCutoutStaged,
+        long subVoxelOpaquePtr,
+        int subVoxelOpaqueCount,
+        StagedSlice subVoxelOpaqueStaged,
+        long subVoxelCutoutPtr,
+        int subVoxelCutoutCount,
+        StagedSlice subVoxelCutoutStaged,
+        long clusterMetaPtr,
+        int clusterMetaCount,
+        int sectionLightEntry
+    ) {
         this.secX = secX;
         this.secY = secY;
         this.secZ = secZ;
         this.axisOpaquePtr = axisOpaquePtr;
         this.axisOpaqueCount = axisOpaqueCount;
+        this.axisOpaqueStaged = axisOpaqueStaged;
         this.axisCutoutPtr = axisCutoutPtr;
         this.axisCutoutCount = axisCutoutCount;
+        this.axisCutoutStaged = axisCutoutStaged;
         this.subVoxelOpaquePtr = subVoxelOpaquePtr;
         this.subVoxelOpaqueCount = subVoxelOpaqueCount;
+        this.subVoxelOpaqueStaged = subVoxelOpaqueStaged;
         this.subVoxelCutoutPtr = subVoxelCutoutPtr;
         this.subVoxelCutoutCount = subVoxelCutoutCount;
+        this.subVoxelCutoutStaged = subVoxelCutoutStaged;
         this.clusterMetaPtr = clusterMetaPtr;
         this.clusterMetaCount = clusterMetaCount;
         this.sectionLightEntry = sectionLightEntry;
@@ -104,13 +192,15 @@ public final class SectionMeshPayload implements AutoCloseable {
         patchAxisSectionIds(axisCutoutPtr, axisCutoutCount, masked);
         patchSubVoxelSectionIds(subVoxelOpaquePtr, subVoxelOpaqueCount, masked);
         patchSubVoxelSectionIds(subVoxelCutoutPtr, subVoxelCutoutCount, masked);
-        for (int i = 0; i < clusterMetaCount; i++) {
-            long addr = clusterMetaPtr + (long) i * ClusterMetaLayout.SIZE_BYTES;
-            MemoryUtil.memPutInt(addr + ClusterMetaLayout.OFFSET_INSTANCE_OR_CHUNK, masked);
+        if (clusterMetaPtr != 0L && clusterMetaCount > 0) {
+            for (int i = 0; i < clusterMetaCount; i++) {
+                long addr = clusterMetaPtr + (long) i * ClusterMetaLayout.SIZE_BYTES;
+                MemoryUtil.memPutInt(addr + ClusterMetaLayout.OFFSET_INSTANCE_OR_CHUNK, masked);
+            }
         }
     }
 
-    private static void patchAxisSectionIds(long ptr, int count, int maskedSectionId) {
+    public static void patchAxisSectionIds(long ptr, int count, int maskedSectionId) {
         if (ptr == 0L || count <= 0) {
             return;
         }
@@ -121,7 +211,7 @@ public final class SectionMeshPayload implements AutoCloseable {
         }
     }
 
-    private static void patchSubVoxelSectionIds(long ptr, int count, int maskedSectionId) {
+    public static void patchSubVoxelSectionIds(long ptr, int count, int maskedSectionId) {
         if (ptr == 0L || count <= 0) {
             return;
         }
@@ -186,6 +276,29 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     public int sectionLightEntry() {
         return sectionLightEntry;
+    }
+
+    public StagedSlice axisOpaqueStaged() {
+        return axisOpaqueStaged;
+    }
+
+    public StagedSlice axisCutoutStaged() {
+        return axisCutoutStaged;
+    }
+
+    public StagedSlice subVoxelOpaqueStaged() {
+        return subVoxelOpaqueStaged;
+    }
+
+    public StagedSlice subVoxelCutoutStaged() {
+        return subVoxelCutoutStaged;
+    }
+
+    public boolean hasAnyStagedSlice() {
+        return axisOpaqueStaged != null
+            || axisCutoutStaged != null
+            || subVoxelOpaqueStaged != null
+            || subVoxelCutoutStaged != null;
     }
 
     public int totalQuadCount() {

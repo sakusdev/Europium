@@ -5,6 +5,7 @@ import com.irisoptimize.bridge.IrisOptimizeConstants;
 import com.irisoptimize.bridge.meshing.IrisOptSectionPayloadHolder;
 import com.irisoptimize.bridge.meshing.SectionMeshPayload;
 import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
+import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
@@ -23,6 +24,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Render-thread coordinator bridging Sodium 0.6.13 lifecycle & draw hooks into {@link MvpRenderPipeline}.
@@ -36,6 +38,7 @@ public final class IrisOptimizeWorldRenderer {
     private static final IrisOptimizeWorldRenderer INSTANCE = new IrisOptimizeWorldRenderer();
 
     private final SpriteMaterialMapper materialMapper = new SpriteMaterialMapper(SpriteMaterialMapper.DEFAULT_CAPACITY);
+    private final ConcurrentHashMap<Long, Integer> preRegisteredSectionIds = new ConcurrentHashMap<>();
 
     // Pre-allocated render-thread matrix scratch buffers (zero per-frame heap allocations)
     private final float[] currViewScratch = new float[16];
@@ -43,6 +46,7 @@ public final class IrisOptimizeWorldRenderer {
     private final float[] projScratch = new float[16];
 
     private MvpRenderPipeline pipeline;
+    private volatile WorkerStagingPool activeWorkerStaging;
     private boolean pipelineInitAttempted;
     private int syncedMaterialCount;
     private boolean hasPrevFrame;
@@ -71,6 +75,33 @@ public final class IrisOptimizeWorldRenderer {
         return materialMapper;
     }
 
+    public WorkerStagingPool activeWorkerStaging() {
+        return activeWorkerStaging;
+    }
+
+    public int getPreRegisteredSectionId(int secX, int secY, int secZ) {
+        Integer id = preRegisteredSectionIds.get(packSectionKey(secX, secY, secZ));
+        return id != null ? id : SectionTableManager.UNLOADED_SECTION_ID;
+    }
+
+    public static long packSectionKey(int secX, int secY, int secZ) {
+        return (((long) (secX & 0x3FFFFF)) << 42)
+            | (((long) (secZ & 0x3FFFFF)) << 20)
+            | ((long) (secY & 0xFFFFF));
+    }
+
+    public void installSectionEvictionHook(MvpRenderPipeline active) {
+        SectionTableManager st = active.sectionTable();
+        st.setEvictionListener(evictedId -> {
+            preRegisteredSectionIds.remove(packSectionKey(
+                st.sectionCoordX(evictedId),
+                st.sectionCoordY(evictedId),
+                st.sectionCoordZ(evictedId)
+            ));
+            active.removeSectionGeometry(evictedId);
+        });
+    }
+
     /**
      * Registers a chunk section on the render thread when Sodium adds it.
      */
@@ -82,15 +113,18 @@ public final class IrisOptimizeWorldRenderer {
         if (active == null) {
             return;
         }
-        if (active.sectionTable().getSectionId(secX, secY, secZ) == SectionTableManager.UNLOADED_SECTION_ID) {
-            active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
+        int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+        if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
+            sectionId = active.sectionTable().loadSection(secX, secY, secZ, DEFAULT_LIGHT_ENTRY);
         }
+        preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
     }
 
     /**
      * Unloads a chunk section and deactivates its GPU clusters when Sodium removes it.
      */
     public void onSectionRemoved(int secX, int secY, int secZ) {
+        preRegisteredSectionIds.remove(packSectionKey(secX, secY, secZ));
         MvpRenderPipeline active = this.pipeline;
         if (active == null) {
             return;
@@ -175,30 +209,81 @@ public final class IrisOptimizeWorldRenderer {
         } else {
             active.sectionTable().updateLightEntry(sectionId, payload.sectionLightEntry());
         }
+        preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
 
         active.removeSectionGeometry(sectionId);
         payload.patchSectionId(sectionId);
-        if (payload.axisOpaqueCount() > 0) {
-            active.uploadAxisQuads(sectionId, payload.axisOpaquePtr(), payload.axisOpaqueCount(), false);
+        uploadBucket(
+            active,
+            sectionId,
+            MvpRenderPipeline.LAYER_1A_AXIS,
+            false,
+            payload.axisOpaqueStaged(),
+            payload.axisOpaquePtr(),
+            payload.axisOpaqueCount()
+        );
+        uploadBucket(
+            active,
+            sectionId,
+            MvpRenderPipeline.LAYER_1A_AXIS,
+            true,
+            payload.axisCutoutStaged(),
+            payload.axisCutoutPtr(),
+            payload.axisCutoutCount()
+        );
+        uploadBucket(
+            active,
+            sectionId,
+            MvpRenderPipeline.LAYER_1B_SUBVOXEL,
+            false,
+            payload.subVoxelOpaqueStaged(),
+            payload.subVoxelOpaquePtr(),
+            payload.subVoxelOpaqueCount()
+        );
+        uploadBucket(
+            active,
+            sectionId,
+            MvpRenderPipeline.LAYER_1B_SUBVOXEL,
+            true,
+            payload.subVoxelCutoutStaged(),
+            payload.subVoxelCutoutPtr(),
+            payload.subVoxelCutoutCount()
+        );
+    }
+
+    private static void uploadBucket(
+        MvpRenderPipeline active,
+        int sectionId,
+        int layerKind,
+        boolean cutout,
+        SectionMeshPayload.StagedSlice staged,
+        long hostPtr,
+        int quadCount
+    ) {
+        if (quadCount <= 0) {
+            return;
         }
-        if (payload.axisCutoutCount() > 0) {
-            active.uploadAxisQuads(sectionId, payload.axisCutoutPtr(), payload.axisCutoutCount(), true);
-        }
-        if (payload.subVoxelOpaqueCount() > 0) {
-            active.uploadSubVoxelQuads(
+        if (staged != null
+            && staged.isValid()
+            && staged.epoch() == active.stagingEpoch()
+            && staged.sectionId() == sectionId
+            && active.workerStagingPool().isSlotCycleValid(staged.slot(), staged.slotCycle())) {
+            active.uploadQuadsFromWorkerStaging(
                 sectionId,
-                payload.subVoxelOpaquePtr(),
-                payload.subVoxelOpaqueCount(),
-                false
+                layerKind,
+                cutout,
+                staged.slot(),
+                staged.bufferOffset(),
+                quadCount
             );
+            return;
         }
-        if (payload.subVoxelCutoutCount() > 0) {
-            active.uploadSubVoxelQuads(
-                sectionId,
-                payload.subVoxelCutoutPtr(),
-                payload.subVoxelCutoutCount(),
-                true
-            );
+        if (hostPtr != 0L) {
+            if (layerKind == MvpRenderPipeline.LAYER_1A_AXIS) {
+                active.uploadAxisQuads(sectionId, hostPtr, quadCount, cutout);
+            } else {
+                active.uploadSubVoxelQuads(sectionId, hostPtr, quadCount, cutout);
+            }
         }
     }
 
@@ -521,7 +606,9 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
                 LOGGER.info("Resized GPU buffer {} ({} -> {} bytes)", bufferName, oldBytes, newBytes)
             );
+            installSectionEvictionHook(this.pipeline);
             this.syncedMaterialCount = materialMapper.syncToRegistry(this.pipeline.materialRegistry(), 0);
+            this.activeWorkerStaging = this.pipeline.workerStagingPool();
             resetFrameTracking();
             LOGGER.info(
                 "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={})",
@@ -592,6 +679,8 @@ public final class IrisOptimizeWorldRenderer {
     }
 
     private void destroyPipeline() {
+        this.activeWorkerStaging = null;
+        this.preRegisteredSectionIds.clear();
         cachedVisibilityManager = null;
         cachedVisibilityPredicate = null;
         if (pipeline != null) {

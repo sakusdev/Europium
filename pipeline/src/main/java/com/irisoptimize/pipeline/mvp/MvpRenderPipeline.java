@@ -4,6 +4,7 @@ import com.irisoptimize.coregl.alloc.GpuFreeListAllocator;
 import com.irisoptimize.coregl.alloc.RangeFreeListAllocator;
 import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
 import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
+import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import com.irisoptimize.coregl.dsa.GlBuffer;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
@@ -85,10 +86,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String PASS_6A_RESOLVE = "pass6_visibility_resolve";
     public static final String PASS_9_COMPOSITE = "pass9_composite_to_vanilla";
 
-    private static final int LAYER_1A_AXIS = 0;
-    private static final int LAYER_1B_SUBVOXEL = 1;
+    public static final int LAYER_1A_AXIS = 0;
+    public static final int LAYER_1B_SUBVOXEL = 1;
     private static final long DRAW_INDIRECT_BUFFER_BYTES = 80L;
     private static final int MAX_DIRTY_SPANS = 4096;
+    private static final int DEFAULT_IDLE_DEFRAG_MAX_MOVES = 16;
+    private static final int WORKER_STAGED_AABB_EXTENT_PACK = ClusterMetaLayout.packAabbExtent(18.0f, 18.0f, 18.0f);
 
     public record Config(
         int maxSections,
@@ -98,8 +101,32 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int maxClusters,
         long stagingSlotBytes,
         Path shaderCacheDir,
-        boolean enableFp16
+        boolean enableFp16,
+        long workerStagingSlotBytes
     ) {
+        public Config(
+            int maxSections,
+            int maxMaterials,
+            int maxAxisQuads,
+            int maxSubVoxelQuads,
+            int maxClusters,
+            long stagingSlotBytes,
+            Path shaderCacheDir,
+            boolean enableFp16
+        ) {
+            this(
+                maxSections,
+                maxMaterials,
+                maxAxisQuads,
+                maxSubVoxelQuads,
+                maxClusters,
+                stagingSlotBytes,
+                shaderCacheDir,
+                enableFp16,
+                WorkerStagingPool.DEFAULT_SLOT_BYTES
+            );
+        }
+
         public static Config defaults() {
             return new Config(
                 SectionTableManager.DEFAULT_MAX_SECTIONS,
@@ -109,7 +136,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 16_384,
                 8L * 1024L * 1024L,
                 null,
-                false
+                false,
+                WorkerStagingPool.DEFAULT_SLOT_BYTES
             );
         }
     }
@@ -120,6 +148,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final GlVertexArray emptyVao = new GlVertexArray();
     private ExplicitFlushRingBuffer stagingRing;
     private StagingDmaTransfer dmaTransfer;
+    private final WorkerStagingPool workerStagingPool;
     private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
     private final GlTimestampProfiler profiler;
 
@@ -169,6 +198,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final DirtySpanList dirtyAxisQuadSpans = new DirtySpanList();
     private final DirtySpanList dirtySubVoxelQuadSpans = new DirtySpanList();
     private final DirtySpanList dirtyClusterSpans = new DirtySpanList();
+
+    private int[] workerCopySlots = new int[256];
+    private int[] workerCopyLayerKinds = new int[256];
+    private long[] workerCopySrcOffsets = new long[256];
+    private long[] workerCopyDstOffsets = new long[256];
+    private long[] workerCopyByteLengths = new long[256];
+    private int workerCopyCount;
+
+    private int defragScanCursor;
+    private long defragMoveCount;
+    private int lastIdleDefragMoves;
+
     private boolean useSectionVisMask;
     private boolean sectionVisDirty;
     private boolean fastStateGuard;
@@ -213,6 +254,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         this.stagingRing = new ExplicitFlushRingBuffer(config.stagingSlotBytes());
         this.dmaTransfer = new StagingDmaTransfer(this.stagingRing);
+        long workerSlotBytes = config.workerStagingSlotBytes() > 0L
+            ? config.workerStagingSlotBytes()
+            : WorkerStagingPool.DEFAULT_SLOT_BYTES;
+        this.workerStagingPool = new WorkerStagingPool(workerSlotBytes);
         this.profiler = new GlTimestampProfiler();
 
         this.sectionTable = new SectionTableManager(
@@ -368,21 +413,13 @@ public final class MvpRenderPipeline implements AutoCloseable {
             throw new IllegalStateException("Section ID " + sectionId + " is not loaded");
         }
 
-        int baseQuadOffset = axisQuadAllocator.allocate(quadCount);
-        if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
-            growAxisQuadBuffer(quadCount);
-            baseQuadOffset = axisQuadAllocator.allocate(quadCount);
-            if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
-                throw new IllegalStateException("AxisQuadBuffer allocation failed after resize for " + quadCount + " quads");
-            }
-        }
-
+        int baseQuadOffset = allocateQuadRange(LAYER_1A_AXIS, quadCount);
         long byteOffset = (long) baseQuadOffset * PackedAxisQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * PackedAxisQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, axisQuadMirrorPtr + byteOffset, byteLength);
         dirtyAxisQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
-        allocateClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout);
+        allocateClusters(sectionId, LAYER_1A_AXIS, baseQuadOffset, quadCount, cutout, true);
     }
 
     /**
@@ -400,21 +437,165 @@ public final class MvpRenderPipeline implements AutoCloseable {
             throw new IllegalStateException("Section ID " + sectionId + " is not loaded");
         }
 
-        int baseQuadOffset = subVoxelQuadAllocator.allocate(quadCount);
-        if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
-            growSubVoxelQuadBuffer(quadCount);
-            baseQuadOffset = subVoxelQuadAllocator.allocate(quadCount);
-            if (baseQuadOffset == RangeFreeListAllocator.INVALID_OFFSET) {
-                throw new IllegalStateException("SubVoxelQuadBuffer allocation failed after resize for " + quadCount + " quads");
-            }
-        }
-
+        int baseQuadOffset = allocateQuadRange(LAYER_1B_SUBVOXEL, quadCount);
         long byteOffset = (long) baseQuadOffset * SubVoxelQuadLayout.SIZE_BYTES;
         long byteLength = (long) quadCount * SubVoxelQuadLayout.SIZE_BYTES;
         MemoryUtil.memCopy(quadsPtr, subVoxelQuadMirrorPtr + byteOffset, byteLength);
         dirtySubVoxelQuadSpans.addSpan(baseQuadOffset, baseQuadOffset + quadCount);
 
-        allocateClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout);
+        allocateClusters(sectionId, LAYER_1B_SUBVOXEL, baseQuadOffset, quadCount, cutout, true);
+    }
+
+    /**
+     * Queues a direct GPU-to-GPU DMA copy from {@link #workerStagingPool()} into the live Layer 1a/1b
+     * quad SSBO and allocates {@code ClusterMeta} entries WITHOUT reading Write-Combining memory on CPU.
+     */
+    public void uploadQuadsFromWorkerStaging(
+        int sectionId,
+        int layerKind,
+        boolean cutout,
+        int stagedSlot,
+        long stagedBufOffset,
+        int quadCount
+    ) {
+        ensureOpen();
+        if (quadCount <= 0) {
+            return;
+        }
+        if (layerKind != LAYER_1A_AXIS && layerKind != LAYER_1B_SUBVOXEL) {
+            throw new IllegalArgumentException("Unsupported layerKind: " + layerKind);
+        }
+        if (!sectionTable.isSectionLoaded(sectionId)) {
+            throw new IllegalStateException("Section ID " + sectionId + " is not loaded");
+        }
+        if (stagedSlot < 0 || stagedSlot >= workerStagingPool.framesInFlight()) {
+            throw new IllegalArgumentException("Invalid stagedSlot: " + stagedSlot);
+        }
+
+        int strideBytes = layerKind == LAYER_1A_AXIS ? PackedAxisQuadLayout.SIZE_BYTES : SubVoxelQuadLayout.SIZE_BYTES;
+        long byteLength = (long) quadCount * strideBytes;
+        if (stagedBufOffset < 0L || stagedBufOffset + byteLength > workerStagingPool.totalCapacityBytes()) {
+            throw new IndexOutOfBoundsException(
+                "Staged slice [" + stagedBufOffset + ", " + (stagedBufOffset + byteLength)
+                    + ") exceeds WorkerStagingPool capacity " + workerStagingPool.totalCapacityBytes()
+            );
+        }
+
+        int baseQuadOffset = allocateQuadRange(layerKind, quadCount);
+        long dstByteOffset = (long) baseQuadOffset * strideBytes;
+        queueWorkerStagingCopy(stagedSlot, layerKind, stagedBufOffset, dstByteOffset, byteLength);
+
+        allocateClusters(sectionId, layerKind, baseQuadOffset, quadCount, cutout, false);
+    }
+
+    private int allocateQuadRange(int layerKind, int quadCount) {
+        if (layerKind == LAYER_1A_AXIS) {
+            int offset = axisQuadAllocator.allocate(quadCount);
+            if (offset == RangeFreeListAllocator.INVALID_OFFSET) {
+                growAxisQuadBuffer(quadCount);
+                offset = axisQuadAllocator.allocate(quadCount);
+                if (offset == RangeFreeListAllocator.INVALID_OFFSET) {
+                    throw new IllegalStateException("AxisQuadBuffer allocation failed after resize for " + quadCount + " quads");
+                }
+            }
+            return offset;
+        }
+        int offset = subVoxelQuadAllocator.allocate(quadCount);
+        if (offset == RangeFreeListAllocator.INVALID_OFFSET) {
+            growSubVoxelQuadBuffer(quadCount);
+            offset = subVoxelQuadAllocator.allocate(quadCount);
+            if (offset == RangeFreeListAllocator.INVALID_OFFSET) {
+                throw new IllegalStateException("SubVoxelQuadBuffer allocation failed after resize for " + quadCount + " quads");
+            }
+        }
+        return offset;
+    }
+
+    private void queueWorkerStagingCopy(int slot, int layerKind, long srcOffset, long dstOffset, long byteLength) {
+        if (workerCopyCount >= workerCopySlots.length) {
+            int newCap = workerCopySlots.length << 1;
+            workerCopySlots = Arrays.copyOf(workerCopySlots, newCap);
+            workerCopyLayerKinds = Arrays.copyOf(workerCopyLayerKinds, newCap);
+            workerCopySrcOffsets = Arrays.copyOf(workerCopySrcOffsets, newCap);
+            workerCopyDstOffsets = Arrays.copyOf(workerCopyDstOffsets, newCap);
+            workerCopyByteLengths = Arrays.copyOf(workerCopyByteLengths, newCap);
+        }
+        int idx = workerCopyCount++;
+        workerCopySlots[idx] = slot;
+        workerCopyLayerKinds[idx] = layerKind;
+        workerCopySrcOffsets[idx] = srcOffset;
+        workerCopyDstOffsets[idx] = dstOffset;
+        workerCopyByteLengths[idx] = byteLength;
+    }
+
+    /**
+     * Performs up to {@code maxMoves} non-overlapping GPU-to-GPU {@code glCopyNamedBufferSubData}
+     * relocations on idle frames to compact holes in {@code AxisQuadBuffer} and {@code SubVoxelQuadBuffer}.
+     *
+     * @return number of cluster geometry ranges relocated during this step.
+     */
+    public int defragIdleStep(int maxMoves) {
+        ensureOpen();
+        lastIdleDefragMoves = 0;
+        if (maxMoves <= 0 || clusterHighWaterMark <= 0) {
+            return 0;
+        }
+        if (!axisQuadAllocator.hasHoles() && !subVoxelQuadAllocator.hasHoles()) {
+            return 0;
+        }
+
+        int scanLimit = clusterHighWaterMark;
+        if (defragScanCursor >= scanLimit) {
+            defragScanCursor = 0;
+        }
+
+        int moves = 0;
+        int scanned = 0;
+        while (scanned < scanLimit && moves < maxMoves) {
+            int clusterIdx = defragScanCursor;
+            defragScanCursor = (clusterIdx + 1) % scanLimit;
+            scanned++;
+
+            if (!clusterActiveFlags[clusterIdx]) {
+                continue;
+            }
+            int layerKind = clusterLayerKinds[clusterIdx];
+            RangeFreeListAllocator allocator = layerKind == LAYER_1A_AXIS ? axisQuadAllocator : subVoxelQuadAllocator;
+            if (!allocator.hasHoles()) {
+                continue;
+            }
+            int oldOff = clusterPrimOffsets[clusterIdx];
+            int count = clusterPrimCounts[clusterIdx];
+            if (count <= 0) {
+                continue;
+            }
+            int newOff = allocator.tryRelocateNonOverlapping(oldOff, count);
+            if (newOff == RangeFreeListAllocator.INVALID_OFFSET) {
+                continue;
+            }
+
+            GlBuffer gpuBuf = layerKind == LAYER_1A_AXIS ? axisQuadBuffer : subVoxelQuadBuffer;
+            long stride = layerKind == LAYER_1A_AXIS ? PackedAxisQuadLayout.SIZE_BYTES : SubVoxelQuadLayout.SIZE_BYTES;
+            long oldByteOff = (long) oldOff * stride;
+            long newByteOff = (long) newOff * stride;
+            long byteLen = (long) count * stride;
+            GL45C.glCopyNamedBufferSubData(gpuBuf.id(), gpuBuf.id(), oldByteOff, newByteOff, byteLen);
+
+            clusterPrimOffsets[clusterIdx] = newOff;
+            MemoryUtil.memPutInt(
+                clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES + ClusterMetaLayout.OFFSET_PRIMITIVE_OFFSET,
+                newOff
+            );
+            dirtyClusterSpans.addSpan(clusterIdx, clusterIdx + 1);
+            moves++;
+            defragMoveCount++;
+        }
+
+        if (moves > 0) {
+            GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+        }
+        lastIdleDefragMoves = moves;
+        return moves;
     }
 
     /**
@@ -498,6 +679,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
             lastVisibleSectionCount = sectionTable.loadedSectionCount();
         }
 
+        if (dirtyAxisQuadSpans.isEmpty()
+            && dirtySubVoxelQuadSpans.isEmpty()
+            && dirtyClusterSpans.isEmpty()
+            && workerCopyCount == 0
+            && (axisQuadAllocator.freeSegmentCount() > 1 || subVoxelQuadAllocator.freeSegmentCount() > 1
+                || axisQuadAllocator.hasHoles() || subVoxelQuadAllocator.hasHoles())) {
+            defragIdleStep(DEFAULT_IDLE_DEFRAG_MAX_MOVES);
+        } else {
+            lastIdleDefragMoves = 0;
+        }
+
         ensureStagingRingCapacity();
 
         profiler.beginFrame();
@@ -526,11 +718,77 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
 
         dmaBytes += queueDirtyGeometryUploads();
+
+        // Execute any previously-flushed copies targeting the incoming slot before rotating workers into it,
+        // then rotate & flush the retiring worker staging slot ONCE, then execute remaining worker DMA copies.
+        int incomingWorkerSlot = workerStagingPool.peekNextSlot();
+        int workerCopied = 0;
+        if (workerCopyCount > 0) {
+            boolean copiedIncoming = false;
+            for (int i = 0; i < workerCopyCount; i++) {
+                if (workerCopySlots[i] == incomingWorkerSlot) {
+                    int dstBufId = workerCopyLayerKinds[i] == LAYER_1A_AXIS
+                        ? axisQuadBuffer.id()
+                        : subVoxelQuadBuffer.id();
+                    GL45C.glCopyNamedBufferSubData(
+                        workerStagingPool.bufferId(),
+                        dstBufId,
+                        workerCopySrcOffsets[i],
+                        workerCopyDstOffsets[i],
+                        workerCopyByteLengths[i]
+                    );
+                    dmaBytes += workerCopyByteLengths[i];
+                    workerCopied++;
+                    copiedIncoming = true;
+                }
+            }
+            if (copiedIncoming) {
+                workerStagingPool.markSlotSubmitted(incomingWorkerSlot);
+            }
+        }
+
+        WorkerStagingPool.FlushedSlot flushedWorkerSlot = workerStagingPool.rotateAndFlushActiveSlot();
+        while (workerStagingPool.pollCompletion() != null) {
+            // Drain worker completion tokens each frame so completionQueue never grows unboundedly.
+        }
+        int copiedWorkerSlotMask = flushedWorkerSlot.flushed ? (1 << flushedWorkerSlot.slot) : 0;
+        if (workerCopyCount > 0) {
+            for (int i = 0; i < workerCopyCount; i++) {
+                int slot = workerCopySlots[i];
+                if (slot != incomingWorkerSlot) {
+                    int dstBufId = workerCopyLayerKinds[i] == LAYER_1A_AXIS
+                        ? axisQuadBuffer.id()
+                        : subVoxelQuadBuffer.id();
+                    GL45C.glCopyNamedBufferSubData(
+                        workerStagingPool.bufferId(),
+                        dstBufId,
+                        workerCopySrcOffsets[i],
+                        workerCopyDstOffsets[i],
+                        workerCopyByteLengths[i]
+                    );
+                    dmaBytes += workerCopyByteLengths[i];
+                    workerCopied++;
+                    copiedWorkerSlotMask |= (1 << slot);
+                }
+            }
+            workerCopyCount = 0;
+        }
+        int framesInFlight = workerStagingPool.framesInFlight();
+        for (int s = 0; s < framesInFlight; s++) {
+            if ((copiedWorkerSlotMask & (1 << s)) != 0) {
+                workerStagingPool.markSlotSubmitted(s);
+            }
+        }
+
         this.lastFrameDmaBytes = dmaBytes;
 
         int copiedCount = dmaTransfer.executePrologueCopies();
-        if (copiedCount > 0) {
-            GL42C.glMemoryBarrier(GL42C.GL_UNIFORM_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+        if (copiedCount > 0 || workerCopied > 0 || lastIdleDefragMoves > 0) {
+            GL42C.glMemoryBarrier(
+                GL42C.GL_UNIFORM_BARRIER_BIT
+                    | GL42C.GL_BUFFER_UPDATE_BARRIER_BIT
+                    | GL43C.GL_SHADER_STORAGE_BARRIER_BIT
+            );
         }
 
         if (fastStateGuard) {
@@ -708,88 +966,106 @@ public final class MvpRenderPipeline implements AutoCloseable {
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
     }
 
-    private void allocateClusters(int sectionId, int layerKind, int baseQuadOffset, int quadCount, boolean cutout) {
+    private void allocateClusters(
+        int sectionId,
+        int layerKind,
+        int baseQuadOffset,
+        int quadCount,
+        boolean cutout,
+        boolean computeAabbFromMirror
+    ) {
         int remaining = quadCount;
         int cursor = baseQuadOffset;
         while (remaining > 0) {
             int slice = Math.min(remaining, VBufferWord.MAX_LOCAL_PRIMS);
             int clusterIdx = allocateClusterSlot();
 
-            float minX = Float.POSITIVE_INFINITY;
-            float minY = Float.POSITIVE_INFINITY;
-            float minZ = Float.POSITIVE_INFINITY;
-            float maxX = Float.NEGATIVE_INFINITY;
-            float maxY = Float.NEGATIVE_INFINITY;
-            float maxZ = Float.NEGATIVE_INFINITY;
-
-            if (layerKind == LAYER_1A_AXIS) {
-                for (int q = 0; q < slice; q++) {
-                    long qAddr = axisQuadMirrorPtr + (long) (cursor + q) * PackedAxisQuadLayout.SIZE_BYTES;
-                    int w0 = PackedAxisQuadLayout.readPosAndSize(qAddr);
-                    int x = PackedAxisQuadLayout.unpackX(w0);
-                    int y = PackedAxisQuadLayout.unpackY(w0);
-                    int z = PackedAxisQuadLayout.unpackZ(w0);
-                    int w = PackedAxisQuadLayout.unpackWidth(w0);
-                    int h = PackedAxisQuadLayout.unpackHeight(w0);
-                    int fd = PackedAxisQuadLayout.unpackFaceDir(w0);
-                    float qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ;
-                    if (fd == 0 || fd == 1) {
-                        qMinX = x;
-                        qMaxX = x + w;
-                        qMinZ = z;
-                        qMaxZ = z + h;
-                        qMinY = qMaxY = (fd == 0) ? y : (y + 1);
-                    } else if (fd == 2 || fd == 3) {
-                        qMinX = x;
-                        qMaxX = x + w;
-                        qMinY = y;
-                        qMaxY = y + h;
-                        qMinZ = qMaxZ = (fd == 2) ? z : (z + 1);
-                    } else {
-                        qMinZ = z;
-                        qMaxZ = z + w;
-                        qMinY = y;
-                        qMaxY = y + h;
-                        qMinX = qMaxX = (fd == 4) ? x : (x + 1);
-                    }
-                    minX = Math.min(minX, qMinX);
-                    minY = Math.min(minY, qMinY);
-                    minZ = Math.min(minZ, qMinZ);
-                    maxX = Math.max(maxX, qMaxX);
-                    maxY = Math.max(maxY, qMaxY);
-                    maxZ = Math.max(maxZ, qMaxZ);
-                }
+            float minX;
+            float minY;
+            float minZ;
+            int extentPack;
+            if (!computeAabbFromMirror) {
+                minX = -1.0f;
+                minY = -1.0f;
+                minZ = -1.0f;
+                extentPack = WORKER_STAGED_AABB_EXTENT_PACK;
             } else {
-                for (int q = 0; q < slice; q++) {
-                    long qAddr = subVoxelQuadMirrorPtr + (long) (cursor + q) * SubVoxelQuadLayout.SIZE_BYTES;
-                    float p0x = SubVoxelQuadLayout.readP0X(qAddr);
-                    float p0y = SubVoxelQuadLayout.readP0Y(qAddr);
-                    float p0z = SubVoxelQuadLayout.readP0Z(qAddr);
-                    float e1x = SubVoxelQuadLayout.readE1X(qAddr);
-                    float e1y = SubVoxelQuadLayout.readE1Y(qAddr);
-                    float e1z = SubVoxelQuadLayout.readE1Z(qAddr);
-                    float e2x = SubVoxelQuadLayout.readE2X(qAddr);
-                    float e2y = SubVoxelQuadLayout.readE2Y(qAddr);
-                    float e2z = SubVoxelQuadLayout.readE2Z(qAddr);
-                    float qMinX = p0x + Math.min(0.0f, e1x) + Math.min(0.0f, e2x);
-                    float qMinY = p0y + Math.min(0.0f, e1y) + Math.min(0.0f, e2y);
-                    float qMinZ = p0z + Math.min(0.0f, e1z) + Math.min(0.0f, e2z);
-                    float qMaxX = p0x + Math.max(0.0f, e1x) + Math.max(0.0f, e2x);
-                    float qMaxY = p0y + Math.max(0.0f, e1y) + Math.max(0.0f, e2y);
-                    float qMaxZ = p0z + Math.max(0.0f, e1z) + Math.max(0.0f, e2z);
-                    minX = Math.min(minX, qMinX);
-                    minY = Math.min(minY, qMinY);
-                    minZ = Math.min(minZ, qMinZ);
-                    maxX = Math.max(maxX, qMaxX);
-                    maxY = Math.max(maxY, qMaxY);
-                    maxZ = Math.max(maxZ, qMaxZ);
+                minX = Float.POSITIVE_INFINITY;
+                minY = Float.POSITIVE_INFINITY;
+                minZ = Float.POSITIVE_INFINITY;
+                float maxX = Float.NEGATIVE_INFINITY;
+                float maxY = Float.NEGATIVE_INFINITY;
+                float maxZ = Float.NEGATIVE_INFINITY;
+
+                if (layerKind == LAYER_1A_AXIS) {
+                    for (int q = 0; q < slice; q++) {
+                        long qAddr = axisQuadMirrorPtr + (long) (cursor + q) * PackedAxisQuadLayout.SIZE_BYTES;
+                        int w0 = PackedAxisQuadLayout.readPosAndSize(qAddr);
+                        int x = PackedAxisQuadLayout.unpackX(w0);
+                        int y = PackedAxisQuadLayout.unpackY(w0);
+                        int z = PackedAxisQuadLayout.unpackZ(w0);
+                        int w = PackedAxisQuadLayout.unpackWidth(w0);
+                        int h = PackedAxisQuadLayout.unpackHeight(w0);
+                        int fd = PackedAxisQuadLayout.unpackFaceDir(w0);
+                        float qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ;
+                        if (fd == 0 || fd == 1) {
+                            qMinX = x;
+                            qMaxX = x + w;
+                            qMinZ = z;
+                            qMaxZ = z + h;
+                            qMinY = qMaxY = (fd == 0) ? y : (y + 1);
+                        } else if (fd == 2 || fd == 3) {
+                            qMinX = x;
+                            qMaxX = x + w;
+                            qMinY = y;
+                            qMaxY = y + h;
+                            qMinZ = qMaxZ = (fd == 2) ? z : (z + 1);
+                        } else {
+                            qMinZ = z;
+                            qMaxZ = z + w;
+                            qMinY = y;
+                            qMaxY = y + h;
+                            qMinX = qMaxX = (fd == 4) ? x : (x + 1);
+                        }
+                        minX = Math.min(minX, qMinX);
+                        minY = Math.min(minY, qMinY);
+                        minZ = Math.min(minZ, qMinZ);
+                        maxX = Math.max(maxX, qMaxX);
+                        maxY = Math.max(maxY, qMaxY);
+                        maxZ = Math.max(maxZ, qMaxZ);
+                    }
+                } else {
+                    for (int q = 0; q < slice; q++) {
+                        long qAddr = subVoxelQuadMirrorPtr + (long) (cursor + q) * SubVoxelQuadLayout.SIZE_BYTES;
+                        float p0x = SubVoxelQuadLayout.readP0X(qAddr);
+                        float p0y = SubVoxelQuadLayout.readP0Y(qAddr);
+                        float p0z = SubVoxelQuadLayout.readP0Z(qAddr);
+                        float e1x = SubVoxelQuadLayout.readE1X(qAddr);
+                        float e1y = SubVoxelQuadLayout.readE1Y(qAddr);
+                        float e1z = SubVoxelQuadLayout.readE1Z(qAddr);
+                        float e2x = SubVoxelQuadLayout.readE2X(qAddr);
+                        float e2y = SubVoxelQuadLayout.readE2Y(qAddr);
+                        float e2z = SubVoxelQuadLayout.readE2Z(qAddr);
+                        float qMinX = p0x + Math.min(0.0f, e1x) + Math.min(0.0f, e2x);
+                        float qMinY = p0y + Math.min(0.0f, e1y) + Math.min(0.0f, e2y);
+                        float qMinZ = p0z + Math.min(0.0f, e1z) + Math.min(0.0f, e2z);
+                        float qMaxX = p0x + Math.max(0.0f, e1x) + Math.max(0.0f, e2x);
+                        float qMaxY = p0y + Math.max(0.0f, e1y) + Math.max(0.0f, e2y);
+                        float qMaxZ = p0z + Math.max(0.0f, e1z) + Math.max(0.0f, e2z);
+                        minX = Math.min(minX, qMinX);
+                        minY = Math.min(minY, qMinY);
+                        minZ = Math.min(minZ, qMinZ);
+                        maxX = Math.max(maxX, qMaxX);
+                        maxY = Math.max(maxY, qMaxY);
+                        maxZ = Math.max(maxZ, qMaxZ);
+                    }
                 }
+                extentPack = ClusterMetaLayout.packAabbExtent(maxX - minX, maxY - minY, maxZ - minZ);
             }
 
             long metaAddr = clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES;
             // Bit 1 of flags (bit 14 of layerAndFlags) marks cluster active for GPU culling
             int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(layerKind, 0, slice, (cutout ? 1 : 0) | 0x2);
-            int extentPack = ClusterMetaLayout.packAabbExtent(maxX - minX, maxY - minY, maxZ - minZ);
             ClusterMetaLayout.write(metaAddr, layerAndFlags, cursor, sectionId, 0, minX, minY, minZ, extentPack);
 
             clusterSectionIds[clusterIdx] = sectionId;
@@ -1206,10 +1482,38 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return drawIndirectBuffer;
     }
 
+    public WorkerStagingPool workerStagingPool() {
+        return workerStagingPool;
+    }
+
+    public long stagingEpoch() {
+        return workerStagingPool.epoch();
+    }
+
+    public long defragMoveCount() {
+        return defragMoveCount;
+    }
+
+    public int lastIdleDefragMoves() {
+        return lastIdleDefragMoves;
+    }
+
+    public int axisQuadFreeSegmentCount() {
+        return axisQuadAllocator.freeSegmentCount();
+    }
+
+    public int subVoxelQuadFreeSegmentCount() {
+        return subVoxelQuadAllocator.freeSegmentCount();
+    }
+
     private static final class DirtySpanList {
         private final int[] starts = new int[MAX_DIRTY_SPANS];
         private final int[] ends = new int[MAX_DIRTY_SPANS];
         private int count;
+
+        boolean isEmpty() {
+            return count == 0;
+        }
 
         void addSpan(int start, int end) {
             if (end <= start) {
@@ -1378,6 +1682,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             profiler.close();
             emptyVao.close();
             stagingRing.close();
+            workerStagingPool.close();
 
             frameUboBuffer.close();
             sectionTableBuffer.close();
