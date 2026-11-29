@@ -15,7 +15,7 @@ hs_err_pid*.log
 replay_pid*.log
 *.jfr
 
-# IDE
+# IDE / Local Agent
 .idea/
 *.iml
 *.ipr
@@ -25,11 +25,10 @@ replay_pid*.log
 .classpath
 .project
 .factorypath
+AGENT.md
 
 # OS / Temp
 .DS_Store
 Thumbs.db
 *.tmp
 *.log
-
-AGENT.mdAGENT.md
