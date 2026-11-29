@@ -11,6 +11,7 @@ import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
@@ -21,10 +22,14 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import org.joml.Matrix4fc;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -38,13 +43,34 @@ public final class IrisOptimizeWorldRenderer {
     private static final int DEFAULT_LIGHT_ENTRY = SectionInfoLayout.encodeUniformLightEntry(15, 0);
     private static final IrisOptimizeWorldRenderer INSTANCE = new IrisOptimizeWorldRenderer();
 
+    private static final int BIOME_RING_CHUNKS = BiomeColorMapManager.DEFAULT_GRID_BLOCKS_XZ >>> 4;
+    private static final int BIOME_RING_SLOTS = BIOME_RING_CHUNKS * BIOME_RING_CHUNKS;
+    private static final boolean MC_RUNTIME_AVAILABLE = probeMinecraftRuntime();
+
+    private static boolean probeMinecraftRuntime() {
+        try {
+            Class.forName("net.minecraft.core.BlockPos", false, IrisOptimizeWorldRenderer.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private final SpriteMaterialMapper materialMapper = new SpriteMaterialMapper(SpriteMaterialMapper.DEFAULT_CAPACITY);
     private final ConcurrentHashMap<Long, Integer> preRegisteredSectionIds = new ConcurrentHashMap<>();
+    private final Map<String, MinecraftTextureAndBiomeBridge.AllocatedSprite> uploadedSprites = new HashMap<>();
 
-    // Pre-allocated render-thread matrix scratch buffers (zero per-frame heap allocations)
+    // Pre-allocated render-thread matrix & biome scratch buffers (zero per-frame heap allocations)
     private final float[] currViewScratch = new float[16];
     private final float[] prevViewScratch = new float[16];
     private final float[] projScratch = new float[16];
+    private final int[] biomeGrassScratch = new int[256];
+    private final int[] biomeFoliageScratch = new int[256];
+    private final boolean[] biomeRingValid = new boolean[BIOME_RING_SLOTS];
+    private final long[] biomeRingKeys = new long[BIOME_RING_SLOTS];
+    private final int[] spriteUploadScratchBytesBox = new int[1];
+    private long spriteUploadScratchPtr;
+    private Object mcBridgeHelper;
 
     private MvpRenderPipeline pipeline;
     private volatile WorkerStagingPool activeWorkerStaging;
@@ -216,6 +242,7 @@ public final class IrisOptimizeWorldRenderer {
 
         active.removeSectionGeometry(sectionId);
         payload.patchSectionId(sectionId);
+        extractChunkBiomeColorsIfNeeded(active, secX, secY, secZ);
         profileRawAxisQuadsSum += payload.rawAxisQuadCount();
         profileGreedyAxisQuadsSum += payload.greedyAxisQuadCount();
 
@@ -578,7 +605,12 @@ public final class IrisOptimizeWorldRenderer {
         }
         terrainRenderedThisFrame = true;
 
-        syncedMaterialCount = materialMapper.syncToRegistry(active.materialRegistry(), syncedMaterialCount);
+        int prevSynced = syncedMaterialCount;
+        int newSynced = materialMapper.syncToRegistry(active.materialRegistry(), prevSynced);
+        if (newSynced > prevSynced && active.isTextureArraysEnabled()) {
+            syncSpritesToTextureArrays(active, prevSynced, newSynced);
+        }
+        syncedMaterialCount = newSynced;
 
         boolean profileLog = IrisOptimizeBootstrap.isProfileLogEnabled();
         long t0 = profileLog ? System.nanoTime() : 0L;
@@ -722,11 +754,16 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled());
             this.pipeline.setLeafSolidifyDistance(IrisOptimizeBootstrap.getLeafSolidifyDistance());
             this.pipeline.setStochasticAlphaEnabled(IrisOptimizeBootstrap.isStochasticAlphaEnabled());
+            this.pipeline.setTextureArraysEnabled(IrisOptimizeBootstrap.isTextureArraysEnabled());
+            this.pipeline.setBc7AllRes(IrisOptimizeBootstrap.isBc7AllResEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
                 LOGGER.info("Resized GPU buffer {} ({} -> {} bytes)", bufferName, oldBytes, newBytes)
             );
             installSectionEvictionHook(this.pipeline);
             this.syncedMaterialCount = materialMapper.syncToRegistry(this.pipeline.materialRegistry(), 0);
+            if (this.syncedMaterialCount > 0 && this.pipeline.isTextureArraysEnabled()) {
+                syncSpritesToTextureArrays(this.pipeline, 0, this.syncedMaterialCount);
+            }
             this.activeWorkerStaging = this.pipeline.workerStagingPool();
             resetFrameTracking();
             LOGGER.info(
@@ -822,9 +859,55 @@ public final class IrisOptimizeWorldRenderer {
         }
     }
 
+    private MinecraftTextureAndBiomeBridge getOrCreateMcBridgeHelper() {
+        if (mcBridgeHelper == null) {
+            mcBridgeHelper = new MinecraftTextureAndBiomeBridge();
+        }
+        return (MinecraftTextureAndBiomeBridge) mcBridgeHelper;
+    }
+
+    private void extractChunkBiomeColorsIfNeeded(MvpRenderPipeline active, int secX, int secY, int secZ) {
+        if (!MC_RUNTIME_AVAILABLE || active.sectionTable() == null) {
+            return;
+        }
+        getOrCreateMcBridgeHelper().extractChunkBiomeColorsIfNeeded(
+            active,
+            secX,
+            secY,
+            secZ,
+            biomeGrassScratch,
+            biomeFoliageScratch,
+            biomeRingValid,
+            biomeRingKeys
+        );
+    }
+
+    private void syncSpritesToTextureArrays(MvpRenderPipeline active, int startId, int endId) {
+        if (!MC_RUNTIME_AVAILABLE) {
+            return;
+        }
+        spriteUploadScratchPtr = getOrCreateMcBridgeHelper().syncSpritesToTextureArrays(
+            active,
+            materialMapper,
+            uploadedSprites,
+            spriteUploadScratchPtr,
+            spriteUploadScratchBytesBox,
+            startId,
+            endId
+        );
+    }
+
     private void destroyPipeline() {
         this.activeWorkerStaging = null;
         this.preRegisteredSectionIds.clear();
+        this.uploadedSprites.clear();
+        Arrays.fill(this.biomeRingValid, false);
+        Arrays.fill(this.biomeRingKeys, 0L);
+        if (this.spriteUploadScratchPtr != 0L) {
+            MemoryUtil.nmemFree(this.spriteUploadScratchPtr);
+            this.spriteUploadScratchPtr = 0L;
+            this.spriteUploadScratchBytesBox[0] = 0;
+        }
         cachedVisibilityManager = null;
         cachedVisibilityPredicate = null;
         if (pipeline != null) {

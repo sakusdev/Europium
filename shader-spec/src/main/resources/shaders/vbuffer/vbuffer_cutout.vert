@@ -44,6 +44,11 @@ layout(location = 6) flat out vec3 v_Normal;
 layout(location = 7) flat out vec2 v_SizeWH;
 layout(location = 8) flat out uint v_UvOrient;
 layout(location = 9) flat out float v_UvPerWorld;
+layout(location = 10) flat out uint v_BucketID;
+layout(location = 11) flat out uint v_BaseLayer;
+layout(location = 12) flat out uint v_FrameCount;
+layout(location = 13) flat out float v_FrameTime;
+layout(location = 14) flat out uint v_PbrFlags;
 
 const uint kCornerLUT[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);
 
@@ -117,4 +122,9 @@ void main() {
     v_SizeWH = sizeWH;
     v_UvOrient = uvOrient;
     v_UvPerWorld = uvPerWorld;
+    v_BucketID = mat.bucketID;
+    v_BaseLayer = mat.baseLayer;
+    v_FrameCount = mat.frameCount;
+    v_FrameTime = mat.frameTime;
+    v_PbrFlags = mat.pbrFlags;
 }

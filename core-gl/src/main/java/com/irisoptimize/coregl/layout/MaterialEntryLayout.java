@@ -23,6 +23,11 @@ public final class MaterialEntryLayout {
     public static final int ALIGNMENT = 16;
     public static final int SIZE_BYTES = 48;
 
+    public static final int PBR_FLAG_ARRAY_BACKED = 1;
+    public static final int PBR_FLAG_BC7 = 1 << 1;
+    public static final int PBR_FLAG_INTERPOLATED_ANIM = 1 << 2;
+    public static final int BUCKET_LEGACY_ATLAS = 0xFFFF;
+
     public static final int OFFSET_BUCKET_ID = 0;
     public static final int OFFSET_BASE_LAYER = 4;
     public static final int OFFSET_FRAME_COUNT = 8;

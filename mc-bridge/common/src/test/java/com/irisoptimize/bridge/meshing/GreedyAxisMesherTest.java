@@ -269,6 +269,58 @@ class GreedyAxisMesherTest {
         assertTrue(IrisOptimizeBootstrap.isStochasticAlphaEnabled(null, "1"));
     }
 
+    @Test
+    void mergesCrossBiomeGrassQuadsWithTintType1WhenBiome2dActive() {
+        SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+        // Simulate Plains grass vs Desert grass vertex tint on the same sprite with Biome2D active:
+        // SpriteMaterialMapper must force DEFAULT_TINT_WHITE so both biomes share one materialID.
+        int matPlainsGrass = mapper.getOrRegister(
+            "minecraft:block/grass_block_top",
+            0.0f, 0.0f, 0.0625f, 0.0625f, 0.0f,
+            0xFF55BB44,
+            PackedAxisQuadLayout.TINT_GRASS,
+            true
+        );
+        int matDesertGrass = mapper.getOrRegister(
+            "minecraft:block/grass_block_top",
+            0.0f, 0.0f, 0.0625f, 0.0625f, 0.0f,
+            0xFFAA9933,
+            PackedAxisQuadLayout.TINT_GRASS,
+            true
+        );
+        assertEquals(matPlainsGrass, matDesertGrass);
+        assertEquals(SpriteMaterialMapper.DEFAULT_TINT_WHITE, mapper.getEntry(matPlainsGrass).tintPacked());
+
+        try (MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)) {
+            ctx.beginSection(0, 4, 0);
+            // Emit 16x16 top-face grass quads spanning two biomes (x=0..7 Plains, x=8..15 Desert)
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int mat = x < 8 ? matPlainsGrass : matDesertGrass;
+                    SectionQuadClassifier.classifyAndEmit(
+                        x, 5.0f, z, 0.0f, 0.0f,
+                        x, 5.0f, z + 1.0f, 0.0f, 1.0f,
+                        x + 1.0f, 5.0f, z + 1.0f, 1.0f, 1.0f,
+                        x + 1.0f, 5.0f, z, 1.0f, 0.0f,
+                        mat, 0, PackedAxisQuadLayout.TINT_GRASS,
+                        false, false, false, false, 15, 0, true, false, ctx
+                    );
+                }
+            }
+            try (SectionMeshPayload payload = ctx.buildPayloadAndReset()) {
+                assertNotNull(payload);
+                assertEquals(256, payload.rawAxisQuadCount());
+                assertEquals(1, payload.greedyAxisQuadCount(),
+                    "256 cross-biome grass quads must greedy-merge into 1 Layer 1a PackedAxisQuad");
+                assertEquals(1, payload.axisOpaqueCount());
+                int posAndSize = PackedAxisQuadLayout.readPosAndSize(payload.axisOpaquePtr());
+                assertEquals(16, PackedAxisQuadLayout.unpackWidth(posAndSize));
+                assertEquals(16, PackedAxisQuadLayout.unpackHeight(posAndSize));
+                assertEquals(PackedAxisQuadLayout.TINT_GRASS, PackedAxisQuadLayout.unpackTintType(posAndSize));
+            }
+        }
+    }
+
     private static float[] decodeQuadBounds(int x, int y, int z, int w, int h, int faceDir) {
         float ox = x;
         float oy = y;

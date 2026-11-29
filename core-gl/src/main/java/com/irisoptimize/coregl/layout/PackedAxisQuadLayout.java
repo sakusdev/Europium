@@ -26,20 +26,38 @@ public final class PackedAxisQuadLayout {
     public static final int UV_ORIENT_FLIP_V = 2;
     public static final int UV_ORIENT_SWAP_UV = 4;
     public static final int FLAG_LEAF = 1 << 4;
+    public static final int FLAG_TINT_TYPE_SHIFT = 5;
+    public static final int FLAG_TINT_TYPE_MASK = 0x3;
+
+    public static final int TINT_NONE = 0;
+    public static final int TINT_GRASS = 1;
+    public static final int TINT_FOLIAGE = 2;
+    public static final int TINT_WATER_OTHER = 3;
 
     private PackedAxisQuadLayout() {
     }
 
     public static int packFlags(boolean cutout, int uvOrient) {
-        return packFlags(cutout, uvOrient, false);
+        return packFlags(cutout, uvOrient, false, TINT_NONE);
     }
 
     public static int packFlags(boolean cutout, int uvOrient, boolean leaf) {
-        return (cutout ? FLAG_CUTOUT : 0) | ((uvOrient & 0x7) << 1) | (leaf ? FLAG_LEAF : 0);
+        return packFlags(cutout, uvOrient, leaf, TINT_NONE);
+    }
+
+    public static int packFlags(boolean cutout, int uvOrient, boolean leaf, int tintType) {
+        return (cutout ? FLAG_CUTOUT : 0)
+            | ((uvOrient & 0x7) << 1)
+            | (leaf ? FLAG_LEAF : 0)
+            | ((tintType & FLAG_TINT_TYPE_MASK) << FLAG_TINT_TYPE_SHIFT);
     }
 
     public static int unpackUvOrient(int posAndSize) {
         return (posAndSize >>> 25) & 0x7;
+    }
+
+    public static int unpackTintType(int posAndSize) {
+        return (posAndSize >>> 29) & FLAG_TINT_TYPE_MASK;
     }
 
     public static int packQuadLightSubFlags(int skyLight, int blockLight) {

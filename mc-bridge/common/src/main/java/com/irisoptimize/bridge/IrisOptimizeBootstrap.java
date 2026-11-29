@@ -31,6 +31,10 @@ public final class IrisOptimizeBootstrap {
     public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
     public static final String STOCHASTIC_ALPHA_PROPERTY = "irisoptimize.stochasticAlpha";
     public static final String STOCHASTIC_ALPHA_ENV = "IRISOPTIMIZE_STOCHASTIC_ALPHA";
+    public static final String TEXTURE_ARRAYS_PROPERTY = "irisoptimize.textureArrays";
+    public static final String TEXTURE_ARRAYS_ENV = "IRISOPTIMIZE_TEXTURE_ARRAYS";
+    public static final String BC7_ALL_RES_PROPERTY = "irisoptimize.bc7AllRes";
+    public static final String BC7_ALL_RES_ENV = "IRISOPTIMIZE_BC7_ALL_RES";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -122,6 +126,25 @@ public final class IrisOptimizeBootstrap {
 
     public static boolean isStochasticAlphaEnabled(String propertyValue, String envValue) {
         return isFlagConfigured(propertyValue, envValue);
+    }
+
+    public static boolean isTextureArraysEnabled() {
+        String prop = System.getProperty(TEXTURE_ARRAYS_PROPERTY);
+        String env = System.getenv(TEXTURE_ARRAYS_ENV);
+        if (prop != null && !prop.isBlank()) {
+            return Boolean.parseBoolean(prop);
+        }
+        if (env != null && !env.isBlank()) {
+            return "1".equals(env) || "true".equalsIgnoreCase(env);
+        }
+        return true;
+    }
+
+    public static boolean isBc7AllResEnabled() {
+        return isFlagConfigured(
+            System.getProperty(BC7_ALL_RES_PROPERTY, "false"),
+            System.getenv(BC7_ALL_RES_ENV)
+        );
     }
 
     private static boolean isFlagConfigured(String propertyValue, String envValue) {

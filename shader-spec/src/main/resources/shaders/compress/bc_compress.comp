@@ -1,0 +1,248 @@
+#version 460 core
+
+// Load-time 4x4 GPU block compressor (SPEC §4.2 + Phase 2D)
+// Modes:
+//   0 = BC7 (Mode 6 128-bit uvec4 block, GL_COMPRESSED_RGBA_BPTC_UNORM)
+//   1 = BC5 (Dual-channel RG 128-bit uvec4 block, GL_COMPRESSED_RG_RGTC2)
+//   2 = BC4 (Single-channel R 64-bit block packed 2-per-uvec4, GL_COMPRESSED_RED_RGTC1)
+// Pass-local bindings: 1 SSBO (binding=0 <= 8), 1 Compute Texture unit (binding=0 <= 16).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_SrcTex;
+
+layout(std430, binding = 0) writeonly buffer BcOutputBuffer {
+    uvec4 b_OutBlocks[];
+};
+
+layout(location = 0) uniform uint u_Mode;
+layout(location = 1) uniform uint u_BlocksX;
+layout(location = 2) uniform uint u_BlocksY;
+layout(location = 3) uniform uint u_MipLevel;
+
+const float kBc7Weights4[16] = float[16](
+    0.0 / 64.0, 4.0 / 64.0, 9.0 / 64.0, 13.0 / 64.0,
+    17.0 / 64.0, 21.0 / 64.0, 26.0 / 64.0, 30.0 / 64.0,
+    34.0 / 64.0, 38.0 / 64.0, 43.0 / 64.0, 47.0 / 64.0,
+    51.0 / 64.0, 55.0 / 64.0, 60.0 / 64.0, 64.0 / 64.0
+);
+
+void writeBits128(inout uvec4 blk, uint bitPos, uint bitLen, uint val) {
+    uint mask = (bitLen == 32u) ? 0xFFFFFFFFu : ((1u << bitLen) - 1u);
+    uint v = val & mask;
+    uint w = bitPos >> 5u;
+    uint s = bitPos & 31u;
+    blk[w] |= (v << s);
+    if (s + bitLen > 32u) {
+        blk[w + 1u] |= (v >> (32u - s));
+    }
+}
+
+void writeBits64(inout uvec2 blk, uint bitPos, uint bitLen, uint val) {
+    uint mask = (bitLen == 32u) ? 0xFFFFFFFFu : ((1u << bitLen) - 1u);
+    uint v = val & mask;
+    uint w = bitPos >> 5u;
+    uint s = bitPos & 31u;
+    blk[w] |= (v << s);
+    if (s + bitLen > 32u) {
+        blk[w + 1u] |= (v >> (32u - s));
+    }
+}
+
+void readBlock4x4(uint bx, uint by, out uvec4 px[16]) {
+    ivec2 mipSize = max(textureSize(u_SrcTex, int(u_MipLevel)), ivec2(1));
+    ivec2 base = ivec2(int(bx) * 4, int(by) * 4);
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            ivec2 coord = clamp(base + ivec2(x, y), ivec2(0), mipSize - 1);
+            vec4 c = texelFetch(u_SrcTex, coord, int(u_MipLevel));
+            px[y * 4 + x] = uvec4(clamp(round(c * 255.0), 0.0, 255.0));
+        }
+    }
+}
+
+uvec2 encodeBc4Channel(uint vals[16]) {
+    uint rMin = 255u;
+    uint rMax = 0u;
+    for (int i = 0; i < 16; i++) {
+        rMin = min(rMin, vals[i]);
+        rMax = max(rMax, vals[i]);
+    }
+    uvec2 blk = uvec2(rMax | (rMin << 8u), 0u);
+    if (rMax == rMin) {
+        return blk;
+    }
+    float span = float(rMax - rMin);
+    for (int i = 0; i < 16; i++) {
+        float t = (float(rMax) - float(vals[i])) / span;
+        uint stepIdx = uint(clamp(round(t * 7.0), 0.0, 7.0));
+        uint code;
+        if (stepIdx == 0u) {
+            code = 0u;
+        } else if (stepIdx == 7u) {
+            code = 1u;
+        } else {
+            code = stepIdx + 1u;
+        }
+        writeBits64(blk, 16u + uint(i) * 3u, 3u, code);
+    }
+    return blk;
+}
+
+uvec4 encodeBc7Mode6(uvec4 px[16]) {
+    vec4 bMin = vec4(255.0);
+    vec4 bMax = vec4(0.0);
+    for (int i = 0; i < 16; i++) {
+        vec4 c = vec4(px[i]);
+        bMin = min(bMin, c);
+        bMax = max(bMax, c);
+    }
+
+    uvec4 c0 = px[0];
+    uvec4 c1 = px[0];
+    vec4 diag = bMax - bMin;
+    if (dot(diag, diag) >= 0.5) {
+        float minProj = 1e30;
+        float maxProj = -1e30;
+        int minIdx = 0;
+        int maxIdx = 0;
+        for (int i = 0; i < 16; i++) {
+            float proj = dot(vec4(px[i]) - bMin, diag);
+            if (proj < minProj) {
+                minProj = proj;
+                minIdx = i;
+            }
+            if (proj > maxProj) {
+                maxProj = proj;
+                maxIdx = i;
+            }
+        }
+        c0 = px[minIdx];
+        c1 = px[maxIdx];
+    }
+
+    uint parity0 = (c0.r & 1u) + (c0.g & 1u) + (c0.b & 1u) + (c0.a & 1u);
+    uint parity1 = (c1.r & 1u) + (c1.g & 1u) + (c1.b & 1u) + (c1.a & 1u);
+    uint p0 = (parity0 >= 2u) ? 1u : 0u;
+    uint p1 = (parity1 >= 2u) ? 1u : 0u;
+    uvec4 e0 = c0 >> 1u;
+    uvec4 e1 = c1 >> 1u;
+
+    vec4 q0 = vec4((e0 << 1u) | p0);
+    vec4 q1 = vec4((e1 << 1u) | p1);
+    vec4 axis = q1 - q0;
+    float axisLenSq = dot(axis, axis);
+
+    uint indices[16];
+    if (axisLenSq < 0.5) {
+        for (int i = 0; i < 16; i++) {
+            indices[i] = 0u;
+        }
+    } else {
+        for (int i = 0; i < 16; i++) {
+            vec4 target = vec4(px[i]);
+            float t = clamp(dot(target - q0, axis) / axisLenSq, 0.0, 1.0);
+            uint approx = uint(clamp(round(t * 15.0), 0.0, 15.0));
+            uint bestIdx = approx;
+            float bestErr = 1e30;
+            int lo = max(int(approx) - 1, 0);
+            int hi = min(int(approx) + 1, 15);
+            for (int cand = lo; cand <= hi; cand++) {
+                vec4 interp = mix(q0, q1, kBc7Weights4[cand]);
+                vec4 diff = interp - target;
+                float err = dot(diff, diff);
+                if (err < bestErr) {
+                    bestErr = err;
+                    bestIdx = uint(cand);
+                }
+            }
+            indices[i] = bestIdx;
+        }
+    }
+
+    // BC7 Mode 6 anchor index 0 has MSB implicitly 0 (must be in [0..7])
+    if (indices[0] >= 8u) {
+        uvec4 tmpE = e0;
+        e0 = e1;
+        e1 = tmpE;
+        uint tmpP = p0;
+        p0 = p1;
+        p1 = tmpP;
+        for (int i = 0; i < 16; i++) {
+            indices[i] = 15u - indices[i];
+        }
+    }
+
+    uvec4 blk = uvec4(0u);
+    writeBits128(blk, 0u, 7u, 0x40u); // Mode 6: bits 0..5 = 0, bit 6 = 1
+    writeBits128(blk, 7u, 7u, e0.r);
+    writeBits128(blk, 14u, 7u, e1.r);
+    writeBits128(blk, 21u, 7u, e0.g);
+    writeBits128(blk, 28u, 7u, e1.g);
+    writeBits128(blk, 35u, 7u, e0.b);
+    writeBits128(blk, 42u, 7u, e1.b);
+    writeBits128(blk, 49u, 7u, e0.a);
+    writeBits128(blk, 56u, 7u, e1.a);
+    writeBits128(blk, 63u, 1u, p0);
+    writeBits128(blk, 64u, 1u, p1);
+    writeBits128(blk, 65u, 3u, indices[0]);
+    for (int i = 1; i < 16; i++) {
+        writeBits128(blk, 68u + uint(i - 1) * 4u, 4u, indices[i]);
+    }
+    return blk;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= u_BlocksX || by >= u_BlocksY) {
+        return;
+    }
+
+    uint blockIdx = by * u_BlocksX + bx;
+
+    if (u_Mode == 0u) {
+        uvec4 px[16];
+        readBlock4x4(bx, by, px);
+        b_OutBlocks[blockIdx] = encodeBc7Mode6(px);
+    } else if (u_Mode == 1u) {
+        uvec4 px[16];
+        readBlock4x4(bx, by, px);
+        uint rVals[16];
+        uint gVals[16];
+        for (int i = 0; i < 16; i++) {
+            rVals[i] = px[i].r;
+            gVals[i] = px[i].g;
+        }
+        uvec2 rBlk = encodeBc4Channel(rVals);
+        uvec2 gBlk = encodeBc4Channel(gVals);
+        b_OutBlocks[blockIdx] = uvec4(rBlk, gBlk);
+    } else {
+        if ((blockIdx & 1u) != 0u) {
+            return;
+        }
+        uvec4 px0[16];
+        readBlock4x4(bx, by, px0);
+        uint r0[16];
+        for (int i = 0; i < 16; i++) {
+            r0[i] = px0[i].r;
+        }
+        uvec2 blk0 = encodeBc4Channel(r0);
+
+        uvec2 blk1 = uvec2(0u);
+        uint nextIdx = blockIdx + 1u;
+        uint totalBlocks = u_BlocksX * u_BlocksY;
+        if (nextIdx < totalBlocks) {
+            uint nx = nextIdx % u_BlocksX;
+            uint ny = nextIdx / u_BlocksX;
+            uvec4 px1[16];
+            readBlock4x4(nx, ny, px1);
+            uint r1[16];
+            for (int i = 0; i < 16; i++) {
+                r1[i] = px1[i].r;
+            }
+            blk1 = encodeBc4Channel(r1);
+        }
+        b_OutBlocks[blockIdx >> 1u] = uvec4(blk0, blk1);
+    }
+}

@@ -6,6 +6,7 @@ import com.irisoptimize.coregl.debug.GlDebugMessenger;
 import com.irisoptimize.coregl.dsa.GlFramebuffer;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
+import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
@@ -15,6 +16,7 @@ import com.irisoptimize.coregl.shader.GlslPreprocessor;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
+import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.glfw.GLFW;
@@ -2654,5 +2656,289 @@ class MvpPipelineHeadlessTest {
             GLFW.glfwTerminate();
             errorCallback.free();
         }
+    }
+
+    @Test
+    void rendersMultiBucketTextureArraysSingleBucketTilesAnimationAndBiome2dWithZeroGlErrors() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase2d-headless-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                GlCapabilityLimits.ValidationResult limits = GlCapabilityLimits.queryFromCurrentContext().validate();
+                assertTrue(limits.passed(), "GL 4.6 limits failed: " + limits.failureReasons());
+
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    vanillaColorTex.allocateImmutable(1, GL11C.GL_RGBA8, WIDTH, HEIGHT);
+                    vanillaColorTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaColorTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+
+                    vanillaDepthTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, WIDTH, HEIGHT);
+                    vanillaDepthTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    vanillaDepthTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+
+                    vanillaFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, vanillaColorTex, 0);
+                    vanillaFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, vanillaDepthTex, 0);
+                    vanillaFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    vanillaFbo.assertComplete();
+
+                    TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+
+                    // Bucket 0 (16x16 uncompressed): animated 2-frame sprite (frame0 = red, frame1 = blue)
+                    int animBase = buckets.allocateLayers(0, 2);
+                    ByteBuffer frame0Buf = makeSolidRgba(16, 16, 255, 32, 32, 255);
+                    ByteBuffer frame1Buf = makeSolidRgba(16, 16, 32, 32, 255, 255);
+                    // Bucket 0 layer 2: white grass base texture (tinted by Biome2D grass layer 0)
+                    int grassLayer = buckets.allocateLayers(0, 1);
+                    ByteBuffer grassTexBuf = makeSolidRgba(16, 16, 255, 255, 255, 255);
+                    // Bucket 2 (64x64 BC7 compressed when BPTC supported): cutout white center + alpha=0 border
+                    int leafLayer = buckets.allocateLayers(2, 1);
+                    ByteBuffer leafTexBuf = makeCutoutBorderRgba(64, 64, 255, 255, 255);
+                    try {
+                        buckets.uploadLayerRgba8(0, animBase, frame0Buf, false);
+                        buckets.uploadLayerRgba8(0, animBase + 1, frame1Buf, false);
+                        buckets.uploadLayerRgba8(0, grassLayer, grassTexBuf, true);
+                        buckets.uploadLayerRgba8(2, leafLayer, leafTexBuf, true);
+                    } finally {
+                        MemoryUtil.memFree(frame0Buf);
+                        MemoryUtil.memFree(frame1Buf);
+                        MemoryUtil.memFree(grassTexBuf);
+                        MemoryUtil.memFree(leafTexBuf);
+                    }
+
+                    int matAnimB0 = pipeline.materialRegistry().registerOrUpdate(
+                        "test:anim_b0", 0, animBase, 2, 5.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED | MaterialEntryLayout.PBR_FLAG_INTERPOLATED_ANIM,
+                        0.0f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+                    int matGrassB0 = pipeline.materialRegistry().registerOrUpdate(
+                        "test:grass_b0", 0, grassLayer, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.0f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+                    int matLeafB2 = pipeline.materialRegistry().registerOrUpdate(
+                        "test:leaf_b2", 2, leafLayer, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED
+                            | (buckets.isBucketCompressed(2) ? MaterialEntryLayout.PBR_FLAG_BC7 : 0),
+                        0.5f, 0xFFFF_FFFF, 0.0f, 0.0f, 1.0f, 1.0f
+                    );
+                    // Legacy u_BlockAtlas material (PBR_FLAG_ARRAY_BACKED unset, BUCKET_LEGACY_ATLAS)
+                    // Quadrant (0.5, 0) - (1.0, 0.5) in synthetic atlas is opaque green (0, 255, 0)
+                    int matLegacy = pipeline.materialRegistry().registerOrUpdate(
+                        "test:legacy_green", MaterialEntryLayout.BUCKET_LEGACY_ATLAS, 0, 1, 0.0f,
+                        0, 0.0f, 0xFFFF_FFFF, 0.5f, 0.0f, 0.5f, 0.5f
+                    );
+
+                    // Populate Biome2D chunk (0, 0) with distinct grass (0xFF33E64D) and foliage (0xFFE69933)
+                    int[] grassBiome = new int[256];
+                    int[] foliageBiome = new int[256];
+                    java.util.Arrays.fill(grassBiome, 0xFF33E64D);
+                    java.util.Arrays.fill(foliageBiome, 0xFFE69933);
+                    pipeline.biomeColorMap().queueChunkColorsArgb(0, 0, grassBiome, foliageBiome);
+
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    long axisPtr = MemoryUtil.nmemAlloc(3L * PackedAxisQuadLayout.SIZE_BYTES);
+                    long subCutoutPtr = MemoryUtil.nmemAlloc(SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        // Left quad [x=1..5, y=4..8, z=4(+1=5)]: animated Bucket 0 (single-bucket tile(s) + border)
+                        PackedAxisQuadLayout.write(
+                            axisPtr,
+                            1, 4, 4, 4, 4, 3, false,
+                            PackedAxisQuadLayout.packFlags(false, 0, false, PackedAxisQuadLayout.TINT_NONE),
+                            matAnimB0, 0, secId, 0
+                        );
+                        // Middle-left quad [x=5..8, y=4..8, z=4(+1=5)]: grass Bucket 0 with tintType=1
+                        PackedAxisQuadLayout.write(
+                            axisPtr + PackedAxisQuadLayout.SIZE_BYTES,
+                            5, 4, 4, 3, 4, 3, false,
+                            PackedAxisQuadLayout.packFlags(false, 0, false, PackedAxisQuadLayout.TINT_GRASS),
+                            matGrassB0, 0, secId, 0
+                        );
+                        // Right-adjacent quad [x=8..10, y=4..8, z=4(+1=5)]: legacy atlas green (forces multi-bucket tile at x=8!)
+                        PackedAxisQuadLayout.write(
+                            axisPtr + 2L * PackedAxisQuadLayout.SIZE_BYTES,
+                            8, 4, 4, 2, 4, 3, false,
+                            PackedAxisQuadLayout.packFlags(false, 0, false, PackedAxisQuadLayout.TINT_NONE),
+                            matLegacy, 0, secId, 0
+                        );
+                        pipeline.uploadAxisQuads(secId, axisPtr, 3, false);
+
+                        // Far-right cutout SubVoxelQuad [x=11..15, y=4..8, z=5]: Bucket 2 BC7 with tintType=2 foliage
+                        SubVoxelQuadLayout.write(
+                            subCutoutPtr,
+                            11.0f, 4.0f, 5.0f,
+                            4.0f, 0.0f, 0.0f,
+                            0.0f, 4.0f, 0.0f,
+                            matLeafB2,
+                            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                            PackedAxisQuadLayout.TINT_FOLIAGE,
+                            secId,
+                            SubVoxelQuadLayout.FLAG_CUTOUT
+                        );
+                        pipeline.uploadSubVoxelQuads(secId, subCutoutPtr, 1, true);
+                    } finally {
+                        MemoryUtil.nmemFree(axisPtr);
+                        MemoryUtil.nmemFree(subCutoutPtr);
+                    }
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer tileIndirectCmds = MemoryUtil.memAllocInt(6 * 4);
+                    ByteBuffer rgbaReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Frame 0: currTick = 0, partialTick = 0.0 -> anim frame 0 (red)
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(8.0, 70.0, 14.0, 8.0, 70.0, 14.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 0, 0.0f, 1.0f, 0);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        tileIndirectCmds.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.tileDispatchIndirectBuffer().id(), 0L, tileIndirectCmds);
+                        int b0Tiles = tileIndirectCmds.get(0);
+                        int b2Tiles = tileIndirectCmds.get(2 * 4);
+                        int multiTiles = tileIndirectCmds.get(5 * 4);
+                        assertTrue(b0Tiles > 0, "Expected Pass 6a single-bucket 0 tiles > 0, got " + b0Tiles);
+                        assertTrue(b2Tiles > 0, "Expected Pass 6a single-bucket 2 tiles > 0, got " + b2Tiles);
+                        assertTrue(multiTiles > 0, "Expected Pass 6b multi-bucket/legacy tiles > 0, got " + multiTiles);
+
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, vanillaFbo.id());
+                        rgbaReadback.clear();
+                        GL11C.glReadPixels(0, 0, WIDTH, HEIGHT, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, rgbaReadback);
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, 0);
+
+                        // Sample animated Bucket 0 quad (left, around x=28, y=64): frame 0 = red dominant
+                        int animPx0 = findSamplePixel(rgbaReadback, WIDTH, HEIGHT, 12, 42, 54, 74);
+                        int[] rgbAnim0 = unpackRgb(rgbaReadback, animPx0);
+                        assertTrue(rgbAnim0[0] > 200 && rgbAnim0[2] < 80,
+                            "Expected frame 0 red on anim quad, got " + java.util.Arrays.toString(rgbAnim0));
+
+                        // Sample grass quad with Biome2D layer 0 (0x33, 0xE6, 0x4D -> green dominant)
+                        int grassPx = findSamplePixel(rgbaReadback, WIDTH, HEIGHT, 46, 62, 54, 74);
+                        int[] rgbGrass = unpackRgb(rgbaReadback, grassPx);
+                        assertTrue(rgbGrass[1] > 180 && rgbGrass[0] < 90 && rgbGrass[2] < 110,
+                            "Expected Biome2D grass green tint, got " + java.util.Arrays.toString(rgbGrass));
+
+                        // Sample legacy atlas green quad (0, 255, 0) shaded by +Z dirShade (0.8) & lightmap
+                        int legacyPx = findSamplePixel(rgbaReadback, WIDTH, HEIGHT, 68, 78, 54, 74);
+                        int[] rgbLegacy = unpackRgb(rgbaReadback, legacyPx);
+                        assertTrue(rgbLegacy[1] > 150 && rgbLegacy[0] < 40 && rgbLegacy[2] < 40,
+                            "Expected legacy u_BlockAtlas green fallback, got " + java.util.Arrays.toString(rgbLegacy));
+
+                        // Sample BC7 Bucket 2 cutout foliage quad center (x=13.0 -> pixel x~115) with Biome2D layer 1 (0xE6, 0x99, 0x33 -> warm orange)
+                        // and verify its alpha=0 cutout border (x=11.5 -> pixel x~100) discarded cleanly to sky!
+                        int leafBorderPx = findSamplePixel(rgbaReadback, WIDTH, HEIGHT, 99, 101, 63, 65);
+                        int[] rgbLeafBorder = unpackRgb(rgbaReadback, leafBorderPx);
+                        assertTrue(rgbLeafBorder[2] > 200 && rgbLeafBorder[0] < 90,
+                            "Expected BC7 Bucket 2 cutout border to discard to sky, got " + java.util.Arrays.toString(rgbLeafBorder));
+
+                        int leafPx = findSamplePixel(rgbaReadback, WIDTH, HEIGHT, 112, 118, 58, 70);
+                        int[] rgbLeaf = unpackRgb(rgbaReadback, leafPx);
+                        assertTrue(rgbLeaf[0] > 170 && rgbLeaf[1] > 100 && rgbLeaf[1] < 200 && rgbLeaf[2] < 90,
+                            "Expected Biome2D foliage tint on BC7 Bucket 2 cutout quad, got " + java.util.Arrays.toString(rgbLeaf));
+
+                        // Frame 1: currTick = 5, partialTick = 0.0 -> anim frame 1 (blue) with ZERO texture upload!
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 5, 0.0f, 1.0f, 1);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, vanillaFbo.id());
+                        rgbaReadback.clear();
+                        GL11C.glReadPixels(0, 0, WIDTH, HEIGHT, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, rgbaReadback);
+                        GL30C.glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, 0);
+
+                        int[] rgbAnim1 = unpackRgb(rgbaReadback, animPx0);
+                        assertTrue(rgbAnim1[2] > 200 && rgbAnim1[0] < 80,
+                            "Expected frame 1 blue on anim quad at currTick=5, got " + java.util.Arrays.toString(rgbAnim1));
+                    } finally {
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(tileIndirectCmds);
+                        MemoryUtil.memFree(rgbaReadback);
+                    }
+                }
+
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    private static ByteBuffer makeSolidRgba(int w, int h, int r, int g, int b, int a) {
+        ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
+        for (int i = 0; i < w * h; i++) {
+            buf.put((byte) r).put((byte) g).put((byte) b).put((byte) a);
+        }
+        buf.flip();
+        return buf;
+    }
+
+    private static ByteBuffer makeCutoutBorderRgba(int w, int h, int r, int g, int b) {
+        ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                boolean inside = x >= w / 4 && x < (w * 3) / 4 && y >= h / 4 && y < (h * 3) / 4;
+                buf.put((byte) r).put((byte) g).put((byte) b).put((byte) (inside ? 255 : 0));
+            }
+        }
+        buf.flip();
+        return buf;
+    }
+
+    private static int findSamplePixel(ByteBuffer rgba, int width, int height, int x0, int x1, int y0, int y1) {
+        int cx = Math.min(width - 1, Math.max(0, (x0 + x1) / 2));
+        int cy = Math.min(height - 1, Math.max(0, (y0 + y1) / 2));
+        return (cy * width + cx) * 4;
+    }
+
+    private static int[] unpackRgb(ByteBuffer rgba, int byteOffset) {
+        return new int[]{
+            rgba.get(byteOffset) & 0xFF,
+            rgba.get(byteOffset + 1) & 0xFF,
+            rgba.get(byteOffset + 2) & 0xFF
+        };
     }
 }

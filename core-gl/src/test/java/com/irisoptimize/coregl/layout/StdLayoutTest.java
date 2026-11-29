@@ -106,6 +106,22 @@ class StdLayoutTest {
             assertEquals(0x3F12, PackedAxisQuadLayout.unpackUvOffsetPack(w1));
             assertEquals(0xABCDE, PackedAxisQuadLayout.unpackChunkSectionId(w2));
             assertEquals(0x7E1, PackedAxisQuadLayout.unpackSubFlags(w2));
+
+            // Phase 2D: tintType fits in flags bits 5..6 without disturbing cutout/uvOrient/leaf
+            int tintFlags = PackedAxisQuadLayout.packFlags(
+                true, PackedAxisQuadLayout.UV_ORIENT_FLIP_V | PackedAxisQuadLayout.UV_ORIENT_SWAP_UV, true,
+                PackedAxisQuadLayout.TINT_FOLIAGE
+            );
+            int packedTint = PackedAxisQuadLayout.packPosAndSize(1, 2, 3, 4, 5, 1, false, tintFlags);
+            assertEquals(PackedAxisQuadLayout.TINT_FOLIAGE, PackedAxisQuadLayout.unpackTintType(packedTint));
+            assertEquals(
+                PackedAxisQuadLayout.UV_ORIENT_FLIP_V | PackedAxisQuadLayout.UV_ORIENT_SWAP_UV,
+                PackedAxisQuadLayout.unpackUvOrient(packedTint)
+            );
+            assertEquals(1, MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED);
+            assertEquals(2, MaterialEntryLayout.PBR_FLAG_BC7);
+            assertEquals(4, MaterialEntryLayout.PBR_FLAG_INTERPOLATED_ANIM);
+            assertEquals(0xFFFF, MaterialEntryLayout.BUCKET_LEGACY_ATLAS);
         } finally {
             MemoryUtil.nmemFree(ptr);
         }

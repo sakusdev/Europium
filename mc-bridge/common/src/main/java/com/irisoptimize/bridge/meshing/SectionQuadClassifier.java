@@ -219,7 +219,7 @@ public final class SectionQuadClassifier {
         float maxY = Math.max(Math.max(y0, y1), Math.max(y2, y3));
         float maxZ = Math.max(Math.max(z0, z1), Math.max(z2, z3));
 
-        if (!doubleSided && !emissive && !noShade && tintType == 0) {
+        if (!doubleSided && !emissive && !noShade) {
             int axisResult = tryEmitPackedAxis(
                 x0, y0, z0, u0, v0,
                 x1, y1, z1, u1, v1,
@@ -227,7 +227,7 @@ public final class SectionQuadClassifier {
                 x3, y3, z3, u3, v3,
                 nx, ny, nz,
                 minX, minY, minZ, maxX, maxY, maxZ,
-                materialId, chunkSectionId, cutout, leaf,
+                materialId, chunkSectionId, tintType, cutout, leaf,
                 skyLight, blockLight, hasQuadLight, sink
             );
             if (axisResult == KIND_PACKED_AXIS) {
@@ -279,6 +279,7 @@ public final class SectionQuadClassifier {
         float maxX, float maxY, float maxZ,
         int materialId,
         int chunkSectionId,
+        int tintType,
         boolean cutout,
         boolean leaf,
         int skyLight,
@@ -433,7 +434,7 @@ public final class SectionQuadClassifier {
             return KIND_SKIPPED;
         }
 
-        int flags = PackedAxisQuadLayout.packFlags(cutout, matchedOrient, leaf);
+        int flags = PackedAxisQuadLayout.packFlags(cutout, matchedOrient, leaf, tintType);
         int subFlags = hasQuadLight ? PackedAxisQuadLayout.packQuadLightSubFlags(skyLight, blockLight) : 0;
         int posAndSize = PackedAxisQuadLayout.packPosAndSize(bx, by, bz, w, h, faceDir, false, flags);
         int materialAndUv = PackedAxisQuadLayout.packMaterialAndUv(materialId, 0);

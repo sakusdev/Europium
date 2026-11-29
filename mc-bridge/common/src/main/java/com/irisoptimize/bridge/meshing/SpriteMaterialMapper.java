@@ -1,6 +1,7 @@
 package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.bridge.IrisOptimizeConstants;
+import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +29,7 @@ public final class SpriteMaterialMapper {
     public static final int DEFAULT_TINT_WHITE = MaterialAtlasRegistry.DEFAULT_TINT_WHITE;
 
     private record MaterialKey(
+        String spriteName,
         int uMinBits,
         int vMinBits,
         int uSpanBits,
@@ -36,6 +38,7 @@ public final class SpriteMaterialMapper {
         int tintPacked
     ) {
         static MaterialKey of(
+            String spriteName,
             float uMin,
             float vMin,
             float uSpan,
@@ -44,6 +47,7 @@ public final class SpriteMaterialMapper {
             int tintPacked
         ) {
             return new MaterialKey(
+                spriteName != null ? spriteName : "",
                 Float.floatToRawIntBits(normalizeZero(uMin)),
                 Float.floatToRawIntBits(normalizeZero(vMin)),
                 Float.floatToRawIntBits(normalizeZero(uSpan)),
@@ -72,6 +76,7 @@ public final class SpriteMaterialMapper {
     private final int capacity;
     private final ConcurrentHashMap<MaterialKey, Integer> keyToId = new ConcurrentHashMap<>();
     private final Entry[] entries;
+    private final String[] spriteNames;
     private final AtomicInteger count = new AtomicInteger(0);
     private final AtomicBoolean capacityExhaustedLogged = new AtomicBoolean(false);
     private final Object writeLock = new Object();
@@ -86,6 +91,7 @@ public final class SpriteMaterialMapper {
         }
         this.capacity = capacity;
         this.entries = new Entry[capacity];
+        this.spriteNames = new String[capacity];
     }
 
     /**
@@ -102,7 +108,40 @@ public final class SpriteMaterialMapper {
         float alphaCutoff,
         int tintPacked
     ) {
-        MaterialKey key = MaterialKey.of(uMin, vMin, uSpan, vSpan, alphaCutoff, tintPacked);
+        return getOrRegister(
+            null,
+            uMin,
+            vMin,
+            uSpan,
+            vSpan,
+            alphaCutoff,
+            tintPacked,
+            PackedAxisQuadLayout.TINT_NONE,
+            false
+        );
+    }
+
+    /**
+     * Thread-safely resolves or registers a 16-bit {@code materialID}, recording {@code spriteName}
+     * for render-thread {@code Texture2DArray} extraction (never touching GL on workers) and forcing
+     * {@link #DEFAULT_TINT_WHITE} when {@code biome2dActive} handles grass/foliage tinting so greedy
+     * meshing merges across biome borders.
+     */
+    public int getOrRegister(
+        String spriteName,
+        float uMin,
+        float vMin,
+        float uSpan,
+        float vSpan,
+        float alphaCutoff,
+        int tintPacked,
+        int tintType,
+        boolean biome2dActive
+    ) {
+        boolean useBiome2d = biome2dActive
+            && (tintType == PackedAxisQuadLayout.TINT_GRASS || tintType == PackedAxisQuadLayout.TINT_FOLIAGE);
+        int effectiveTint = useBiome2d ? DEFAULT_TINT_WHITE : tintPacked;
+        MaterialKey key = MaterialKey.of(spriteName, uMin, vMin, uSpan, vSpan, alphaCutoff, effectiveTint);
         Integer existing = keyToId.get(key);
         if (existing != null) {
             return existing;
@@ -121,8 +160,10 @@ public final class SpriteMaterialMapper {
                         capacity
                     );
                 }
-                if (tintPacked != DEFAULT_TINT_WHITE) {
-                    MaterialKey untintedKey = MaterialKey.of(uMin, vMin, uSpan, vSpan, alphaCutoff, DEFAULT_TINT_WHITE);
+                if (effectiveTint != DEFAULT_TINT_WHITE) {
+                    MaterialKey untintedKey = MaterialKey.of(
+                        spriteName, uMin, vMin, uSpan, vSpan, alphaCutoff, DEFAULT_TINT_WHITE
+                    );
                     Integer untintedId = keyToId.get(untintedKey);
                     if (untintedId != null) {
                         return untintedId;
@@ -130,7 +171,8 @@ public final class SpriteMaterialMapper {
                 }
                 return 0;
             }
-            entries[id] = new Entry(id, uMin, vMin, uSpan, vSpan, alphaCutoff, tintPacked);
+            entries[id] = new Entry(id, uMin, vMin, uSpan, vSpan, alphaCutoff, effectiveTint);
+            spriteNames[id] = spriteName;
             count.lazySet(id + 1);
             keyToId.put(key, id);
             return id;
@@ -190,6 +232,13 @@ public final class SpriteMaterialMapper {
         return entries[materialId];
     }
 
+    public String spriteName(int materialId) {
+        if (materialId < 0 || materialId >= count.get()) {
+            throw new IndexOutOfBoundsException("materialId out of range: " + materialId);
+        }
+        return spriteNames[materialId];
+    }
+
     public int count() {
         return count.get();
     }
@@ -204,6 +253,7 @@ public final class SpriteMaterialMapper {
             keyToId.clear();
             for (int i = 0; i < n; i++) {
                 entries[i] = null;
+                spriteNames[i] = null;
             }
         }
     }

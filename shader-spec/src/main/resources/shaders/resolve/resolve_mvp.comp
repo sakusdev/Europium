@@ -3,8 +3,12 @@
 #include "include/common_structs.glsl"
 #include "include/lighting_common.glsl"
 
-// Phase 1 MVP Compute Resolve (SPEC M5 + C5 + §7.2 Pass 6a)
-// Pass-local bindings: 6 SSBOs (0..5 <= 8) and 4 Compute Texture/Image units (0..3 <= 16).
+// Single-Source Compute Visibility Resolve (SPEC §4.2, §4.3, C4, C5, §7.2 Pass 6a/6b)
+// Supports:
+//   - Default: full-screen resolve supporting both array-backed buckets (u_Bucket0..4) and u_BlockAtlas
+//   - #define USE_TILE_LIST: indirect tile-list resolve from TileListBuffer (SSBO binding=6)
+//   - #define SINGLE_BUCKET_ID <0..4>: Pass 6a single-bucket specialization (6 tex/img units <= 16, zero switch)
+// Strict C4 compliance: NO sampler arrays declared anywhere; separate named samplers + switch(bucketID) literals.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -12,6 +16,17 @@ layout(binding = 0) uniform sampler2D u_BlockAtlas;
 layout(binding = 1) uniform usampler2D u_VBuffer;
 layout(binding = 2) uniform sampler2D u_DepthBuffer;
 layout(r11f_g11f_b10f, binding = 3) writeonly uniform image2D u_HdrOut;
+layout(binding = 4) uniform sampler2DArray u_BiomeMap;
+
+#ifdef SINGLE_BUCKET_ID
+layout(binding = 5) uniform sampler2DArray u_SingleBucket;
+#else
+layout(binding = 5) uniform sampler2DArray u_Bucket0;
+layout(binding = 6) uniform sampler2DArray u_Bucket1;
+layout(binding = 7) uniform sampler2DArray u_Bucket2;
+layout(binding = 8) uniform sampler2DArray u_Bucket3;
+layout(binding = 9) uniform sampler2DArray u_Bucket4;
+#endif
 
 layout(std430, binding = 0) readonly buffer SectionTableBuffer {
     SectionInfo b_Sections[];
@@ -37,8 +52,199 @@ layout(std430, binding = 5) readonly buffer MaterialTableBuffer {
     MaterialEntry b_Materials[];
 };
 
+#ifdef USE_TILE_LIST
+layout(std430, binding = 6) readonly buffer TileListBuffer {
+    uint b_TileIds[];
+};
+#endif
+
+// .xy = ring origin XZ, .z = gridBlocksXZ (<= 0 disables Biome2D lookup), .w = unused
+layout(location = 0) uniform vec4 u_BiomeRingParams;
+#ifdef USE_TILE_LIST
+layout(location = 1) uniform uint u_TileListOffset;
+#endif
+
+void getBucketDimensions(uint bucketID, out vec2 texSize, out int levels) {
+#ifdef SINGLE_BUCKET_ID
+    texSize = vec2(textureSize(u_SingleBucket, 0).xy);
+    levels = textureQueryLevels(u_SingleBucket);
+#else
+    switch (bucketID) {
+        case 0u:
+            texSize = vec2(textureSize(u_Bucket0, 0).xy);
+            levels = textureQueryLevels(u_Bucket0);
+            break;
+        case 1u:
+            texSize = vec2(textureSize(u_Bucket1, 0).xy);
+            levels = textureQueryLevels(u_Bucket1);
+            break;
+        case 2u:
+            texSize = vec2(textureSize(u_Bucket2, 0).xy);
+            levels = textureQueryLevels(u_Bucket2);
+            break;
+        case 3u:
+            texSize = vec2(textureSize(u_Bucket3, 0).xy);
+            levels = textureQueryLevels(u_Bucket3);
+            break;
+        default:
+            texSize = vec2(textureSize(u_Bucket4, 0).xy);
+            levels = textureQueryLevels(u_Bucket4);
+            break;
+    }
+#endif
+}
+
+vec4 sampleBucketConstant(uint bucketID, vec2 uv, float layer, float lod) {
+#ifdef SINGLE_BUCKET_ID
+    return textureLod(u_SingleBucket, vec3(uv, layer), lod);
+#else
+    switch (bucketID) {
+        case 0u:
+            return textureLod(u_Bucket0, vec3(uv, layer), lod);
+        case 1u:
+            return textureLod(u_Bucket1, vec3(uv, layer), lod);
+        case 2u:
+            return textureLod(u_Bucket2, vec3(uv, layer), lod);
+        case 3u:
+            return textureLod(u_Bucket3, vec3(uv, layer), lod);
+        default:
+            return textureLod(u_Bucket4, vec3(uv, layer), lod);
+    }
+#endif
+}
+
+vec4 sampleMaterialTexel(
+    bool arrayBacked,
+    uint bucketID,
+    vec2 uv,
+    float layer,
+    float lod
+) {
+    if (arrayBacked) {
+        return sampleBucketConstant(bucketID, uv, layer, lod);
+    }
+    return textureLod(u_BlockAtlas, uv, lod);
+}
+
+vec4 sampleMaterialWithGuard(
+    MaterialEntry mat,
+    vec2 tileUv,
+    vec3 camRelHit,
+    vec3 normal,
+    float uvPerWorld,
+    bool isCutout,
+    bool isPromotedLeaf,
+    float effectiveCutoff,
+    float layer
+) {
+    bool arrayBacked = ((mat.pbrFlags & 1u) != 0u) && (mat.bucketID < 5u);
+    vec2 texSize;
+    int texLevels;
+    vec4 uvRect;
+    if (arrayBacked) {
+        getBucketDimensions(mat.bucketID, texSize, texLevels);
+        uvRect = vec4(0.0, 0.0, 1.0, 1.0);
+    } else {
+        texSize = vec2(textureSize(u_BlockAtlas, 0));
+        texLevels = textureQueryLevels(u_BlockAtlas);
+        uvRect = mat.atlasUvRect;
+    }
+
+    float spriteTexels = max(abs(uvRect.z) * texSize.x, abs(uvRect.w) * texSize.y);
+    float texelsPerMeter = uvPerWorld * spriteTexels;
+    float lod = isCutout
+        ? computeCutoutLod(camRelHit, normal, texelsPerMeter, uvRect, texSize, texLevels)
+        : computeAnalyticAtlasLod(
+            camRelHit,
+            normal,
+            texelsPerMeter,
+            computeSpriteMaxMip(uvRect, texSize, texLevels)
+        );
+
+    vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, lod);
+    vec4 texel = sampleMaterialTexel(arrayBacked, mat.bucketID, sampleUv, layer, lod);
+
+    // Cutout white-dot guard & solidified-leaf opaque fallback (shared across Atlas & TextureArray)
+    if ((isCutout || isPromotedLeaf) && texel.a < effectiveCutoff) {
+        vec4 bestTexel = texel;
+        vec2 rectMin = min(uvRect.xy, uvRect.xy + uvRect.zw);
+        vec2 rectMax = max(uvRect.xy, uvRect.xy + uvRect.zw);
+        vec2 safeTex = max(texSize, vec2(1.0));
+        vec2 halfTexel = min(0.5 * exp2(max(lod, 0.0)) / safeTex, 0.49 * abs(uvRect.zw));
+        vec2 lo = rectMin + halfTexel;
+        vec2 hi = max(rectMax - halfTexel, lo);
+        vec2 stepLod = exp2(max(lod, 0.0)) / safeTex;
+        vec2 offsets[4] = vec2[4](
+            vec2(stepLod.x, 0.0),
+            vec2(-stepLod.x, 0.0),
+            vec2(0.0, stepLod.y),
+            vec2(0.0, -stepLod.y)
+        );
+        for (int k = 0; k < 4; k++) {
+            vec4 cand = sampleMaterialTexel(arrayBacked, mat.bucketID, clamp(sampleUv + offsets[k], lo, hi), layer, lod);
+            if (cand.a > bestTexel.a) {
+                bestTexel = cand;
+            }
+        }
+        if (bestTexel.a < effectiveCutoff) {
+            vec2 uv0 = mapAtlasUvClamped(tileUv, uvRect, texSize, 0.0);
+            vec2 half0 = min(0.5 / safeTex, 0.49 * abs(uvRect.zw));
+            vec2 lo0 = rectMin + half0;
+            vec2 hi0 = max(rectMax - half0, lo0);
+            vec2 step0 = 1.0 / safeTex;
+            vec4 center0 = sampleMaterialTexel(arrayBacked, mat.bucketID, uv0, layer, 0.0);
+            if (center0.a > bestTexel.a) {
+                bestTexel = center0;
+            }
+            vec2 offsets0[4] = vec2[4](
+                vec2(step0.x, 0.0),
+                vec2(-step0.x, 0.0),
+                vec2(0.0, step0.y),
+                vec2(0.0, -step0.y)
+            );
+            for (int k = 0; k < 4; k++) {
+                vec4 cand0 = sampleMaterialTexel(arrayBacked, mat.bucketID, clamp(uv0 + offsets0[k], lo0, hi0), layer, 0.0);
+                if (cand0.a > bestTexel.a) {
+                    bestTexel = cand0;
+                }
+            }
+        }
+        if (isPromotedLeaf && bestTexel.a < effectiveCutoff) {
+            float fallbackMip = min(computeSpriteMaxMip(uvRect, texSize, texLevels), 3.0);
+            vec2 mipUv = mapAtlasUvClamped(tileUv, uvRect, texSize, fallbackMip);
+            vec4 mipTexel = sampleMaterialTexel(arrayBacked, mat.bucketID, mipUv, layer, fallbackMip);
+            if (mipTexel.a > bestTexel.a) {
+                bestTexel = mipTexel;
+            }
+            if (bestTexel.a < effectiveCutoff) {
+                vec2 centerMipUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, fallbackMip);
+                vec4 centerMip = sampleMaterialTexel(arrayBacked, mat.bucketID, centerMipUv, layer, fallbackMip);
+                if (centerMip.a > bestTexel.a) {
+                    bestTexel = centerMip;
+                }
+            }
+            if (bestTexel.a < effectiveCutoff) {
+                vec2 centerBaseUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, 0.0);
+                vec4 centerBase = sampleMaterialTexel(arrayBacked, mat.bucketID, centerBaseUv, layer, 0.0);
+                if (centerBase.a > bestTexel.a) {
+                    bestTexel = centerBase;
+                }
+            }
+        }
+        texel = bestTexel;
+    }
+    return texel;
+}
+
 void main() {
+#ifdef USE_TILE_LIST
+    uint packedTile = b_TileIds[u_TileListOffset + gl_WorkGroupID.x];
+    ivec2 tileOrigin = ivec2(int((packedTile & 0xFFFFu) * 8u), int((packedTile >> 16u) * 8u));
+    ivec2 pixel = tileOrigin + ivec2(gl_LocalInvocationID.xy);
+#else
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+#endif
+
     ivec2 dims = imageSize(u_HdrOut);
     if (pixel.x >= dims.x || pixel.y >= dims.y) {
         return;
@@ -63,9 +269,6 @@ void main() {
     vec4 relH = u_Frame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
     vec3 camRelHit = relH.xyz / relH.w;
 
-    vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));
-    int atlasLevels = textureQueryLevels(u_BlockAtlas);
-
     vec3 normal;
     vec2 tileUv;
     float uvPerWorld;
@@ -74,6 +277,8 @@ void main() {
     bool noShade;
     bool emissive;
     vec2 light01;
+    uint tintType;
+    vec2 worldXZ;
 
     if (layerID == 0u) {
         PackedAxisQuad q = b_AxisQuads[primIdx];
@@ -82,6 +287,7 @@ void main() {
         SectionInfo sec = b_Sections[sectionID];
         vec3 secOriginRel = vec3(sec.origin - u_Frame.camBlock) - u_Frame.camFrac;
         vec3 localHit = camRelHit - secOriginRel;
+        worldXZ = vec2(sec.origin.xz) + localHit.xz;
 
         vec3 origin;
         vec3 axisU;
@@ -94,6 +300,7 @@ void main() {
         tileUv = decodeAxisQuadTileUv(localUV, sizeWH, uvOrient);
         uvPerWorld = 1.0;
         isCutout = ((q.posAndSize >> 24u) & 1u) != 0u;
+        tintType = (q.posAndSize >> 29u) & 3u;
         noShade = false;
         emissive = false;
         light01 = decodeAxisQuadLight(q.sectionAndMeta, sec.lightEntry);
@@ -104,6 +311,7 @@ void main() {
         SectionInfo sec = b_Sections[sectionID];
         vec3 secOriginRel = vec3(sec.origin - u_Frame.camBlock) - u_Frame.camFrac;
         vec3 localHit = camRelHit - secOriginRel;
+        worldXZ = vec2(sec.origin.xz) + localHit.xz;
 
         vec3 p0 = decodeSubVoxelP0(q);
         vec3 e1 = decodeSubVoxelE1(q);
@@ -127,6 +335,7 @@ void main() {
         float rate2 = length(uv2 - uv0) / max(length(e2), 1e-4);
         uvPerWorld = max(max(rate1, rate2), 1e-4);
 
+        tintType = (q.w5 >> 30u) & 3u;
         uint subFlags = (q.w7 >> 20u) & 0xFFFu;
         isCutout = (subFlags & 1u) != 0u;
         emissive = (subFlags & 4u) != 0u;
@@ -143,88 +352,30 @@ void main() {
         normal = -normal;
     }
 
-    float spriteTexels = max(abs(mat.atlasUvRect.z) * atlasSize.x, abs(mat.atlasUvRect.w) * atlasSize.y);
-    float texelsPerMeter = uvPerWorld * spriteTexels;
-    float lod = isCutout
-        ? computeCutoutLod(camRelHit, normal, texelsPerMeter, mat.atlasUvRect, atlasSize, atlasLevels)
-        : computeAnalyticAtlasLod(
-            camRelHit,
-            normal,
-            texelsPerMeter,
-            computeSpriteMaxMip(mat.atlasUvRect, atlasSize, atlasLevels)
-        );
+    // Zero-transfer .mcmeta animation calculation (SPEC §4.2)
+    uint frameCount = max(mat.frameCount, 1u);
+    float frameTime = max(mat.frameTime, 1.0);
+    float animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(frameCount));
+    uint frame0 = uint(floor(animPos)) % frameCount;
+    float layer0 = float(mat.baseLayer + frame0);
 
-    vec2 atlasUv = mapAtlasUvClamped(tileUv, mat.atlasUvRect, atlasSize, lod);
-    vec4 texel = textureLod(u_BlockAtlas, atlasUv, lod);
-
-    // Cutout white-dot guard & solidified-leaf opaque fallback
-    if ((isCutout || isPromotedLeaf) && texel.a < effectiveCutoff) {
-        vec4 bestTexel = texel;
-        vec2 rectMin = min(mat.atlasUvRect.xy, mat.atlasUvRect.xy + mat.atlasUvRect.zw);
-        vec2 rectMax = max(mat.atlasUvRect.xy, mat.atlasUvRect.xy + mat.atlasUvRect.zw);
-        vec2 safeAtlas = max(atlasSize, vec2(1.0));
-        vec2 halfTexel = min(0.5 * exp2(max(lod, 0.0)) / safeAtlas, 0.49 * abs(mat.atlasUvRect.zw));
-        vec2 lo = rectMin + halfTexel;
-        vec2 hi = max(rectMax - halfTexel, lo);
-        vec2 stepLod = exp2(max(lod, 0.0)) / safeAtlas;
-        vec2 offsets[4] = vec2[4](
-            vec2(stepLod.x, 0.0),
-            vec2(-stepLod.x, 0.0),
-            vec2(0.0, stepLod.y),
-            vec2(0.0, -stepLod.y)
+    vec4 texel = sampleMaterialWithGuard(
+        mat, tileUv, camRelHit, normal, uvPerWorld, isCutout, isPromotedLeaf, effectiveCutoff, layer0
+    );
+    if (((mat.pbrFlags & 1u) != 0u) && ((mat.pbrFlags & 4u) != 0u) && (frameCount > 1u)) {
+        uint frame1 = (frame0 + 1u) % frameCount;
+        float layer1 = float(mat.baseLayer + frame1);
+        vec4 texel1 = sampleMaterialWithGuard(
+            mat, tileUv, camRelHit, normal, uvPerWorld, isCutout, isPromotedLeaf, effectiveCutoff, layer1
         );
-        for (int k = 0; k < 4; k++) {
-            vec4 cand = textureLod(u_BlockAtlas, clamp(atlasUv + offsets[k], lo, hi), lod);
-            if (cand.a > bestTexel.a) {
-                bestTexel = cand;
-            }
-        }
-        if (bestTexel.a < effectiveCutoff) {
-            vec2 uv0 = mapAtlasUvClamped(tileUv, mat.atlasUvRect, atlasSize, 0.0);
-            vec2 half0 = min(0.5 / safeAtlas, 0.49 * abs(mat.atlasUvRect.zw));
-            vec2 lo0 = rectMin + half0;
-            vec2 hi0 = max(rectMax - half0, lo0);
-            vec2 step0 = 1.0 / safeAtlas;
-            vec4 center0 = textureLod(u_BlockAtlas, uv0, 0.0);
-            if (center0.a > bestTexel.a) {
-                bestTexel = center0;
-            }
-            vec2 offsets0[4] = vec2[4](
-                vec2(step0.x, 0.0),
-                vec2(-step0.x, 0.0),
-                vec2(0.0, step0.y),
-                vec2(0.0, -step0.y)
-            );
-            for (int k = 0; k < 4; k++) {
-                vec4 cand0 = textureLod(u_BlockAtlas, clamp(uv0 + offsets0[k], lo0, hi0), 0.0);
-                if (cand0.a > bestTexel.a) {
-                    bestTexel = cand0;
-                }
-            }
-        }
-        if (isPromotedLeaf && bestTexel.a < effectiveCutoff) {
-            float fallbackMip = min(computeSpriteMaxMip(mat.atlasUvRect, atlasSize, atlasLevels), 3.0);
-            vec2 mipUv = mapAtlasUvClamped(tileUv, mat.atlasUvRect, atlasSize, fallbackMip);
-            vec4 mipTexel = textureLod(u_BlockAtlas, mipUv, fallbackMip);
-            if (mipTexel.a > bestTexel.a) {
-                bestTexel = mipTexel;
-            }
-            if (bestTexel.a < effectiveCutoff) {
-                vec2 centerMipUv = mapAtlasUvClamped(vec2(0.5, 0.5), mat.atlasUvRect, atlasSize, fallbackMip);
-                vec4 centerMip = textureLod(u_BlockAtlas, centerMipUv, fallbackMip);
-                if (centerMip.a > bestTexel.a) {
-                    bestTexel = centerMip;
-                }
-            }
-            if (bestTexel.a < effectiveCutoff) {
-                vec2 centerBaseUv = mapAtlasUvClamped(vec2(0.5, 0.5), mat.atlasUvRect, atlasSize, 0.0);
-                vec4 centerBase = textureLod(u_BlockAtlas, centerBaseUv, 0.0);
-                if (centerBase.a > bestTexel.a) {
-                    bestTexel = centerBase;
-                }
-            }
-        }
-        texel = bestTexel;
+        texel = mix(texel, texel1, fract(animPos));
+    }
+
+    vec3 tint = decodeMaterialTint(mat.tintPacked);
+    if (u_BiomeRingParams.z > 0.0 && (tintType == 1u || tintType == 2u)) {
+        vec2 biomeUv = (worldXZ - u_BiomeRingParams.xy) / u_BiomeRingParams.z;
+        vec3 biomeTint = textureLod(u_BiomeMap, vec3(biomeUv, float(tintType - 1u)), 0.0).rgb;
+        tint *= biomeTint;
     }
 
     fp16 dirShade = (noShade || emissive)
@@ -236,7 +387,7 @@ void main() {
         : computeVanillaLightmapColor(fp16(light01.x), fp16(light01.y), skyBrightness);
 
     vec3 finalRgb = clamp(
-        texel.rgb * decodeMaterialTint(mat.tintPacked) * vec3(lightColor) * float(dirShade),
+        texel.rgb * tint * vec3(lightColor) * float(dirShade),
         vec3(0.0),
         vec3(1.0)
     );

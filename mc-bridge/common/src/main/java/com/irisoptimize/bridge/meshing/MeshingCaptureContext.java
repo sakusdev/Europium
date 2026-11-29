@@ -15,6 +15,7 @@ import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.Material;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.parameters.AlphaCutoffParameter;
 import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.system.MemoryUtil;
@@ -90,6 +91,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private int sectionQuadLightCount;
     private boolean active;
     private boolean closed;
+    private boolean biome2dActive = true;
 
     public MeshingCaptureContext(SpriteMaterialMapper materialMapper) {
         this(
@@ -122,6 +124,33 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
     public boolean isActive() {
         return active && !closed;
+    }
+
+    public void setBiome2dActive(boolean biome2dActive) {
+        this.biome2dActive = biome2dActive;
+    }
+
+    public boolean isBiome2dActive() {
+        return biome2dActive;
+    }
+
+    public static int classifyTintType(BlockState state, int rawTintPacked) {
+        if (rawTintPacked == SpriteMaterialMapper.DEFAULT_TINT_WHITE || state == null) {
+            return PackedAxisQuadLayout.TINT_NONE;
+        }
+        if (state.is(Blocks.GRASS_BLOCK)
+            || state.is(Blocks.SHORT_GRASS)
+            || state.is(Blocks.TALL_GRASS)
+            || state.is(Blocks.FERN)
+            || state.is(Blocks.LARGE_FERN)
+            || state.is(Blocks.SUGAR_CANE)
+            || state.is(Blocks.PINK_PETALS)) {
+            return PackedAxisQuadLayout.TINT_GRASS;
+        }
+        if (state.getBlock() instanceof LeavesBlock || state.is(Blocks.VINE)) {
+            return PackedAxisQuadLayout.TINT_FOLIAGE;
+        }
+        return PackedAxisQuadLayout.TINT_NONE;
     }
 
     /**
@@ -158,11 +187,15 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         float vMin;
         float uSpan;
         float vSpan;
+        String spriteName = null;
         if (sprite != null) {
             uMin = sprite.getU0();
             vMin = sprite.getV0();
             uSpan = sprite.getU1() - uMin;
             vSpan = sprite.getV1() - vMin;
+            if (sprite.contents() != null && sprite.contents().name() != null) {
+                spriteName = sprite.contents().name().toString();
+            }
         } else {
             uMin = 0.0f;
             vMin = 0.0f;
@@ -174,8 +207,11 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         float safeVSpan = Math.abs(vSpan) > 1e-7f ? vSpan : 1.0f;
 
         float alphaCutoff = resolveAlphaCutoff(material, cutout);
-        int tintPacked = SpriteMaterialMapper.abgrToArgbTint(vertices[0].color);
-        int materialId = materialMapper.getOrRegister(uMin, vMin, safeUSpan, safeVSpan, alphaCutoff, tintPacked);
+        int rawTintPacked = SpriteMaterialMapper.abgrToArgbTint(vertices[0].color);
+        int tintType = classifyTintType(state, rawTintPacked);
+        int materialId = materialMapper.getOrRegister(
+            spriteName, uMin, vMin, safeUSpan, safeVSpan, alphaCutoff, rawTintPacked, tintType, biome2dActive
+        );
 
         ChunkVertexEncoder.Vertex vtx0 = vertices[0];
         ChunkVertexEncoder.Vertex vtx1 = vertices[1];
@@ -213,7 +249,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             vtx3.x, vtx3.y, vtx3.z, nu3, nv3,
             materialId,
             0, // Patched with render-thread 20-bit chunkSectionID on upload
-            0,
+            tintType,
             cutout,
             false,
             emissive,

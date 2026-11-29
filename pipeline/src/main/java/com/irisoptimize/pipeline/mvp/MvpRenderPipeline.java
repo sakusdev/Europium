@@ -30,6 +30,8 @@ import com.irisoptimize.pipeline.graph.TransientResourceSpec;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
+import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
 import org.lwjgl.opengl.GL15C;
@@ -52,6 +54,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -86,6 +89,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String RES_DRAW_INDIRECT = "draw_indirect";
     public static final String RES_INDIRECT_COUNT = "indirect_count";
     public static final String RES_CURR_HIZ = "curr_hiz";
+    public static final String RES_TILE_LISTS = "tile_lists";
 
     public static final String PASS_2A_CULL = "pass2a_cull";
     public static final String PASS_2A_COMPACT = "pass2a_compact";
@@ -96,6 +100,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String PASS_2B_COMPACT = "pass2b_compact";
     public static final String PASS_3B_CUTOUT = "pass3b_vbuffer_cutout";
     public static final String PASS_END_HIZ = "pass_end_hiz";
+    public static final String PASS_4_TILE_CLASSIFY = "pass4_tile_classify";
     public static final String PASS_6A_RESOLVE = "pass6_visibility_resolve";
     public static final String PASS_9_COMPOSITE = "pass9_composite_to_vanilla";
 
@@ -105,6 +110,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private static final long INDIRECT_COMMAND_BUFFER_BYTES = 80L * 16L;
     private static final long INDIRECT_COUNT_BUFFER_BYTES = 128L * 4L;
     private static final long SPD_COUNTER_BUFFER_BYTES = 16L;
+    private static final long TILE_DISPATCH_INDIRECT_BYTES = 6L * 16L;
     private static final long CMD_OFFSET_OPAQUE_2A = 36L * 16L;
     private static final long CMD_OFFSET_CUTOUT_2A = 52L * 16L;
     private static final long CMD_OFFSET_OPAQUE_2B = 54L * 16L;
@@ -182,6 +188,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final SectionTableManager sectionTable;
     private final MaterialAtlasRegistry materialRegistry;
+    private final TextureArrayBucketManager textureArrayManager;
+    private final BiomeColorMapManager biomeColorMap;
     private final CameraRelativeFrameState frameState = new CameraRelativeFrameState();
 
     private final GlBuffer frameUboBuffer = new GlBuffer();
@@ -198,6 +206,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private GlBuffer indirectCountBuffer = new GlBuffer();
     private GlBuffer spdCounterBuffer = new GlBuffer();
     private GlBuffer sectionVisBitsetBuffer = new GlBuffer();
+    private GlBuffer tileListBuffer = new GlBuffer();
+    private final GlBuffer tileDispatchIndirectBuffer = new GlBuffer();
+    private int tileListCapacityUints;
+    private boolean textureArraysEnabled = true;
 
     private GlTexture2D prevHiZTex;
     private GlTexture2D currHiZTex;
@@ -289,7 +301,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int finalizeIndirectProgram;
     private final int vbufferOpaqueProgram;
     private final int vbufferCutoutProgram;
+    private final int tileClassifyProgram;
     private final int resolveMvpProgram;
+    private final int resolveTileMultiBucketProgram;
+    private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private final int compositeProgram;
 
     private final TransientResourcePool resourcePool = new TransientResourcePool();
@@ -305,6 +320,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
+    private final FloatBuffer clearHdrZeroScratch = MemoryUtil.memAllocFloat(4);
     private final IntBuffer counterReadbackScratch = MemoryUtil.memAllocInt(14);
     private boolean closed;
 
@@ -334,6 +350,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         );
         this.sectionTable.setEvictionListener(this::removeSectionGeometry);
         this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
+        this.textureArrayManager = new TextureArrayBucketManager();
+        this.biomeColorMap = new BiomeColorMapManager();
 
         this.axisQuadCapacity = config.maxAxisQuads();
         this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
@@ -362,6 +380,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.spdCounterBuffer.allocateImmutable(SPD_COUNTER_BUFFER_BYTES, 0);
         this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
         this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+        this.tileDispatchIndirectBuffer.allocateImmutable(TILE_DISPATCH_INDIRECT_BYTES, 0);
+        int initTilesX = Math.max(1, (initialWidth + 7) >>> 3);
+        int initTilesY = Math.max(1, (initialHeight + 7) >>> 3);
+        this.tileListCapacityUints = Math.max(1024, initTilesX * initTilesY * 6);
+        this.tileListBuffer.allocateImmutable((long) this.tileListCapacityUints * 4L, 0);
 
         this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
         this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
@@ -378,6 +401,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
         clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+        clearHdrZeroScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 1.0f);
 
         GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
         ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
@@ -447,6 +471,13 @@ public final class MvpRenderPipeline implements AutoCloseable {
             "shaders/vbuffer/vbuffer_cutout.frag",
             false
         );
+        this.tileClassifyProgram = compileComputeShader(
+            compiler,
+            cache,
+            "shaders/resolve/tile_classify_mvp.comp",
+            false,
+            false
+        );
         this.resolveMvpProgram = compileComputeShader(
             compiler,
             cache,
@@ -454,6 +485,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
             config.enableFp16(),
             false
         );
+        this.resolveTileMultiBucketProgram = compileComputeShader(
+            compiler,
+            cache,
+            "shaders/resolve/resolve_mvp.comp",
+            Map.of("USE_TILE_LIST", "1"),
+            config.enableFp16(),
+            false
+        );
+        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+            this.resolveSingleBucketPrograms[b] = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/resolve/resolve_mvp.comp",
+                Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1"),
+                config.enableFp16(),
+                false
+            );
+        }
         this.compositeProgram = compileGraphicsShader(
             compiler,
             cache,
@@ -518,6 +567,52 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public boolean isStochasticAlphaEnabled() {
         return stochasticAlphaEnabled;
+    }
+
+    public TextureArrayBucketManager textureArrayManager() {
+        return textureArrayManager;
+    }
+
+    public BiomeColorMapManager biomeColorMap() {
+        return biomeColorMap;
+    }
+
+    public void setTextureArraysEnabled(boolean enabled) {
+        this.textureArraysEnabled = enabled;
+    }
+
+    public boolean isTextureArraysEnabled() {
+        return textureArraysEnabled;
+    }
+
+    public void setBc7AllRes(boolean enabled) {
+        textureArrayManager.setBc7AllRes(enabled);
+    }
+
+    public void setBcCompressionEnabled(boolean enabled) {
+        textureArrayManager.setBcCompressionEnabled(enabled);
+    }
+
+    public void resetTextureArraysForReload() {
+        ensureOpen();
+        textureArrayManager.resetForReload();
+        biomeColorMap.clearToWhite();
+    }
+
+    public int tileClassifyProgramId() {
+        return tileClassifyProgram;
+    }
+
+    public int resolveTileMultiBucketProgramId() {
+        return resolveTileMultiBucketProgram;
+    }
+
+    public int resolveSingleBucketProgramId(int bucket) {
+        return resolveSingleBucketPrograms[bucket];
+    }
+
+    public GlBuffer tileDispatchIndirectBuffer() {
+        return tileDispatchIndirectBuffer;
     }
 
     /**
@@ -981,6 +1076,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         } else {
             lastVisibleSectionCount = sectionTable.loadedSectionCount();
         }
+        ensureTileListCapacity(width, height);
 
         if (dirtyAxisQuadSpans.isEmpty()
             && dirtySubVoxelQuadSpans.isEmpty()
@@ -1021,10 +1117,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         profiler.beginFrame();
         stagingRing.beginFrame();
 
-        // Pass 1 (Frame Prologue): FrameUBO + GPU-side clear of Indirect/Count/SpdCounter + dirty SectionTable / MaterialTable / exact-span geometry DMA
+        // Pass 1 (Frame Prologue): FrameUBO + GPU-side clear of Indirect/Count/SpdCounter + dirty SectionTable / MaterialTable / BiomeMap / exact-span geometry DMA
         drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
         indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
         spdCounterBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+        tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+        biomeColorMap.flushDirtyUploads();
 
         long dmaBytes = 0L;
         stagingRing.allocate(FrameUboLayout.SIZE_BYTES, FrameUboLayout.ALIGNMENT, stagingAlloc);
@@ -1306,6 +1404,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 tracker.setCullFace(false);
                 tracker.useProgram(vbufferCutoutProgram);
                 tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+                for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                    tracker.bindTextureUnit(1 + b, textureArrayManager.bucketTextureId(b));
+                }
                 tracker.bindSsboBase(0, sectionTableBuffer.id());
                 tracker.bindSsboBase(1, visibleClusterBuffer.id());
                 tracker.bindSsboBase(2, compactedPrimBuffer.id());
@@ -1457,16 +1558,51 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
     }
 
+    private void executePass4TileClassify(RenderGraphExecutor.PassContext ctx) {
+        if (!shouldUseTileBucketResolve()) {
+            return;
+        }
+        int vbufTex = ctx.resourceHandle(RES_VBUFFER);
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+
+        int tilesX = Math.max(1, (activeWidth + 7) >>> 3);
+        int tilesY = Math.max(1, (activeHeight + 7) >>> 3);
+        int maxTilesPerList = tilesX * tilesY;
+
+        tracker.useProgram(tileClassifyProgram);
+        tracker.bindTextureUnit(0, vbufTex);
+        tracker.bindTextureUnit(1, depthTex);
+        tracker.bindSsboBase(0, visibleClusterBuffer.id());
+        tracker.bindSsboBase(1, clusterMetaBuffer.id());
+        tracker.bindSsboBase(2, axisQuadBuffer.id());
+        tracker.bindSsboBase(3, subVoxelQuadBuffer.id());
+        tracker.bindSsboBase(4, materialTableBuffer.id());
+        tracker.bindSsboBase(5, tileListBuffer.id());
+        tracker.bindSsboBase(6, tileDispatchIndirectBuffer.id());
+        GL41C.glProgramUniform1ui(tileClassifyProgram, 0, maxTilesPerList);
+
+        GL43C.glDispatchCompute(tilesX, tilesY, 1);
+        GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
+    }
+
     private void executePass6aResolve(RenderGraphExecutor.PassContext ctx) {
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
+        float biomeGridParam = biomeColorMap.isEnabled() ? (float) biomeColorMap.gridBlocksXZ() : 0.0f;
 
-        tracker.useProgram(resolveMvpProgram);
+        if (shouldUseTileBucketResolve()) {
+            // Clear HDR target so sky-only 8x8 tiles (skipped by tile classifier) remain clean black.
+            clearHdrZeroScratch.position(0).limit(3);
+            GL45C.glClearTexImage(hdrTex, 0, GL11C.GL_RGB, GL11C.GL_FLOAT, clearHdrZeroScratch);
+            GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        }
+
         tracker.bindTextureUnit(0, activeBlockAtlasTexId);
         tracker.bindTextureUnit(1, vbufTex);
         tracker.bindTextureUnit(2, depthTex);
         tracker.bindImageTexture(3, hdrTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
+        tracker.bindTextureUnit(4, biomeColorMap.textureId());
 
         tracker.bindSsboBase(0, sectionTableBuffer.id());
         tracker.bindSsboBase(1, visibleClusterBuffer.id());
@@ -1475,9 +1611,54 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
         tracker.bindSsboBase(5, materialTableBuffer.id());
 
+        if (shouldUseTileBucketResolve()) {
+            int tilesX = Math.max(1, (activeWidth + 7) >>> 3);
+            int tilesY = Math.max(1, (activeHeight + 7) >>> 3);
+            int maxTilesPerList = tilesX * tilesY;
+
+            tracker.bindSsboBase(6, tileListBuffer.id());
+            GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, tileDispatchIndirectBuffer.id());
+            try {
+                // Pass 6a: single-bucket tile dispatches (6 tex/img units <= 16, zero switch)
+                for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                    if (!textureArrayManager.isBucketActive(b)) {
+                        continue;
+                    }
+                    int prog = resolveSingleBucketPrograms[b];
+                    tracker.useProgram(prog);
+                    tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(b));
+                    GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                    GL41C.glProgramUniform1ui(prog, 1, b * maxTilesPerList);
+                    GL43C.glDispatchComputeIndirect((long) b * 16L);
+                }
+
+                // Pass 6b: multi-bucket / legacy-atlas tile dispatch (10 tex/img units <= 16, C4 constant switch)
+                tracker.useProgram(resolveTileMultiBucketProgram);
+                for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                    tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
+                }
+                GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                GL41C.glProgramUniform1ui(resolveTileMultiBucketProgram, 1, 5 * maxTilesPerList);
+                GL43C.glDispatchComputeIndirect(5L * 16L);
+            } finally {
+                GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
+            }
+            return;
+        }
+
+        tracker.useProgram(resolveMvpProgram);
+        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+            tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
+        }
+        GL41C.glProgramUniform4f(resolveMvpProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+
         int groupsX = (activeWidth + 7) >>> 3;
         int groupsY = (activeHeight + 7) >>> 3;
         GL43C.glDispatchCompute(groupsX, groupsY, 1);
+    }
+
+    private boolean shouldUseTileBucketResolve() {
+        return textureArraysEnabled && textureArrayManager.hasAllocatedLayers();
     }
 
     private void executePass9Composite(RenderGraphExecutor.PassContext ctx) {
@@ -1827,6 +2008,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
     }
 
+    private void ensureTileListCapacity(int width, int height) {
+        int tilesX = Math.max(1, (width + 7) >>> 3);
+        int tilesY = Math.max(1, (height + 7) >>> 3);
+        int requiredUints = tilesX * tilesY * 6;
+        if (requiredUints <= tileListCapacityUints) {
+            return;
+        }
+        int newCap = Math.max(requiredUints, tileListCapacityUints * 2);
+        tileListBuffer.close();
+        tileListBuffer = new GlBuffer();
+        tileListBuffer.allocateImmutable((long) newCap * 4L, 0);
+        tileListCapacityUints = newCap;
+        tracker.invalidateAll();
+    }
+
     private GlBuffer growGpuBuffer(GlBuffer oldBuf, long newBytes, String bufferName) {
         if (newBytes > MAX_SSBO_BYTES) {
             throw new IllegalStateException(
@@ -1970,12 +2166,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 7
             ))
             .addPass(new RenderGraphPass(
-                PASS_6A_RESOLVE,
+                PASS_4_TILE_CLASSIFY,
                 Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
+                Set.of(RES_TILE_LISTS),
+                false,
+                7,
+                2
+            ))
+            .addPass(new RenderGraphPass(
+                PASS_6A_RESOLVE,
+                Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS, RES_TILE_LISTS),
                 Set.of(RES_HDR_COLOR),
                 false,
-                6,
-                4
+                7,
+                10
             ))
             .addPass(new RenderGraphPass(
                 PASS_9_COMPOSITE,
@@ -2075,11 +2279,22 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this::executePassEndHiZ
         );
         graphExecutor.registerPass(
+            PASS_4_TILE_CLASSIFY,
+            List.of(
+                ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.write(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO)
+            ),
+            this::executePass4TileClassify
+        );
+        graphExecutor.registerPass(
             PASS_6A_RESOLVE,
             List.of(
                 ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
                 ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
                 ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO),
                 ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
             ),
             this::executePass6aResolve
@@ -2475,6 +2690,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
         boolean requestFp16,
         boolean requestSubgroup
     ) throws IOException {
+        return compileComputeShader(compiler, cache, compPath, Collections.emptyMap(), requestFp16, requestSubgroup);
+    }
+
+    private static int compileComputeShader(
+        GlShaderCompiler compiler,
+        ProgramBinaryCache cache,
+        String compPath,
+        Map<String, String> defines,
+        boolean requestFp16,
+        boolean requestSubgroup
+    ) throws IOException {
         ClassLoader cl = MvpRenderPipeline.class.getClassLoader();
         String compSrc = readRequiredResource(cl, compPath);
         if (cache != null) {
@@ -2482,12 +2708,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 cache,
                 compPath,
                 compSrc,
-                Collections.emptyMap(),
+                defines,
                 requestFp16,
                 requestSubgroup
             );
         }
-        return compiler.compileCompute(compPath, compSrc, Collections.emptyMap(), requestFp16, requestSubgroup);
+        return compiler.compileCompute(compPath, compSrc, defines, requestFp16, requestSubgroup);
     }
 
     private static String readRequiredResource(ClassLoader cl, String path) throws IOException {
@@ -2517,7 +2743,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
             GL20C.glDeleteProgram(finalizeIndirectProgram);
             GL20C.glDeleteProgram(vbufferOpaqueProgram);
             GL20C.glDeleteProgram(vbufferCutoutProgram);
+            GL20C.glDeleteProgram(tileClassifyProgram);
             GL20C.glDeleteProgram(resolveMvpProgram);
+            GL20C.glDeleteProgram(resolveTileMultiBucketProgram);
+            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                GL20C.glDeleteProgram(resolveSingleBucketPrograms[b]);
+            }
             GL20C.glDeleteProgram(compositeProgram);
 
             if (prevHiZTex != null) {
@@ -2547,7 +2778,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
             indirectCountBuffer.close();
             spdCounterBuffer.close();
             sectionVisBitsetBuffer.close();
+            tileListBuffer.close();
+            tileDispatchIndirectBuffer.close();
 
+            textureArrayManager.close();
+            biomeColorMap.close();
             sectionTable.close();
             materialRegistry.close();
 
@@ -2557,6 +2792,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(sectionVisMirrorPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
+            MemoryUtil.memFree(clearHdrZeroScratch);
             MemoryUtil.memFree(counterReadbackScratch);
         }
     }
