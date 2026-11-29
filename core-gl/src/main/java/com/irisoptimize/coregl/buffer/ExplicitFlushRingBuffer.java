@@ -382,6 +382,10 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
         return sliceMath.remainingBytesInCurrentFrame(align);
     }
 
+    public boolean isFrameActive() {
+        return sliceMath.isFrameActive();
+    }
+
     public int flushCountInCurrentFrame() {
         return sliceMath.flushCountThisFrame();
     }
@@ -406,6 +410,35 @@ public final class ExplicitFlushRingBuffer implements AutoCloseable {
         long ns = accumulatedFenceWaitNs;
         accumulatedFenceWaitNs = 0L;
         return ns;
+    }
+
+    /**
+     * Polls all non-zero GPU fences strictly non-blockingly ({@code timeout = 0L}), deleting any
+     * signaled fences.
+     *
+     * @return {@code true} iff every slot fence is {@code 0L} (signaled or never set).
+     */
+    public boolean areAllFencesSignaled() {
+        if (closed) {
+            return true;
+        }
+        boolean allSignaled = true;
+        for (int i = 0; i < fences.length; i++) {
+            long fence = fences[i];
+            if (fence == 0L) {
+                continue;
+            }
+            int status = GL32C.glClientWaitSync(fence, 0, 0L);
+            if (status == GL32C.GL_ALREADY_SIGNALED
+                || status == GL32C.GL_CONDITION_SATISFIED
+                || status == GL32C.GL_WAIT_FAILED) {
+                GL32C.glDeleteSync(fence);
+                fences[i] = 0L;
+            } else {
+                allSignaled = false;
+            }
+        }
+        return allSignaled;
     }
 
     /**

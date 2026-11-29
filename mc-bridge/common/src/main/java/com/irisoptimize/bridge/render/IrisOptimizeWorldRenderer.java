@@ -33,7 +33,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.StampedLock;
 
 /**
  * Render-thread coordinator bridging Sodium 0.6.13 lifecycle & draw hooks into {@link MvpRenderPipeline}.
@@ -47,9 +47,13 @@ public final class IrisOptimizeWorldRenderer {
     private static final IrisOptimizeWorldRenderer INSTANCE = new IrisOptimizeWorldRenderer();
 
     private static final int BIOME_RING_CHUNKS = BiomeColorMapManager.DEFAULT_GRID_BLOCKS_XZ >>> 4;
+    private static final int BIOME_RING_MASK = BIOME_RING_CHUNKS - 1;
     private static final int BIOME_RING_SLOTS = BIOME_RING_CHUNKS * BIOME_RING_CHUNKS;
+    private static final int BIOME_RING_SLOT_MASK = BIOME_RING_SLOTS - 1;
     private static final int LIGHT_DIRTY_QUEUE_CAP = 8192;
     private static final int LIGHT_DIRTY_QUEUE_MASK = LIGHT_DIRTY_QUEUE_CAP - 1;
+    private static final int LIGHT_DRAIN_MICRO_BATCH = 8;
+    public static final long FRAME_INGEST_BUDGET_NS = 2_500_000L;
     private static final boolean MC_RUNTIME_AVAILABLE = probeMinecraftRuntime();
 
     private static boolean probeMinecraftRuntime() {
@@ -62,7 +66,9 @@ public final class IrisOptimizeWorldRenderer {
     }
 
     private final SpriteMaterialMapper materialMapper = new SpriteMaterialMapper(SpriteMaterialMapper.DEFAULT_CAPACITY);
-    private final ConcurrentHashMap<Long, Integer> preRegisteredSectionIds = new ConcurrentHashMap<>();
+    private final PrimitiveSectionIdMap preRegisteredSectionIds = new PrimitiveSectionIdMap(4096);
+    private final PendingUploadQueue pendingUploadQueue = new PendingUploadQueue(256);
+    private final PendingEntryScratch pendingPollScratch = new PendingEntryScratch();
     private final Map<String, MinecraftTextureAndBiomeBridge.AllocatedSprite> uploadedSprites = new HashMap<>();
 
     // Pre-allocated render-thread matrix & biome scratch buffers (zero per-frame heap allocations)
@@ -73,6 +79,13 @@ public final class IrisOptimizeWorldRenderer {
     private final int[] biomeFoliageScratch = new int[256];
     private final boolean[] biomeRingValid = new boolean[BIOME_RING_SLOTS];
     private final long[] biomeRingKeys = new long[BIOME_RING_SLOTS];
+    private final int[] biomeDirtySlotRing = new int[BIOME_RING_SLOTS];
+    private final boolean[] biomeDirtyQueued = new boolean[BIOME_RING_SLOTS];
+    private final long[] biomeDirtySlotKey = new long[BIOME_RING_SLOTS];
+    private final int[] biomeDirtyFallbackY = new int[BIOME_RING_SLOTS];
+    private int biomeDirtyHead;
+    private int biomeDirtyTail;
+    private int biomeDirtyCount;
     private final int[] spriteUploadScratchBytesBox = new int[2];
     private final GlPixelUnpackState.Snapshot spriteUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private long spriteUploadScratchPtr;
@@ -80,11 +93,12 @@ public final class IrisOptimizeWorldRenderer {
     private final List<GarbageCollectorMXBean> gcBeans = ManagementFactory.getGarbageCollectorMXBeans();
 
     private final long[] lightDirtyRing = new long[LIGHT_DIRTY_QUEUE_CAP];
-    private final long[] lightDrainScratch = new long[LIGHT_DIRTY_QUEUE_CAP];
+    private final long[] lightDrainScratch = new long[LIGHT_DRAIN_MICRO_BATCH];
     private final byte[] lightVoxelScratch = new byte[SectionInfoLayout.PAGE_VOXELS];
     private int lightDirtyHead;
     private int lightDirtyTail;
     private int lightDirtyCount;
+    private long frameIngestUsedNs;
 
     private MvpRenderPipeline pipeline;
     private volatile WorkerStagingPool activeWorkerStaging;
@@ -135,8 +149,7 @@ public final class IrisOptimizeWorldRenderer {
     }
 
     public int getPreRegisteredSectionId(int secX, int secY, int secZ) {
-        Integer id = preRegisteredSectionIds.get(packSectionKey(secX, secY, secZ));
-        return id != null ? id : SectionTableManager.UNLOADED_SECTION_ID;
+        return preRegisteredSectionIds.get(packSectionKey(secX, secY, secZ), SectionTableManager.UNLOADED_SECTION_ID);
     }
 
     public static long packSectionKey(int secX, int secY, int secZ) {
@@ -185,37 +198,56 @@ public final class IrisOptimizeWorldRenderer {
         }
     }
 
-    int lightDirtyQueueSize() {
+    public int lightDirtyQueueSize() {
         synchronized (lightDirtyRing) {
             return lightDirtyCount;
         }
     }
 
-    private void drainLightDirtySections(MvpRenderPipeline active, int camSecX, int camSecY, int camSecZ) {
+    private void drainLightDirtySections(
+        MvpRenderPipeline active,
+        int camSecX,
+        int camSecY,
+        int camSecZ,
+        long budgetNs
+    ) {
+        long remainingNs = budgetNs - frameIngestUsedNs;
+        if (remainingNs <= 0L) {
+            return;
+        }
         long t0 = System.nanoTime();
+        long deadlineNs = t0 + remainingNs;
         try {
-            int count;
-            synchronized (lightDirtyRing) {
-                count = lightDirtyCount;
-                if (count == 0) {
-                    return;
-                }
-                for (int i = 0; i < count; i++) {
-                    lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
-                }
-                lightDirtyHead = 0;
-                lightDirtyTail = 0;
-                lightDirtyCount = 0;
-            }
             if (!MC_RUNTIME_AVAILABLE) {
                 return;
             }
-            Arrays.sort(lightDrainScratch, 0, count);
-            pendingLightSections += getOrCreateMcBridgeHelper().drainLightDirtySections(
-                active, lightDrainScratch, count, lightVoxelScratch, camSecX, camSecY, camSecZ
-            );
+            MinecraftTextureAndBiomeBridge bridge = getOrCreateMcBridgeHelper();
+            while (System.nanoTime() < deadlineNs) {
+                int popCount;
+                synchronized (lightDirtyRing) {
+                    if (lightDirtyCount == 0) {
+                        break;
+                    }
+                    popCount = Math.min(lightDirtyCount, LIGHT_DRAIN_MICRO_BATCH);
+                    for (int i = 0; i < popCount; i++) {
+                        lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
+                    }
+                    lightDirtyHead = (lightDirtyHead + popCount) & LIGHT_DIRTY_QUEUE_MASK;
+                    lightDirtyCount -= popCount;
+                    if (lightDirtyCount == 0) {
+                        lightDirtyHead = 0;
+                        lightDirtyTail = 0;
+                    }
+                }
+                Arrays.sort(lightDrainScratch, 0, popCount);
+                pendingLightSections += bridge.drainLightDirtySections(
+                    active, lightDrainScratch, popCount, lightVoxelScratch, camSecX, camSecY, camSecZ
+                );
+            }
         } finally {
-            pendingLightUpdateNs += System.nanoTime() - t0;
+            long dt = System.nanoTime() - t0;
+            frameIngestUsedNs += dt;
+            pendingLightUpdateNs += dt;
         }
     }
 
@@ -250,18 +282,22 @@ public final class IrisOptimizeWorldRenderer {
             }
             preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
         } finally {
-            pendingSectionUploadNs += System.nanoTime() - t0;
+            long dt = System.nanoTime() - t0;
+            frameIngestUsedNs += dt;
+            pendingSectionUploadNs += dt;
         }
     }
 
     /**
-     * Unloads a chunk section and deactivates its GPU clusters when Sodium removes it.
+     * Unloads a chunk section, cancels any pending deferred payload, and deactivates its GPU clusters
+     * when Sodium removes it.
      */
     public void onSectionRemoved(int secX, int secY, int secZ) {
         long t0 = System.nanoTime();
         boolean trackTime = this.pipeline != null || RendererFallbackHooks.shouldInterceptMeshing();
         try {
             preRegisteredSectionIds.remove(packSectionKey(secX, secY, secZ));
+            pendingUploadQueue.cancel(secX, secY, secZ);
             MvpRenderPipeline active = this.pipeline;
             if (active == null) {
                 return;
@@ -273,14 +309,17 @@ public final class IrisOptimizeWorldRenderer {
             }
         } finally {
             if (trackTime) {
-                pendingSectionUploadNs += System.nanoTime() - t0;
+                long dt = System.nanoTime() - t0;
+                frameIngestUsedNs += dt;
+                pendingSectionUploadNs += dt;
             }
         }
     }
 
     /**
-     * Uploads filtered valid {@link SectionMeshPayload} instances from Sodium's
-     * {@code processChunkBuildResults} on the render thread and deterministically frees them.
+     * Takes ownership of filtered {@link SectionMeshPayload} instances from Sodium's
+     * {@code processChunkBuildResults} into a deduplicated deferred queue, then drains within
+     * the shared {@code 2.5 ms} frame ingestion budget.
      */
     public void uploadSectionPayloads(List<BuilderTaskOutput> filteredResults) {
         if (!RendererFallbackHooks.shouldInterceptMeshing()
@@ -301,7 +340,7 @@ public final class IrisOptimizeWorldRenderer {
                     continue;
                 }
                 IrisOptSectionPayloadHolder holder = (IrisOptSectionPayloadHolder) (Object) buildOutput;
-                SectionMeshPayload payload = holder.irisOpt$getPayload();
+                SectionMeshPayload payload = holder.irisOpt$takePayload();
                 int secX;
                 int secY;
                 int secZ;
@@ -316,6 +355,37 @@ public final class IrisOptimizeWorldRenderer {
                 } else {
                     continue;
                 }
+                pendingUploadQueue.enqueue(secX, secY, secZ, payload);
+            }
+
+            long usedBeforeDrain = System.nanoTime() - t0;
+            frameIngestUsedNs += usedBeforeDrain;
+            pendingSectionUploadNs += usedBeforeDrain;
+
+            drainPendingUploadsWithinBudget(active, FRAME_INGEST_BUDGET_NS, true);
+        } finally {
+            // Drain time already accounted inside drainPendingUploadsWithinBudget
+        }
+    }
+
+    public int drainPendingUploadsWithinBudget(MvpRenderPipeline active, long budgetNs, boolean ensureAtLeastOne) {
+        if (pendingUploadQueue.isEmpty()) {
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        long remainingNs = budgetNs - frameIngestUsedNs;
+        long deadlineNs = t0 + Math.max(0L, remainingNs);
+        int processed = 0;
+        try {
+            while ((processed == 0 && ensureAtLeastOne) || System.nanoTime() < deadlineNs) {
+                if (!pendingUploadQueue.pollNext(pendingPollScratch)) {
+                    break;
+                }
+                int secX = pendingPollScratch.secX;
+                int secY = pendingPollScratch.secY;
+                int secZ = pendingPollScratch.secZ;
+                SectionMeshPayload payload = pendingPollScratch.payload;
+                pendingPollScratch.payload = null;
                 try {
                     applySectionPayload(active, secX, secY, secZ, payload);
                     pendingUploadedSections++;
@@ -328,12 +398,18 @@ public final class IrisOptimizeWorldRenderer {
                         ex.getMessage()
                     );
                 } finally {
-                    holder.irisOpt$clearAndClosePayload();
+                    if (payload != null) {
+                        payload.close();
+                    }
                 }
+                processed++;
             }
         } finally {
-            pendingSectionUploadNs += System.nanoTime() - t0;
+            long dt = System.nanoTime() - t0;
+            frameIngestUsedNs += dt;
+            pendingSectionUploadNs += dt;
         }
+        return processed;
     }
 
     public void applySectionPayload(
@@ -367,7 +443,7 @@ public final class IrisOptimizeWorldRenderer {
 
         active.removeSectionGeometry(sectionId);
         payload.patchSectionId(sectionId);
-        extractChunkBiomeColorsIfNeeded(active, secX, secY, secZ);
+        queueBiomeDirtyColumn(secX, secY, secZ);
         profileRawAxisQuadsSum += payload.rawAxisQuadCount();
         profileGreedyAxisQuadsSum += payload.greedyAxisQuadCount();
 
@@ -603,6 +679,7 @@ public final class IrisOptimizeWorldRenderer {
 
     public void beginTerrainFrame() {
         terrainRenderedThisFrame = false;
+        frameIngestUsedNs = 0L;
     }
 
     public boolean isTerrainRenderedThisFrame() {
@@ -750,6 +827,8 @@ public final class IrisOptimizeWorldRenderer {
         long frameCpuStartNs = System.nanoTime();
         long preFrameSectionUploadNs = pendingSectionUploadNs;
 
+        drainPendingUploadsWithinBudget(active, FRAME_INGEST_BUDGET_NS, pendingUploadedSections == 0);
+
         int prevSynced = syncedMaterialCount;
         int newSynced = materialMapper.syncToRegistry(active.materialRegistry(), prevSynced);
         if (newSynced > prevSynced && active.isTextureArraysEnabled()) {
@@ -761,8 +840,10 @@ public final class IrisOptimizeWorldRenderer {
             active,
             active.frameState().camBlockX() >> 4,
             active.frameState().camBlockY() >> 4,
-            active.frameState().camBlockZ() >> 4
+            active.frameState().camBlockZ() >> 4,
+            FRAME_INGEST_BUDGET_NS
         );
+        drainBiomeDirtyColumns(active, FRAME_INGEST_BUDGET_NS);
         active.renderFrame(vanillaFboId, width, height, blockAtlasTexId);
 
         commitFrameHistory(camX, camY, camZ, currView16);
@@ -814,6 +895,8 @@ public final class IrisOptimizeWorldRenderer {
         pendingUploadedSprites = 0;
         pendingLightUpdateNs = 0L;
         pendingLightSections = 0;
+        frameIngestUsedNs = 0L;
+        frameIngestUsedNs = 0L;
 
         if (profileLogEnabled) {
             recordProfileSample(active, ourCpuNs);
@@ -942,7 +1025,7 @@ public final class IrisOptimizeWorldRenderer {
                 SpriteMaterialMapper.DEFAULT_CAPACITY,
                 2_097_152,
                 2_097_152,
-                65_536,
+                131_072,
                 32L * 1024L * 1024L,
                 null,
                 false
@@ -999,6 +1082,8 @@ public final class IrisOptimizeWorldRenderer {
         pendingUploadedSprites = 0;
         pendingLightUpdateNs = 0L;
         pendingLightSections = 0;
+        frameIngestUsedNs = 0L;
+        frameIngestUsedNs = 0L;
         cachedSpikeThresholdProp = System.getProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
         cachedSpikeThresholdMs = IrisOptimizeBootstrap.getSpikeThresholdMs();
     }
@@ -1127,6 +1212,74 @@ public final class IrisOptimizeWorldRenderer {
         return (MinecraftTextureAndBiomeBridge) mcBridgeHelper;
     }
 
+    private void queueBiomeDirtyColumn(int secX, int secY, int secZ) {
+        if (!MC_RUNTIME_AVAILABLE) {
+            return;
+        }
+        enqueueBiomeDirtyColumnSlot(secX, secY, secZ);
+    }
+
+    public void enqueueBiomeDirtyColumnSlot(int secX, int secY, int secZ) {
+        int slot = ((secZ & BIOME_RING_MASK) * BIOME_RING_CHUNKS) | (secX & BIOME_RING_MASK);
+        long chunkKey = (((long) secX) << 32) | (secZ & 0xFFFFFFFFL);
+        if (biomeRingValid[slot] && biomeRingKeys[slot] == chunkKey) {
+            return;
+        }
+        if (biomeDirtyQueued[slot]) {
+            biomeDirtySlotKey[slot] = chunkKey;
+            biomeDirtyFallbackY[slot] = secY;
+            return;
+        }
+        biomeDirtyQueued[slot] = true;
+        biomeDirtySlotKey[slot] = chunkKey;
+        biomeDirtyFallbackY[slot] = secY;
+        biomeDirtySlotRing[biomeDirtyTail] = slot;
+        biomeDirtyTail = (biomeDirtyTail + 1) & BIOME_RING_SLOT_MASK;
+        biomeDirtyCount++;
+    }
+
+    private void clearBiomeDirtyQueue() {
+        biomeDirtyHead = 0;
+        biomeDirtyTail = 0;
+        biomeDirtyCount = 0;
+        Arrays.fill(biomeDirtyQueued, false);
+        Arrays.fill(biomeDirtySlotKey, 0L);
+        Arrays.fill(biomeDirtyFallbackY, 0);
+    }
+
+    public int biomeDirtyQueueSize() {
+        return biomeDirtyCount;
+    }
+
+    private void drainBiomeDirtyColumns(MvpRenderPipeline active, long budgetNs) {
+        if (!MC_RUNTIME_AVAILABLE || biomeDirtyCount == 0 || active.sectionTable() == null) {
+            return;
+        }
+        long remainingNs = budgetNs - frameIngestUsedNs;
+        if (remainingNs <= 0L) {
+            return;
+        }
+        long t0 = System.nanoTime();
+        long deadlineNs = t0 + remainingNs;
+        try {
+            while (biomeDirtyCount > 0 && System.nanoTime() < deadlineNs) {
+                int slot = biomeDirtySlotRing[biomeDirtyHead];
+                biomeDirtyHead = (biomeDirtyHead + 1) & BIOME_RING_SLOT_MASK;
+                biomeDirtyCount--;
+                biomeDirtyQueued[slot] = false;
+                long chunkKey = biomeDirtySlotKey[slot];
+                int secX = (int) (chunkKey >> 32);
+                int secZ = (int) chunkKey;
+                int secY = biomeDirtyFallbackY[slot];
+                extractChunkBiomeColorsIfNeeded(active, secX, secY, secZ);
+            }
+        } finally {
+            long dt = System.nanoTime() - t0;
+            frameIngestUsedNs += dt;
+            pendingSectionUploadNs += dt;
+        }
+    }
+
     private void extractChunkBiomeColorsIfNeeded(MvpRenderPipeline active, int secX, int secY, int secZ) {
         if (!MC_RUNTIME_AVAILABLE || active.sectionTable() == null) {
             return;
@@ -1171,7 +1324,9 @@ public final class IrisOptimizeWorldRenderer {
     private void destroyPipeline() {
         this.activeWorkerStaging = null;
         this.preRegisteredSectionIds.clear();
+        this.pendingUploadQueue.clearAndCloseAll();
         clearLightDirtyQueue();
+        clearBiomeDirtyQueue();
         this.uploadedSprites.clear();
         Arrays.fill(this.biomeRingValid, false);
         Arrays.fill(this.biomeRingKeys, 0L);
@@ -1192,5 +1347,567 @@ public final class IrisOptimizeWorldRenderer {
         pipelineInitAttempted = false;
         syncedMaterialCount = 0;
         resetFrameTracking();
+    }
+
+    // --- Package-private test hooks & zero-alloc primitive data structures ---
+
+    public void enqueuePendingUploadForTest(int secX, int secY, int secZ, SectionMeshPayload payload) {
+        pendingUploadQueue.enqueue(secX, secY, secZ, payload);
+    }
+
+    public int pendingUploadCount() {
+        return pendingUploadQueue.size();
+    }
+
+    public long pendingUploadBytes() {
+        return pendingUploadQueue.queuedBytes();
+    }
+
+    public void resetFrameIngestBudgetForTest() {
+        frameIngestUsedNs = 0L;
+    }
+
+    public void preRegisterSectionIdForTest(int secX, int secY, int secZ, int sectionId) {
+        preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
+    }
+
+    public void removePreRegisteredSectionIdForTest(int secX, int secY, int secZ) {
+        preRegisteredSectionIds.remove(packSectionKey(secX, secY, secZ));
+    }
+
+    @FunctionalInterface
+    public interface LightSectionTestConsumer {
+        void accept(int secX, int secY, int secZ);
+    }
+
+    public int drainLightDirtyForTest(long budgetNs, LightSectionTestConsumer consumer) {
+        long remainingNs = budgetNs - frameIngestUsedNs;
+        if (remainingNs <= 0L) {
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        long deadlineNs = t0 + remainingNs;
+        int consumed = 0;
+        try {
+            while (System.nanoTime() < deadlineNs) {
+                int popCount;
+                synchronized (lightDirtyRing) {
+                    if (lightDirtyCount == 0) {
+                        break;
+                    }
+                    popCount = Math.min(lightDirtyCount, LIGHT_DRAIN_MICRO_BATCH);
+                    for (int i = 0; i < popCount; i++) {
+                        lightDrainScratch[i] = lightDirtyRing[(lightDirtyHead + i) & LIGHT_DIRTY_QUEUE_MASK];
+                    }
+                    lightDirtyHead = (lightDirtyHead + popCount) & LIGHT_DIRTY_QUEUE_MASK;
+                    lightDirtyCount -= popCount;
+                    if (lightDirtyCount == 0) {
+                        lightDirtyHead = 0;
+                        lightDirtyTail = 0;
+                    }
+                }
+                for (int i = 0; i < popCount; i++) {
+                    long key = lightDrainScratch[i];
+                    consumer.accept(unpackSectionX(key), unpackSectionY(key), unpackSectionZ(key));
+                    consumed++;
+                }
+            }
+        } finally {
+            frameIngestUsedNs += System.nanoTime() - t0;
+        }
+        return consumed;
+    }
+
+    @FunctionalInterface
+    public interface BiomeColumnTestConsumer {
+        void accept(int secX, int secY, int secZ);
+    }
+
+    public int drainBiomeDirtyForTest(long budgetNs, BiomeColumnTestConsumer consumer) {
+        long remainingNs = budgetNs - frameIngestUsedNs;
+        if (remainingNs <= 0L || biomeDirtyCount == 0) {
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        long deadlineNs = t0 + remainingNs;
+        int consumed = 0;
+        try {
+            while (biomeDirtyCount > 0 && System.nanoTime() < deadlineNs) {
+                int slot = biomeDirtySlotRing[biomeDirtyHead];
+                biomeDirtyHead = (biomeDirtyHead + 1) & BIOME_RING_SLOT_MASK;
+                biomeDirtyCount--;
+                biomeDirtyQueued[slot] = false;
+                long chunkKey = biomeDirtySlotKey[slot];
+                consumer.accept((int) (chunkKey >> 32), biomeDirtyFallbackY[slot], (int) chunkKey);
+                consumed++;
+            }
+        } finally {
+            frameIngestUsedNs += System.nanoTime() - t0;
+        }
+        return consumed;
+    }
+
+    /**
+     * Thread-safe, zero-boxing open-address {@code long -> int} map protected by {@link StampedLock}
+     * with optimistic reads for meshing worker lookups.
+     */
+    static final class PrimitiveSectionIdMap {
+        private static final byte EMPTY = 0;
+        private static final byte OCCUPIED = 1;
+        private static final byte TOMBSTONE = 2;
+
+        private final StampedLock lock = new StampedLock();
+        private long[] keys;
+        private int[] values;
+        private byte[] states;
+        private int mask;
+        private int size;
+        private int usedSlots;
+
+        PrimitiveSectionIdMap(int initialCapacity) {
+            int cap = tableSizeFor(initialCapacity);
+            this.keys = new long[cap];
+            this.values = new int[cap];
+            this.states = new byte[cap];
+            this.mask = cap - 1;
+        }
+
+        int get(long key, int defaultValue) {
+            long stamp = lock.tryOptimisticRead();
+            long[] k = this.keys;
+            byte[] st = this.states;
+            int[] v = this.values;
+            int m = this.mask;
+            int res = probeGet(k, st, v, m, key, defaultValue);
+            if (lock.validate(stamp)) {
+                return res;
+            }
+            stamp = lock.readLock();
+            try {
+                return probeGet(this.keys, this.states, this.values, this.mask, key, defaultValue);
+            } finally {
+                lock.unlockRead(stamp);
+            }
+        }
+
+        private static int probeGet(long[] k, byte[] st, int[] v, int m, long key, int defaultValue) {
+            int idx = mix64(key) & m;
+            for (int probe = 0; probe <= m; probe++) {
+                byte state = st[idx];
+                if (state == EMPTY) {
+                    return defaultValue;
+                }
+                if (state == OCCUPIED && k[idx] == key) {
+                    return v[idx];
+                }
+                idx = (idx + 1) & m;
+            }
+            return defaultValue;
+        }
+
+        void put(long key, int value) {
+            long stamp = lock.writeLock();
+            try {
+                if ((usedSlots + 1) * 4 >= keys.length * 3) {
+                    int newCap = (size * 2 < keys.length) ? keys.length : (keys.length << 1);
+                    rehash(newCap);
+                }
+                int idx = mix64(key) & mask;
+                int firstTombstone = -1;
+                while (true) {
+                    byte state = states[idx];
+                    if (state == EMPTY) {
+                        int target = firstTombstone >= 0 ? firstTombstone : idx;
+                        if (states[target] == EMPTY) {
+                            usedSlots++;
+                        }
+                        keys[target] = key;
+                        values[target] = value;
+                        states[target] = OCCUPIED;
+                        size++;
+                        return;
+                    }
+                    if (state == OCCUPIED && keys[idx] == key) {
+                        values[idx] = value;
+                        return;
+                    }
+                    if (state == TOMBSTONE && firstTombstone < 0) {
+                        firstTombstone = idx;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
+
+        void remove(long key) {
+            long stamp = lock.writeLock();
+            try {
+                int idx = mix64(key) & mask;
+                for (int probe = 0; probe <= mask; probe++) {
+                    byte state = states[idx];
+                    if (state == EMPTY) {
+                        return;
+                    }
+                    if (state == OCCUPIED && keys[idx] == key) {
+                        states[idx] = TOMBSTONE;
+                        size--;
+                        return;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
+
+        void clear() {
+            long stamp = lock.writeLock();
+            try {
+                Arrays.fill(states, EMPTY);
+                size = 0;
+                usedSlots = 0;
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
+
+        private void rehash(int newCap) {
+            long[] oldKeys = keys;
+            int[] oldValues = values;
+            byte[] oldStates = states;
+
+            long[] nextKeys = new long[newCap];
+            int[] nextValues = new int[newCap];
+            byte[] nextStates = new byte[newCap];
+            int nextMask = newCap - 1;
+            int nextSize = 0;
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldStates[i] == OCCUPIED) {
+                    long key = oldKeys[i];
+                    int idx = mix64(key) & nextMask;
+                    while (nextStates[idx] == OCCUPIED) {
+                        idx = (idx + 1) & nextMask;
+                    }
+                    nextKeys[idx] = key;
+                    nextValues[idx] = oldValues[i];
+                    nextStates[idx] = OCCUPIED;
+                    nextSize++;
+                }
+            }
+            this.keys = nextKeys;
+            this.values = nextValues;
+            this.states = nextStates;
+            this.mask = nextMask;
+            this.size = nextSize;
+            this.usedSlots = nextSize;
+        }
+
+        private static int mix64(long z) {
+            z = (z ^ (z >>> 33)) * 0xff51afd7ed558ccdL;
+            z = (z ^ (z >>> 33)) * 0xc4ceb9fe1a85ec53L;
+            return (int) (z ^ (z >>> 33));
+        }
+
+        private static int tableSizeFor(int cap) {
+            int n = Math.max(16, cap);
+            int highest = Integer.highestOneBit(n);
+            return n == highest ? n : (highest << 1);
+        }
+    }
+
+    private static final class PendingEntryScratch {
+        int secX;
+        int secY;
+        int secZ;
+        SectionMeshPayload payload;
+    }
+
+    /**
+     * Render-thread-only zero-churn deduplicated FIFO queue of pending {@link SectionMeshPayload}
+     * uploads keyed by packed section coordinates.
+     */
+    private static final class PendingUploadQueue {
+        private static final byte EMPTY = 0;
+        private static final byte OCCUPIED = 1;
+        private static final byte TOMBSTONE = 2;
+
+        private long[] mapKeys;
+        private int[] mapSlots;
+        private byte[] mapStates;
+        private int mapMask;
+        private int mapSize;
+        private int mapUsedSlots;
+
+        private long[] entryKeys;
+        private int[] entrySecX;
+        private int[] entrySecY;
+        private int[] entrySecZ;
+        private SectionMeshPayload[] entryPayloads;
+        private boolean[] entryActive;
+        private int allocatedSlots;
+
+        private int[] freeSlots;
+        private int freeTop;
+
+        private int[] fifoRing;
+        private int fifoHead;
+        private int fifoTail;
+        private int fifoCount;
+
+        private long queuedBytes;
+
+        PendingUploadQueue(int initialCapacity) {
+            int cap = Math.max(16, Integer.highestOneBit(Math.max(16, initialCapacity) - 1) << 1);
+            int mapCap = cap << 1;
+            this.mapKeys = new long[mapCap];
+            this.mapSlots = new int[mapCap];
+            this.mapStates = new byte[mapCap];
+            this.mapMask = mapCap - 1;
+
+            this.entryKeys = new long[cap];
+            this.entrySecX = new int[cap];
+            this.entrySecY = new int[cap];
+            this.entrySecZ = new int[cap];
+            this.entryPayloads = new SectionMeshPayload[cap];
+            this.entryActive = new boolean[cap];
+            this.freeSlots = new int[cap];
+            this.fifoRing = new int[cap];
+        }
+
+        boolean isEmpty() {
+            return mapSize == 0;
+        }
+
+        int size() {
+            return mapSize;
+        }
+
+        long queuedBytes() {
+            return queuedBytes;
+        }
+
+        void enqueue(int secX, int secY, int secZ, SectionMeshPayload payload) {
+            long key = packSectionKey(secX, secY, secZ);
+            int existingSlot = findSlot(key);
+            if (existingSlot >= 0) {
+                SectionMeshPayload prev = entryPayloads[existingSlot];
+                if (prev != null && prev != payload) {
+                    queuedBytes -= prev.hostByteSize();
+                    prev.close();
+                }
+                if (prev != payload && payload != null) {
+                    queuedBytes += payload.hostByteSize();
+                }
+                entrySecX[existingSlot] = secX;
+                entrySecY[existingSlot] = secY;
+                entrySecZ[existingSlot] = secZ;
+                entryPayloads[existingSlot] = payload;
+                return;
+            }
+
+            int slot = allocEntrySlot();
+            entryKeys[slot] = key;
+            entrySecX[slot] = secX;
+            entrySecY[slot] = secY;
+            entrySecZ[slot] = secZ;
+            entryPayloads[slot] = payload;
+            entryActive[slot] = true;
+            if (payload != null) {
+                queuedBytes += payload.hostByteSize();
+            }
+            insertMap(key, slot);
+            pushFifo(slot);
+        }
+
+        void cancel(int secX, int secY, int secZ) {
+            long key = packSectionKey(secX, secY, secZ);
+            int slot = removeMap(key);
+            if (slot < 0) {
+                return;
+            }
+            entryActive[slot] = false;
+            SectionMeshPayload payload = entryPayloads[slot];
+            if (payload != null) {
+                entryPayloads[slot] = null;
+                queuedBytes -= payload.hostByteSize();
+                payload.close();
+            }
+        }
+
+        boolean pollNext(PendingEntryScratch out) {
+            while (fifoCount > 0) {
+                int slot = fifoRing[fifoHead];
+                fifoHead = (fifoHead + 1) & (fifoRing.length - 1);
+                fifoCount--;
+                if (!entryActive[slot]) {
+                    freeSlots[freeTop++] = slot;
+                    continue;
+                }
+                entryActive[slot] = false;
+                removeMap(entryKeys[slot]);
+                out.secX = entrySecX[slot];
+                out.secY = entrySecY[slot];
+                out.secZ = entrySecZ[slot];
+                SectionMeshPayload payload = entryPayloads[slot];
+                entryPayloads[slot] = null;
+                if (payload != null) {
+                    queuedBytes -= payload.hostByteSize();
+                }
+                out.payload = payload;
+                freeSlots[freeTop++] = slot;
+                return true;
+            }
+            return false;
+        }
+
+        void clearAndCloseAll() {
+            for (int i = 0; i < allocatedSlots; i++) {
+                entryActive[i] = false;
+                SectionMeshPayload payload = entryPayloads[i];
+                if (payload != null) {
+                    entryPayloads[i] = null;
+                    payload.close();
+                }
+            }
+            allocatedSlots = 0;
+            freeTop = 0;
+            fifoHead = 0;
+            fifoTail = 0;
+            fifoCount = 0;
+            queuedBytes = 0L;
+            Arrays.fill(mapStates, EMPTY);
+            mapSize = 0;
+            mapUsedSlots = 0;
+        }
+
+        private int allocEntrySlot() {
+            if (freeTop > 0) {
+                return freeSlots[--freeTop];
+            }
+            if (allocatedSlots >= entryKeys.length) {
+                int newCap = entryKeys.length << 1;
+                entryKeys = Arrays.copyOf(entryKeys, newCap);
+                entrySecX = Arrays.copyOf(entrySecX, newCap);
+                entrySecY = Arrays.copyOf(entrySecY, newCap);
+                entrySecZ = Arrays.copyOf(entrySecZ, newCap);
+                entryPayloads = Arrays.copyOf(entryPayloads, newCap);
+                entryActive = Arrays.copyOf(entryActive, newCap);
+                freeSlots = Arrays.copyOf(freeSlots, newCap);
+            }
+            return allocatedSlots++;
+        }
+
+        private void pushFifo(int slot) {
+            if (fifoCount >= fifoRing.length) {
+                int oldCap = fifoRing.length;
+                int newCap = oldCap << 1;
+                int[] next = new int[newCap];
+                for (int i = 0; i < fifoCount; i++) {
+                    next[i] = fifoRing[(fifoHead + i) & (oldCap - 1)];
+                }
+                fifoRing = next;
+                fifoHead = 0;
+                fifoTail = fifoCount;
+            }
+            fifoRing[fifoTail] = slot;
+            fifoTail = (fifoTail + 1) & (fifoRing.length - 1);
+            fifoCount++;
+        }
+
+        private int findSlot(long key) {
+            int idx = PrimitiveSectionIdMap.mix64(key) & mapMask;
+            for (int probe = 0; probe <= mapMask; probe++) {
+                byte st = mapStates[idx];
+                if (st == EMPTY) {
+                    return -1;
+                }
+                if (st == OCCUPIED && mapKeys[idx] == key) {
+                    return mapSlots[idx];
+                }
+                idx = (idx + 1) & mapMask;
+            }
+            return -1;
+        }
+
+        private void insertMap(long key, int slot) {
+            if ((mapUsedSlots + 1) * 4 >= mapKeys.length * 3) {
+                int newCap = (mapSize * 2 < mapKeys.length) ? mapKeys.length : (mapKeys.length << 1);
+                rehashMap(newCap);
+            }
+            int idx = PrimitiveSectionIdMap.mix64(key) & mapMask;
+            int firstTombstone = -1;
+            while (true) {
+                byte st = mapStates[idx];
+                if (st == EMPTY) {
+                    int target = firstTombstone >= 0 ? firstTombstone : idx;
+                    if (mapStates[target] == EMPTY) {
+                        mapUsedSlots++;
+                    }
+                    mapKeys[target] = key;
+                    mapSlots[target] = slot;
+                    mapStates[target] = OCCUPIED;
+                    mapSize++;
+                    return;
+                }
+                if (st == OCCUPIED && mapKeys[idx] == key) {
+                    mapSlots[idx] = slot;
+                    return;
+                }
+                if (st == TOMBSTONE && firstTombstone < 0) {
+                    firstTombstone = idx;
+                }
+                idx = (idx + 1) & mapMask;
+            }
+        }
+
+        private int removeMap(long key) {
+            int idx = PrimitiveSectionIdMap.mix64(key) & mapMask;
+            for (int probe = 0; probe <= mapMask; probe++) {
+                byte st = mapStates[idx];
+                if (st == EMPTY) {
+                    return -1;
+                }
+                if (st == OCCUPIED && mapKeys[idx] == key) {
+                    mapStates[idx] = TOMBSTONE;
+                    mapSize--;
+                    return mapSlots[idx];
+                }
+                idx = (idx + 1) & mapMask;
+            }
+            return -1;
+        }
+
+        private void rehashMap(int newCap) {
+            long[] oldKeys = mapKeys;
+            int[] oldSlots = mapSlots;
+            byte[] oldStates = mapStates;
+
+            long[] nextKeys = new long[newCap];
+            int[] nextSlots = new int[newCap];
+            byte[] nextStates = new byte[newCap];
+            int nextMask = newCap - 1;
+            int nextSize = 0;
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldStates[i] == OCCUPIED) {
+                    long key = oldKeys[i];
+                    int idx = PrimitiveSectionIdMap.mix64(key) & nextMask;
+                    while (nextStates[idx] == OCCUPIED) {
+                        idx = (idx + 1) & nextMask;
+                    }
+                    nextKeys[idx] = key;
+                    nextSlots[idx] = oldSlots[i];
+                    nextStates[idx] = OCCUPIED;
+                    nextSize++;
+                }
+            }
+            this.mapKeys = nextKeys;
+            this.mapSlots = nextSlots;
+            this.mapStates = nextStates;
+            this.mapMask = nextMask;
+            this.mapSize = nextSize;
+            this.mapUsedSlots = nextSize;
+        }
     }
 }

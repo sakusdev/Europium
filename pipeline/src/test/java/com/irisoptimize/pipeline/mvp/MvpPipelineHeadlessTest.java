@@ -20,6 +20,7 @@ import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
 import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
+import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -3625,6 +3626,281 @@ class MvpPipelineHeadlessTest {
                     debugMessenger.highOrMediumCount(),
                     "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages()
                 );
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void removeSectionGeometryPerSectionLinkedListHandlesGrowthReplacementsAndEvictions() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-section-linkedlist-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                // Tiny initial maxSections=4 & maxClusters=4 so both sectionFirstCluster and clusterNextInSection grow
+                MvpRenderPipeline.Config tinyCfg = new MvpRenderPipeline.Config(
+                    4, 64, 64, 64, 4, 64L * 1024L, null, false, 64L * 1024L
+                );
+                try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, tinyCfg)) {
+                    int mat = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:ll", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int uniformLight = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+
+                    // Load 6 sections -> grows SectionTableManager maxSections beyond 4
+                    int[] secIds = new int[6];
+                    for (int s = 0; s < 6; s++) {
+                        secIds[s] = pipeline.sectionTable().loadSection(s, 4, 0, uniformLight);
+                    }
+                    assertTrue(pipeline.sectionTable().maxSections() >= 6);
+
+                    // Each section uploads 200 axis quads (2 clusters of 128 + 72) -> grows clusterCapacity beyond 4
+                    long ptr = MemoryUtil.nmemAlloc(200L * PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        for (int s = 0; s < 6; s++) {
+                            for (int q = 0; q < 200; q++) {
+                                PackedAxisQuadLayout.write(
+                                    ptr + (long) q * PackedAxisQuadLayout.SIZE_BYTES,
+                                    q & 15, 0, 0, 1, 1, 3, false, 0, mat, 0, secIds[s], 0
+                                );
+                            }
+                            pipeline.uploadAxisQuads(secIds[s], ptr, 200, false);
+                        }
+                        assertEquals(1200, pipeline.allocatedAxisQuadCount());
+                        assertEquals(12, pipeline.allocatedClusterCount());
+
+                        // Replace section 2 (remove + re-upload smaller count)
+                        pipeline.removeSectionGeometry(secIds[2]);
+                        assertEquals(1000, pipeline.allocatedAxisQuadCount());
+                        assertEquals(10, pipeline.allocatedClusterCount());
+                        pipeline.uploadAxisQuads(secIds[2], ptr, 50, false);
+                        assertEquals(1050, pipeline.allocatedAxisQuadCount());
+                        assertEquals(11, pipeline.allocatedClusterCount());
+
+                        // Trigger ring-grid wrap collision on section 0: (0 + 128, 4, 0) evicts section 0
+                        int wrappedId = pipeline.sectionTable().loadSection(128, 4, 0, uniformLight);
+                        pipeline.uploadAxisQuads(wrappedId, ptr, 10, false);
+                        assertEquals(1050 - 200 + 10, pipeline.allocatedAxisQuadCount());
+
+                        // Remove all remaining sections -> must reach exact 0 quads & 0 clusters
+                        for (int s = 1; s < 6; s++) {
+                            pipeline.removeSectionGeometry(secIds[s]);
+                        }
+                        pipeline.removeSectionGeometry(wrappedId);
+                        assertEquals(0, pipeline.allocatedAxisQuadCount());
+                        assertEquals(0, pipeline.allocatedClusterCount());
+                    } finally {
+                        MemoryUtil.nmemFree(ptr);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void defragIdleStepEntersCooldownAfterZeroMoveCycleAndResumesOnSectionFree() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-defrag-cooldown-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)) {
+                    int mat = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:defrag_cd", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int uniformLight = SectionInfoLayout.encodeUniformLightEntry(15, 0);
+                    int secSmallHole = pipeline.sectionTable().loadSection(0, 4, 0, uniformLight);
+                    int secLarge = pipeline.sectionTable().loadSection(1, 4, 0, uniformLight);
+                    int secTail = pipeline.sectionTable().loadSection(2, 4, 0, uniformLight);
+
+                    long ptr = MemoryUtil.nmemAlloc(16L * PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        for (int q = 0; q < 16; q++) {
+                            PackedAxisQuadLayout.write(
+                                ptr + (long) q * PackedAxisQuadLayout.SIZE_BYTES,
+                                q & 15, 0, 0, 1, 1, 3, false, 0, mat, 0, secSmallHole, 0
+                            );
+                        }
+                        // [2 quads hole][10 quads][4 quads] -> freeing 2-quad hole leaves a hole too small for 10 or 4!
+                        pipeline.uploadAxisQuads(secSmallHole, ptr, 2, false);
+                        pipeline.uploadAxisQuads(secLarge, ptr, 10, false);
+                        pipeline.uploadAxisQuads(secTail, ptr, 4, false);
+                    } finally {
+                        MemoryUtil.nmemFree(ptr);
+                    }
+
+                    pipeline.removeSectionGeometry(secSmallHole);
+                    assertEquals(2, pipeline.axisQuadFreeSegmentCount());
+                    assertFalse(pipeline.isDefragExhausted());
+
+                    // 1st defragIdleStep scans all active clusters, finds 0 valid relocations, and enters cooldown
+                    int moves = pipeline.defragIdleStep(16);
+                    assertEquals(0, moves);
+                    assertTrue(pipeline.isDefragExhausted(), "defragIdleStep must enter cooldown after full 0-move cycle");
+
+                    // Subsequent idle step skips scanning cleanly while exhausted
+                    assertEquals(0, pipeline.defragIdleStep(16));
+                    assertTrue(pipeline.isDefragExhausted());
+
+                    // Removing secLarge frees a 10-quad range -> resets defragExhausted and allows secTail (4 quads) to compact!
+                    pipeline.removeSectionGeometry(secLarge);
+                    assertFalse(pipeline.isDefragExhausted(), "Freeing a quad range must reset defragExhausted");
+
+                    int resumedMoves = pipeline.defragIdleStep(16);
+                    assertEquals(1, resumedMoves, "secTail must relocate into freed space once cooldown resets");
+                    assertEquals(1, pipeline.axisQuadFreeSegmentCount());
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void deferredStagingRingRetirementClosesNonBlockinglyWhenFencesSignal() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-mvp-retired-staging-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                // Tiny 2KB stagingSlotBytes so uploading 600 quads triggers stagingRing growth & retirement
+                MvpRenderPipeline.Config tinyStagingCfg = new MvpRenderPipeline.Config(
+                    64, 64, 1024, 1024, 64, 2048L, null, false, 64L * 1024L
+                );
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, tinyStagingCfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    int mat = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:retire", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int sec0 = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    long axPtr = MemoryUtil.nmemAlloc(600L * PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        for (int q = 0; q < 600; q++) {
+                            PackedAxisQuadLayout.write(
+                                axPtr + (long) q * PackedAxisQuadLayout.SIZE_BYTES,
+                                q & 15, 0, 0, 1, 1, 3, false, 0, mat, 0, sec0, 0
+                            );
+                        }
+                        // Render Frame 0 so old stagingRing gets a GPU fence on slot 0
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(8.0, 70.0, 16.0, 8.0, 70.0, 16.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 0, 0.0f, 1.0f, 0);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+
+                        // Upload 600 quads -> > 2KB dirty staging -> Frame 1 retires old ring instead of blocking close
+                        pipeline.uploadAxisQuads(sec0, axPtr, 600, false);
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 1, 0.0f, 1.0f, 1);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        assertTrue(pipeline.lastFrameResizes() >= 1);
+
+                        // Wait for GPU to signal old fence, then render Frame 2 -> retiredStagingRings drains to 0
+                        GL11C.glFinish();
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().setLightingAndTiming(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 2, 0.0f, 1.0f, 2);
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        assertEquals(0, pipeline.retiredStagingRingCount());
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
             }
         } finally {
             if (window != 0L) {

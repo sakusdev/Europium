@@ -21,7 +21,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import org.lwjgl.system.MemoryUtil;
 
-import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -94,6 +94,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private final byte[] voxelLightScratch = new byte[SectionInfoLayout.PAGE_VOXELS];
     private byte[] capturedVoxelLight4096;
     private int capturedUniformLightEntry = -1;
+    private final IdentityHashMap<Object, CachedSpriteSlot> spriteCache = new IdentityHashMap<>(256);
+    private CachedSpriteSlot nullSpriteSlot;
+    private long cachedMapperEpoch = -1L;
     private boolean active;
     private boolean closed;
     private boolean biome2dActive = true;
@@ -142,10 +145,18 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int uniformEntry = extractVoxelLight4096(skyLayer, blockLayer, voxelLightScratch);
         if (uniformEntry >= 0) {
             this.capturedUniformLightEntry = uniformEntry;
-            this.capturedVoxelLight4096 = null;
+            if (this.capturedVoxelLight4096 != null) {
+                SectionMeshPayload.returnLightBuffer(this.capturedVoxelLight4096);
+                this.capturedVoxelLight4096 = null;
+            }
         } else {
             this.capturedUniformLightEntry = -1;
-            this.capturedVoxelLight4096 = Arrays.copyOf(voxelLightScratch, SectionInfoLayout.PAGE_VOXELS);
+            byte[] dst = this.capturedVoxelLight4096;
+            if (dst == null) {
+                dst = SectionMeshPayload.borrowLightBuffer();
+                this.capturedVoxelLight4096 = dst;
+            }
+            System.arraycopy(voxelLightScratch, 0, dst, 0, SectionInfoLayout.PAGE_VOXELS);
         }
     }
 
@@ -257,35 +268,16 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             return;
         }
 
-        float uMin;
-        float vMin;
-        float uSpan;
-        float vSpan;
-        String spriteName = null;
-        if (sprite != null) {
-            uMin = sprite.getU0();
-            vMin = sprite.getV0();
-            uSpan = sprite.getU1() - uMin;
-            vSpan = sprite.getV1() - vMin;
-            if (sprite.contents() != null && sprite.contents().name() != null) {
-                spriteName = sprite.contents().name().toString();
-            }
-        } else {
-            uMin = 0.0f;
-            vMin = 0.0f;
-            uSpan = 1.0f;
-            vSpan = 1.0f;
-        }
-
-        float safeUSpan = Math.abs(uSpan) > 1e-7f ? uSpan : 1.0f;
-        float safeVSpan = Math.abs(vSpan) > 1e-7f ? vSpan : 1.0f;
+        CachedSpriteSlot slot = getOrCreateSpriteSlot(sprite);
+        float uMin = slot.uMin;
+        float vMin = slot.vMin;
+        float safeUSpan = slot.safeUSpan;
+        float safeVSpan = slot.safeVSpan;
 
         float alphaCutoff = resolveAlphaCutoff(material, cutout);
         int rawTintPacked = SpriteMaterialMapper.abgrToArgbTint(vertices[0].color);
         int tintType = classifyTintType(state, rawTintPacked);
-        int materialId = materialMapper.getOrRegister(
-            spriteName, uMin, vMin, safeUSpan, safeVSpan, alphaCutoff, rawTintPacked, tintType, biome2dActive
-        );
+        int materialId = resolveCachedMaterial(slot, alphaCutoff, rawTintPacked, tintType);
 
         ChunkVertexEncoder.Vertex vtx0 = vertices[0];
         ChunkVertexEncoder.Vertex vtx1 = vertices[1];
@@ -422,6 +414,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         int secZ = currentSecZ;
         int secLightEntry = capturedUniformLightEntry >= 0 ? capturedUniformLightEntry : computeSectionLightEntry();
         byte[] voxelLight = capturedVoxelLight4096;
+        capturedVoxelLight4096 = null;
 
         if (rawAxisCount == 0 && soCount == 0 && scCount == 0) {
             resetCursors();
@@ -678,7 +671,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         sectionSkySum = 0;
         sectionBlockSum = 0;
         sectionQuadLightCount = 0;
-        capturedVoxelLight4096 = null;
+        if (capturedVoxelLight4096 != null) {
+            SectionMeshPayload.returnLightBuffer(capturedVoxelLight4096);
+            capturedVoxelLight4096 = null;
+        }
         capturedUniformLightEntry = -1;
         subOpaqueCluster.reset();
         subCutoutCluster.reset();
@@ -926,6 +922,162 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
                 maxZ = Math.max(maxZ, qMaxZ);
             }
             count++;
+        }
+    }
+
+    private void syncSpriteCacheEpoch() {
+        long currentEpoch = materialMapper.epoch();
+        if (cachedMapperEpoch != currentEpoch) {
+            spriteCache.clear();
+            nullSpriteSlot = null;
+            cachedMapperEpoch = currentEpoch;
+        }
+    }
+
+    private CachedSpriteSlot getOrCreateSpriteSlot(TextureAtlasSprite sprite) {
+        syncSpriteCacheEpoch();
+        if (sprite == null) {
+            if (nullSpriteSlot == null) {
+                nullSpriteSlot = new CachedSpriteSlot(null, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+            return nullSpriteSlot;
+        }
+        CachedSpriteSlot slot = spriteCache.get(sprite);
+        if (slot == null) {
+            float uMin = sprite.getU0();
+            float vMin = sprite.getV0();
+            float uSpan = sprite.getU1() - uMin;
+            float vSpan = sprite.getV1() - vMin;
+            float safeUSpan = Math.abs(uSpan) > 1e-7f ? uSpan : 1.0f;
+            float safeVSpan = Math.abs(vSpan) > 1e-7f ? vSpan : 1.0f;
+            String spriteName = (sprite.contents() != null && sprite.contents().name() != null)
+                ? sprite.contents().name().toString()
+                : null;
+            slot = new CachedSpriteSlot(spriteName, uMin, vMin, safeUSpan, safeVSpan);
+            spriteCache.put(sprite, slot);
+        }
+        return slot;
+    }
+
+    CachedSpriteSlot getOrCreateSpriteSlotForTest(
+        Object spriteIdentity,
+        Supplier<String> spriteNameOnMiss,
+        float uMin,
+        float vMin,
+        float uSpan,
+        float vSpan
+    ) {
+        syncSpriteCacheEpoch();
+        if (spriteIdentity == null) {
+            if (nullSpriteSlot == null) {
+                nullSpriteSlot = new CachedSpriteSlot(null, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+            return nullSpriteSlot;
+        }
+        CachedSpriteSlot slot = spriteCache.get(spriteIdentity);
+        if (slot == null) {
+            float safeUSpan = Math.abs(uSpan) > 1e-7f ? uSpan : 1.0f;
+            float safeVSpan = Math.abs(vSpan) > 1e-7f ? vSpan : 1.0f;
+            String name = spriteNameOnMiss != null ? spriteNameOnMiss.get() : null;
+            slot = new CachedSpriteSlot(name, uMin, vMin, safeUSpan, safeVSpan);
+            spriteCache.put(spriteIdentity, slot);
+        }
+        return slot;
+    }
+
+    int resolveCachedMaterial(CachedSpriteSlot slot, float alphaCutoff, int rawTintPacked, int tintType) {
+        int alphaBits = Float.floatToRawIntBits(alphaCutoff == 0.0f ? 0.0f : alphaCutoff);
+        int matId = slot.lookup(rawTintPacked, alphaBits, tintType, biome2dActive);
+        if (matId >= 0) {
+            return matId;
+        }
+        matId = materialMapper.getOrRegister(
+            slot.spriteName,
+            slot.uMin,
+            slot.vMin,
+            slot.safeUSpan,
+            slot.safeVSpan,
+            alphaCutoff,
+            rawTintPacked,
+            tintType,
+            biome2dActive
+        );
+        slot.insert(rawTintPacked, alphaBits, tintType, biome2dActive, matId);
+        return matId;
+    }
+
+    int spriteCacheSizeForTest() {
+        return spriteCache.size();
+    }
+
+    static final class CachedSpriteSlot {
+        private static final int INLINE_SLOTS = 4;
+
+        final String spriteName;
+        final float uMin;
+        final float vMin;
+        final float safeUSpan;
+        final float safeVSpan;
+
+        private final int[] rawTints = new int[INLINE_SLOTS];
+        private final int[] alphaCutoffBits = new int[INLINE_SLOTS];
+        private final byte[] tintTypes = new byte[INLINE_SLOTS];
+        private final boolean[] biome2dFlags = new boolean[INLINE_SLOTS];
+        private final int[] materialIds = new int[INLINE_SLOTS];
+        private int count;
+
+        CachedSpriteSlot(String spriteName, float uMin, float vMin, float safeUSpan, float safeVSpan) {
+            this.spriteName = spriteName;
+            this.uMin = uMin;
+            this.vMin = vMin;
+            this.safeUSpan = safeUSpan;
+            this.safeVSpan = safeVSpan;
+        }
+
+        int lookup(int rawTintPacked, int alphaBits, int tintType, boolean biome2dActive) {
+            for (int i = 0; i < count; i++) {
+                if (rawTints[i] == rawTintPacked
+                    && alphaCutoffBits[i] == alphaBits
+                    && tintTypes[i] == (byte) tintType
+                    && biome2dFlags[i] == biome2dActive) {
+                    int matId = materialIds[i];
+                    if (i > 0) {
+                        for (int j = i; j > 0; j--) {
+                            rawTints[j] = rawTints[j - 1];
+                            alphaCutoffBits[j] = alphaCutoffBits[j - 1];
+                            tintTypes[j] = tintTypes[j - 1];
+                            biome2dFlags[j] = biome2dFlags[j - 1];
+                            materialIds[j] = materialIds[j - 1];
+                        }
+                        rawTints[0] = rawTintPacked;
+                        alphaCutoffBits[0] = alphaBits;
+                        tintTypes[0] = (byte) tintType;
+                        biome2dFlags[0] = biome2dActive;
+                        materialIds[0] = matId;
+                    }
+                    return matId;
+                }
+            }
+            return -1;
+        }
+
+        void insert(int rawTintPacked, int alphaBits, int tintType, boolean biome2dActive, int materialId) {
+            int limit = Math.min(count, INLINE_SLOTS - 1);
+            for (int j = limit; j > 0; j--) {
+                rawTints[j] = rawTints[j - 1];
+                alphaCutoffBits[j] = alphaCutoffBits[j - 1];
+                tintTypes[j] = tintTypes[j - 1];
+                biome2dFlags[j] = biome2dFlags[j - 1];
+                materialIds[j] = materialIds[j - 1];
+            }
+            rawTints[0] = rawTintPacked;
+            alphaCutoffBits[0] = alphaBits;
+            tintTypes[0] = (byte) tintType;
+            biome2dFlags[0] = biome2dActive;
+            materialIds[0] = materialId;
+            if (count < INLINE_SLOTS) {
+                count++;
+            }
         }
     }
 }

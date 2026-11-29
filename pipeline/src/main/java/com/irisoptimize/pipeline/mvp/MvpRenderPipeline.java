@@ -56,6 +56,7 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -234,6 +235,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final VanillaGlStateGuard stateGuard = new VanillaGlStateGuard();
     private final GlVertexArray emptyVao = new GlVertexArray();
     private ExplicitFlushRingBuffer stagingRing;
+    private final List<ExplicitFlushRingBuffer> retiredStagingRings = new ArrayList<>();
     private StagingDmaTransfer dmaTransfer;
     private final WorkerStagingPool workerStagingPool;
     private final ExplicitFlushRingBuffer.Allocation stagingAlloc = new ExplicitFlushRingBuffer.Allocation();
@@ -303,6 +305,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private boolean[] clusterCutoutFlags;
     private boolean[] clusterLeafCutoutFlags;
     private boolean[] clusterActiveFlags;
+    private int[] sectionFirstCluster;
+    private int[] clusterNextInSection;
     private int clusterHighWaterMark;
 
     private ResizeListener resizeListener;
@@ -322,6 +326,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int defragScanCursor;
     private long defragMoveCount;
     private int lastIdleDefragMoves;
+    private boolean defragExhausted;
+    private int defragScannedSinceMove;
 
     private boolean useSectionVisMask;
     private boolean sectionVisDirty;
@@ -507,6 +513,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.clusterCutoutFlags = new boolean[clusterCapacity];
             this.clusterLeafCutoutFlags = new boolean[clusterCapacity];
             this.clusterActiveFlags = new boolean[clusterCapacity];
+            this.sectionFirstCluster = new int[sectionTable.maxSections() + 1];
+            Arrays.fill(this.sectionFirstCluster, -1);
+            this.clusterNextInSection = new int[clusterCapacity];
+            Arrays.fill(this.clusterNextInSection, -1);
 
             clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
@@ -1058,7 +1068,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public int defragIdleStep(int maxMoves) {
         ensureOpen();
         lastIdleDefragMoves = 0;
-        if (maxMoves <= 0 || clusterHighWaterMark <= 0) {
+        if (defragExhausted || maxMoves <= 0 || clusterHighWaterMark <= 0) {
             return 0;
         }
         if (!axisQuadAllocator.hasHoles() && !subVoxelQuadAllocator.hasHoles()) {
@@ -1076,57 +1086,69 @@ public final class MvpRenderPipeline implements AutoCloseable {
             int clusterIdx = defragScanCursor;
             defragScanCursor = (clusterIdx + 1) % scanLimit;
             scanned++;
+            defragScannedSinceMove++;
 
-            if (!clusterActiveFlags[clusterIdx]) {
-                continue;
-            }
-            int layerKind = clusterLayerKinds[clusterIdx];
-            RangeFreeListAllocator allocator = layerKind == LAYER_1A_AXIS ? axisQuadAllocator : subVoxelQuadAllocator;
-            if (!allocator.hasHoles()) {
-                continue;
-            }
-            int oldOff = clusterPrimOffsets[clusterIdx];
-            int count = clusterPrimCounts[clusterIdx];
-            if (count <= 0) {
-                continue;
-            }
-            int newOff = allocator.tryRelocateNonOverlapping(oldOff, count);
-            if (newOff == RangeFreeListAllocator.INVALID_OFFSET) {
-                continue;
+            if (clusterActiveFlags[clusterIdx]) {
+                int layerKind = clusterLayerKinds[clusterIdx];
+                RangeFreeListAllocator allocator = layerKind == LAYER_1A_AXIS ? axisQuadAllocator : subVoxelQuadAllocator;
+                if (allocator.hasHoles()) {
+                    int oldOff = clusterPrimOffsets[clusterIdx];
+                    int count = clusterPrimCounts[clusterIdx];
+                    if (count > 0) {
+                        int newOff = allocator.tryRelocateNonOverlapping(oldOff, count);
+                        if (newOff != RangeFreeListAllocator.INVALID_OFFSET) {
+                            GlBuffer gpuBuf = layerKind == LAYER_1A_AXIS ? axisQuadBuffer : subVoxelQuadBuffer;
+                            long stride = layerKind == LAYER_1A_AXIS ? PackedAxisQuadLayout.SIZE_BYTES : SubVoxelQuadLayout.SIZE_BYTES;
+                            long oldByteOff = (long) oldOff * stride;
+                            long newByteOff = (long) newOff * stride;
+                            long byteLen = (long) count * stride;
+                            GL45C.glCopyNamedBufferSubData(gpuBuf.id(), gpuBuf.id(), oldByteOff, newByteOff, byteLen);
+
+                            clusterPrimOffsets[clusterIdx] = newOff;
+                            MemoryUtil.memPutInt(
+                                clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES + ClusterMetaLayout.OFFSET_PRIMITIVE_OFFSET,
+                                newOff
+                            );
+                            dirtyClusterSpans.addSpan(clusterIdx, clusterIdx + 1);
+                            moves++;
+                            defragMoveCount++;
+                            defragScannedSinceMove = 0;
+                            continue;
+                        }
+                    }
+                }
             }
 
-            GlBuffer gpuBuf = layerKind == LAYER_1A_AXIS ? axisQuadBuffer : subVoxelQuadBuffer;
-            long stride = layerKind == LAYER_1A_AXIS ? PackedAxisQuadLayout.SIZE_BYTES : SubVoxelQuadLayout.SIZE_BYTES;
-            long oldByteOff = (long) oldOff * stride;
-            long newByteOff = (long) newOff * stride;
-            long byteLen = (long) count * stride;
-            GL45C.glCopyNamedBufferSubData(gpuBuf.id(), gpuBuf.id(), oldByteOff, newByteOff, byteLen);
-
-            clusterPrimOffsets[clusterIdx] = newOff;
-            MemoryUtil.memPutInt(
-                clusterMetaMirrorPtr + (long) clusterIdx * ClusterMetaLayout.SIZE_BYTES + ClusterMetaLayout.OFFSET_PRIMITIVE_OFFSET,
-                newOff
-            );
-            dirtyClusterSpans.addSpan(clusterIdx, clusterIdx + 1);
-            moves++;
-            defragMoveCount++;
+            if (defragScannedSinceMove >= clusterHighWaterMark) {
+                defragExhausted = true;
+                break;
+            }
         }
 
         if (moves > 0) {
             GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+        } else if (defragScannedSinceMove >= clusterHighWaterMark) {
+            defragExhausted = true;
         }
         lastIdleDefragMoves = moves;
         return moves;
     }
 
     /**
-     * Deactivates all uploaded clusters belonging to {@code sectionId}, reclaims their GPU
-     * geometry & cluster slots, and marks only those cluster slots dirty for DMA.
+     * Deactivates all uploaded clusters belonging to {@code sectionId} in O(k) via the per-section
+     * cluster list, reclaims their GPU geometry & cluster slots, and marks only those cluster slots dirty for DMA.
      */
     public void removeSectionGeometry(int sectionId) {
         ensureOpen();
-        for (int i = 0; i < clusterHighWaterMark; i++) {
-            if (clusterActiveFlags[i] && clusterSectionIds[i] == sectionId) {
+        if (sectionId <= SectionTableManager.UNLOADED_SECTION_ID) {
+            return;
+        }
+        ensureSectionClusterHeadCapacity(sectionId);
+        boolean freedQuadRange = false;
+        for (int i = sectionFirstCluster[sectionId]; i >= 0; ) {
+            int next = clusterNextInSection[i];
+            clusterNextInSection[i] = -1;
+            if (clusterActiveFlags[i]) {
                 clusterActiveFlags[i] = false;
                 int primOffset = clusterPrimOffsets[i];
                 int primCount = clusterPrimCounts[i];
@@ -1151,6 +1173,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                         opaqueSubVoxelCount -= primCount;
                     }
                 }
+                if (primCount > 0) {
+                    freedQuadRange = true;
+                }
                 MemoryUtil.memPutInt(
                     clusterMetaMirrorPtr + (long) i * ClusterMetaLayout.SIZE_BYTES + ClusterMetaLayout.OFFSET_LAYER_AND_FLAGS,
                     0
@@ -1158,6 +1183,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 dirtyClusterSpans.addSpan(i, i + 1);
                 clusterSlotAllocator.free(i);
             }
+            i = next;
+        }
+        sectionFirstCluster[sectionId] = -1;
+        if (freedQuadRange) {
+            defragExhausted = false;
+            defragScannedSinceMove = 0;
         }
         while (clusterHighWaterMark > 0 && !clusterActiveFlags[clusterHighWaterMark - 1]) {
             clusterHighWaterMark--;
@@ -1231,12 +1262,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (gpuCounterReadbackEnabled) {
             pollCounterReadbackRing();
         }
+        reclaimRetiredStagingRings();
 
         profiler.beginFrame();
         int subUploadDefragHandle = profiler.beginPass(SUB_UPLOAD_DEFRAG);
         boolean subUploadDefragEnded = false;
         try {
-            if (dirtyAxisQuadSpans.isEmpty()
+            if (!defragExhausted
+                && dirtyAxisQuadSpans.isEmpty()
                 && dirtySubVoxelQuadSpans.isEmpty()
                 && dirtyClusterSpans.isEmpty()
                 && workerCopyCount == 0
@@ -2080,6 +2113,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             | (validFaceDir ? ClusterMetaLayout.FLAG_HAS_FACE_DIR : 0)
             | (leafCutout ? ClusterMetaLayout.FLAG_LEAF_CUTOUT : 0);
 
+        ensureSectionClusterHeadCapacity(sectionId);
         int remaining = quadCount;
         int cursor = baseQuadOffset;
         while (remaining > 0) {
@@ -2191,6 +2225,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clusterCutoutFlags[clusterIdx] = cutout;
             clusterLeafCutoutFlags[clusterIdx] = leafCutout;
             clusterActiveFlags[clusterIdx] = true;
+            clusterNextInSection[clusterIdx] = sectionFirstCluster[sectionId];
+            sectionFirstCluster[sectionId] = clusterIdx;
 
             if (layerKind == LAYER_1A_AXIS) {
                 if (cutout) {
@@ -2317,6 +2353,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         disoccludedCandidatesBuffer = growGpuBuffer(disoccludedCandidatesBuffer, newVisBytes, "disoccludedCandidatesBuffer");
         workQueueBuffer = growGpuBuffer(workQueueBuffer, newVisBytes, "workQueueBuffer");
 
+        int oldCap = clusterCapacity;
         clusterSectionIds = Arrays.copyOf(clusterSectionIds, newCap);
         clusterLayerKinds = Arrays.copyOf(clusterLayerKinds, newCap);
         clusterPrimOffsets = Arrays.copyOf(clusterPrimOffsets, newCap);
@@ -2324,9 +2361,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
         clusterCutoutFlags = Arrays.copyOf(clusterCutoutFlags, newCap);
         clusterLeafCutoutFlags = Arrays.copyOf(clusterLeafCutoutFlags, newCap);
         clusterActiveFlags = Arrays.copyOf(clusterActiveFlags, newCap);
+        int[] nextInSection = Arrays.copyOf(clusterNextInSection, newCap);
+        Arrays.fill(nextInSection, oldCap, newCap, -1);
+        clusterNextInSection = nextInSection;
 
         clusterSlotAllocator.growCapacity(newCap);
         clusterCapacity = newCap;
+    }
+
+    private void ensureSectionClusterHeadCapacity(int sectionId) {
+        int requiredLen = Math.max(sectionTable.maxSections() + 1, sectionId + 1);
+        if (requiredLen <= sectionFirstCluster.length) {
+            return;
+        }
+        int oldLen = sectionFirstCluster.length;
+        int[] next = Arrays.copyOf(sectionFirstCluster, requiredLen);
+        Arrays.fill(next, oldLen, requiredLen, -1);
+        sectionFirstCluster = next;
     }
 
     private void ensureCompactedBucketCapacity(int requiredBucketPrims) {
@@ -2372,12 +2423,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long oldSlotBytes = stagingRing.slotCapacityBytes();
         if (required > oldSlotBytes) {
             long newSlotBytes = Math.max(required, oldSlotBytes * 2L);
-            stagingRing.close();
+            ExplicitFlushRingBuffer oldRing = stagingRing;
+            if (oldRing.isFrameActive()) {
+                oldRing.endFrame();
+            }
+            retiredStagingRings.add(oldRing);
             stagingRing = new ExplicitFlushRingBuffer(newSlotBytes);
             dmaTransfer = new StagingDmaTransfer(stagingRing);
             bufferResizeCount++;
             if (resizeListener != null) {
                 resizeListener.onBufferResized("stagingRing", oldSlotBytes, newSlotBytes);
+            }
+        }
+    }
+
+    private void reclaimRetiredStagingRings() {
+        for (int i = retiredStagingRings.size() - 1; i >= 0; i--) {
+            ExplicitFlushRingBuffer retired = retiredStagingRings.get(i);
+            if (retired.areAllFencesSignaled()) {
+                retiredStagingRings.remove(i);
+                retired.close();
             }
         }
     }
@@ -2972,6 +3037,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return lastIdleDefragMoves;
     }
 
+    public boolean isDefragExhausted() {
+        return defragExhausted;
+    }
+
+    public int retiredStagingRingCount() {
+        return retiredStagingRings.size();
+    }
+
     public int axisQuadFreeSegmentCount() {
         return axisQuadAllocator.freeSegmentCount();
     }
@@ -3346,6 +3419,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             profiler.close();
             emptyVao.close();
             stagingRing.close();
+            for (int i = retiredStagingRings.size() - 1; i >= 0; i--) {
+                retiredStagingRings.get(i).close();
+            }
+            retiredStagingRings.clear();
             workerStagingPool.close();
 
             frameUboBuffer.close();

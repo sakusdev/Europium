@@ -3,6 +3,7 @@ package com.irisoptimize.bridge.meshing;
 import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
+import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import org.junit.jupiter.api.Assumptions;
@@ -395,6 +396,197 @@ class MeshingCaptureLifecycleTest {
         assertNotEquals(k1, k3);
         assertEquals(SectionTableManager.UNLOADED_SECTION_ID,
             IrisOptimizeWorldRenderer.getInstance().getPreRegisteredSectionId(999_999, 12, -999_999));
+    }
+
+    @Test
+    void lightBufferPoolReturnsAndReuses4096ByteArraysIdempotentlyOnPayloadClose() {
+        byte[] pooled1 = SectionMeshPayload.borrowLightBuffer();
+        assertEquals(SectionInfoLayout.PAGE_VOXELS, pooled1.length);
+
+        SectionMeshPayload payload = new SectionMeshPayload(
+            1, 2, 3,
+            0L, 0, null,
+            0L, 0, null,
+            0L, 0, null,
+            0L, 0, null,
+            0L, 0,
+            SectionInfoLayout.encodeUniformLightEntry(15, 0),
+            pooled1,
+            0, 0, 0, null, null
+        );
+        int sizeBeforeClose = SectionMeshPayload.lightBufferPoolSize();
+        payload.close();
+        assertNull(payload.voxelLight4096(), "close() must clear voxelLight4096 reference");
+        assertTrue(SectionMeshPayload.lightBufferPoolSize() >= sizeBeforeClose);
+
+        // Idempotent second close must NOT double-return the same array
+        int sizeAfterFirstClose = SectionMeshPayload.lightBufferPoolSize();
+        payload.close();
+        assertEquals(sizeAfterFirstClose, SectionMeshPayload.lightBufferPoolSize());
+
+        byte[] reborrowed = SectionMeshPayload.borrowLightBuffer();
+        assertEquals(SectionInfoLayout.PAGE_VOXELS, reborrowed.length);
+        SectionMeshPayload.returnLightBuffer(reborrowed);
+    }
+
+    @Test
+    void deferredBudgetedPayloadQueueDeduplicatesCancelsAndCleansUpWithoutLeaks() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+
+            window = GLFW.glfwCreateWindow(64, 64, "iris-bridge-deferred-queue-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+            int matId = mapper.getOrRegister(0.0f, 0.0f, 0.5f, 0.5f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+            IrisOptimizeWorldRenderer renderer = IrisOptimizeWorldRenderer.getInstance();
+            renderer.onLevelUnload();
+
+            try (
+                MvpRenderPipeline pipeline = new MvpRenderPipeline(64, 64);
+                MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)
+            ) {
+                SectionMeshPayload p1Old = runSingleSectionTask(ctx, 1, 4, 1, matId);
+                SectionMeshPayload p1New = runSingleSectionTask(ctx, 1, 4, 1, matId);
+                SectionMeshPayload p2 = runSingleSectionTask(ctx, 2, 4, 1, matId);
+                SectionMeshPayload p3 = runSingleSectionTask(ctx, 3, 4, 1, matId);
+
+                renderer.enqueuePendingUploadForTest(1, 4, 1, p1Old);
+                assertEquals(1, renderer.pendingUploadCount());
+                assertTrue(renderer.pendingUploadBytes() > 0L);
+
+                // Same-section update supersedes and immediately closes older un-applied payload
+                renderer.enqueuePendingUploadForTest(1, 4, 1, p1New);
+                assertTrue(p1Old.isClosed(), "Superseded payload must be closed immediately");
+                assertFalse(p1New.isClosed());
+                assertEquals(1, renderer.pendingUploadCount());
+
+                renderer.enqueuePendingUploadForTest(2, 4, 1, p2);
+                renderer.enqueuePendingUploadForTest(3, 4, 1, p3);
+                assertEquals(3, renderer.pendingUploadCount());
+
+                // Section removal cancels & closes pending payload immediately
+                renderer.onSectionRemoved(2, 4, 1);
+                assertTrue(p2.isClosed(), "Cancelled payload must be closed on onSectionRemoved");
+                assertEquals(2, renderer.pendingUploadCount());
+
+                // With 0ns budget + ensureAtLeastOne=true, processes exactly 1 payload (forward progress), leaves 1 queued
+                renderer.resetFrameIngestBudgetForTest();
+                int processed = renderer.drainPendingUploadsWithinBudget(pipeline, 0L, true);
+                assertEquals(1, processed);
+                assertTrue(p1New.isClosed(), "Applied payload must be closed after upload");
+                assertEquals(1, renderer.pendingUploadCount());
+                assertFalse(p3.isClosed());
+
+                // Subsequent budget drain finishes remaining payload
+                renderer.resetFrameIngestBudgetForTest();
+                int processed2 = renderer.drainPendingUploadsWithinBudget(pipeline, 10_000_000L, true);
+                assertEquals(1, processed2);
+                assertTrue(p3.isClosed());
+                assertEquals(0, renderer.pendingUploadCount());
+                assertEquals(0L, renderer.pendingUploadBytes());
+
+                // onLevelUnload closes any still-queued payloads with zero leaks
+                SectionMeshPayload p4 = runSingleSectionTask(ctx, 4, 4, 1, matId);
+                renderer.enqueuePendingUploadForTest(4, 4, 1, p4);
+                assertEquals(1, renderer.pendingUploadCount());
+                renderer.onLevelUnload();
+                assertTrue(p4.isClosed(), "onLevelUnload must close all queued payloads");
+                assertEquals(0, renderer.pendingUploadCount());
+                assertEquals(0L, renderer.pendingUploadBytes());
+            } finally {
+                renderer.onLevelUnload();
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void primitiveSectionIdMapAndBudgetedLightBiomeQueuesPreserveUnreadEntries() {
+        IrisOptimizeWorldRenderer renderer = IrisOptimizeWorldRenderer.getInstance();
+        renderer.onLevelUnload();
+        try {
+            // PrimitiveSectionIdMap zero-boxing put/get/remove roundtrip
+            renderer.preRegisterSectionIdForTest(-10, 4, 22, 42);
+            renderer.preRegisterSectionIdForTest(11, -3, -99, 77);
+            assertEquals(42, renderer.getPreRegisteredSectionId(-10, 4, 22));
+            assertEquals(77, renderer.getPreRegisteredSectionId(11, -3, -99));
+            renderer.removePreRegisteredSectionIdForTest(-10, 4, 22);
+            assertEquals(SectionTableManager.UNLOADED_SECTION_ID, renderer.getPreRegisteredSectionId(-10, 4, 22));
+
+            // Budgeted lightDirtyRing stops on deadline without losing unread sections
+            for (int i = 0; i < 24; i++) {
+                renderer.queueLightDirtySection(i, 4, 0);
+            }
+            assertEquals(24, renderer.lightDirtyQueueSize());
+            renderer.resetFrameIngestBudgetForTest();
+            List<Integer> drainedLightXs = new ArrayList<>();
+            int lightConsumed = renderer.drainLightDirtyForTest(10_000_000L, (sx, sy, sz) -> {
+                drainedLightXs.add(sx);
+                if (drainedLightXs.size() == 8) {
+                    // Force budget exhaustion after first micro-batch
+                    try {
+                        Thread.sleep(15);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            });
+            assertTrue(lightConsumed >= 8 && lightConsumed < 24,
+                "Expected partial light drain under budget, consumed=" + lightConsumed);
+            assertEquals(24 - lightConsumed, renderer.lightDirtyQueueSize());
+
+            // Drain remaining on next frame
+            renderer.resetFrameIngestBudgetForTest();
+            renderer.drainLightDirtyForTest(50_000_000L, (sx, sy, sz) -> drainedLightXs.add(sx));
+            assertEquals(0, renderer.lightDirtyQueueSize());
+            assertEquals(24, drainedLightXs.size());
+
+            // Deduplicated biomeDirtyRing preserves unread columns across budget boundaries
+            for (int i = 0; i < 10; i++) {
+                renderer.enqueueBiomeDirtyColumnSlot(i, 4, 0);
+                renderer.enqueueBiomeDirtyColumnSlot(i, 5, 0); // same (secX, secZ) deduplicates
+            }
+            assertEquals(10, renderer.biomeDirtyQueueSize());
+            renderer.resetFrameIngestBudgetForTest();
+            List<Integer> drainedBiomeXs = new ArrayList<>();
+            int biomeConsumed = renderer.drainBiomeDirtyForTest(5_000_000L, (sx, sy, sz) -> {
+                drainedBiomeXs.add(sx);
+                if (drainedBiomeXs.size() == 3) {
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            });
+            assertTrue(biomeConsumed >= 3 && biomeConsumed < 10,
+                "Expected partial biome drain under budget, consumed=" + biomeConsumed);
+            assertEquals(10 - biomeConsumed, renderer.biomeDirtyQueueSize());
+
+            renderer.resetFrameIngestBudgetForTest();
+            renderer.drainBiomeDirtyForTest(50_000_000L, (sx, sy, sz) -> drainedBiomeXs.add(sx));
+            assertEquals(0, renderer.biomeDirtyQueueSize());
+            assertEquals(10, drainedBiomeXs.size());
+        } finally {
+            renderer.onLevelUnload();
+        }
     }
 
     private static SectionMeshPayload runSingleSectionTask(

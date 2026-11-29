@@ -6,6 +6,7 @@ import com.irisoptimize.bridge.mixin.SpriteContentsAccessor;
 import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
+import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -308,18 +309,22 @@ final class MinecraftTextureAndBiomeBridge {
             return 0;
         }
         int updated = 0;
+        long lastKey = Long.MIN_VALUE;
+        boolean hasLastKey = false;
         for (int i = 0; i < count; i++) {
-            if (i > 0 && keys[i] == keys[i - 1]) {
+            long key = keys[i];
+            if (hasLastKey && key == lastKey) {
                 continue;
             }
-            long key = keys[i];
+            lastKey = key;
+            hasLastKey = true;
             int secX = IrisOptimizeWorldRenderer.unpackSectionX(key);
             int secY = IrisOptimizeWorldRenderer.unpackSectionY(key);
             int secZ = IrisOptimizeWorldRenderer.unpackSectionZ(key);
-            if (!active.isSectionLoaded(secX, secY, secZ)) {
+            int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
+            if (sectionId == SectionTableManager.UNLOADED_SECTION_ID) {
                 continue;
             }
-            int sectionId = active.sectionTable().getSectionId(secX, secY, secZ);
             SectionPos secPos = SectionPos.of(secX, secY, secZ);
             DataLayer skyLayer = skyListener != null ? skyListener.getDataLayerData(secPos) : null;
             DataLayer blockLayer = blockListener != null ? blockListener.getDataLayerData(secPos) : null;

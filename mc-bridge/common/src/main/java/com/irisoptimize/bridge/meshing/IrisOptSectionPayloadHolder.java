@@ -9,5 +9,11 @@ public interface IrisOptSectionPayloadHolder {
 
     SectionMeshPayload irisOpt$getPayload();
 
+    /**
+     * Transfers ownership of the attached payload to the caller and clears the holder field
+     * without closing the payload.
+     */
+    SectionMeshPayload irisOpt$takePayload();
+
     void irisOpt$clearAndClosePayload();
 }

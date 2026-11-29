@@ -6,6 +6,9 @@ import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Off-heap CPU-side extracted geometry payload for a single 16x16x16 chunk section.
  *
@@ -66,6 +69,39 @@ public final class SectionMeshPayload implements AutoCloseable {
     public static final int AXIS_BUCKET_CUTOUT_BASE = 6;
     public static final int AXIS_BUCKET_LEAF_CUTOUT_BASE = 12;
     public static final int TOTAL_AXIS_DIR_BUCKETS = 18;
+    public static final int LIGHT_POOL_MAX_BUFFERS = 512;
+
+    private static final ConcurrentLinkedQueue<byte[]> LIGHT_BUFFER_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger LIGHT_POOL_SIZE = new AtomicInteger(0);
+
+    public static byte[] borrowLightBuffer() {
+        byte[] buf = LIGHT_BUFFER_POOL.poll();
+        if (buf != null) {
+            LIGHT_POOL_SIZE.decrementAndGet();
+            return buf;
+        }
+        return new byte[SectionInfoLayout.PAGE_VOXELS];
+    }
+
+    public static void returnLightBuffer(byte[] buf) {
+        if (buf == null || buf.length != SectionInfoLayout.PAGE_VOXELS) {
+            return;
+        }
+        while (true) {
+            int cur = LIGHT_POOL_SIZE.get();
+            if (cur >= LIGHT_POOL_MAX_BUFFERS) {
+                return;
+            }
+            if (LIGHT_POOL_SIZE.compareAndSet(cur, cur + 1)) {
+                LIGHT_BUFFER_POOL.offer(buf);
+                return;
+            }
+        }
+    }
+
+    static int lightBufferPoolSize() {
+        return LIGHT_POOL_SIZE.get();
+    }
 
     private final int secX;
     private final int secY;
@@ -90,7 +126,7 @@ public final class SectionMeshPayload implements AutoCloseable {
     private long clusterMetaPtr;
     private final int clusterMetaCount;
     private final int sectionLightEntry;
-    private final byte[] voxelLight4096;
+    private byte[] voxelLight4096;
 
     private final int rawAxisQuadCount;
     private final int greedyAxisQuadCount;
@@ -455,6 +491,16 @@ public final class SectionMeshPayload implements AutoCloseable {
         return axisOpaqueCount + axisCutoutCount + subVoxelOpaqueCount + subVoxelCutoutCount;
     }
 
+    public long hostByteSize() {
+        long bytes = (long) (axisOpaqueCount + axisCutoutCount) * PackedAxisQuadLayout.SIZE_BYTES
+            + (long) (subVoxelOpaqueCount + subVoxelCutoutCount) * SubVoxelQuadLayout.SIZE_BYTES
+            + (long) clusterMetaCount * ClusterMetaLayout.SIZE_BYTES;
+        if (voxelLight4096 != null) {
+            bytes += voxelLight4096.length;
+        }
+        return bytes;
+    }
+
     public boolean isEmpty() {
         return totalQuadCount() == 0;
     }
@@ -494,6 +540,11 @@ public final class SectionMeshPayload implements AutoCloseable {
         if (clusterMetaPtr != 0L) {
             MemoryUtil.nmemFree(clusterMetaPtr);
             clusterMetaPtr = 0L;
+        }
+        if (voxelLight4096 != null) {
+            byte[] lightBuf = voxelLight4096;
+            voxelLight4096 = null;
+            returnLightBuffer(lightBuf);
         }
     }
 }

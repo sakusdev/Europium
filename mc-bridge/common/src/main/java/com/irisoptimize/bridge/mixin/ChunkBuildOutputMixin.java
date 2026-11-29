@@ -32,6 +32,13 @@ public abstract class ChunkBuildOutputMixin implements IrisOptSectionPayloadHold
     }
 
     @Override
+    public SectionMeshPayload irisOpt$takePayload() {
+        SectionMeshPayload taken = this.irisOpt$payload;
+        this.irisOpt$payload = null;
+        return taken;
+    }
+
+    @Override
     public void irisOpt$clearAndClosePayload() {
         if (this.irisOpt$payload != null) {
             this.irisOpt$payload.close();

@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Thread-safe provisional block-atlas material mapper (SPEC M5).
@@ -78,6 +79,7 @@ public final class SpriteMaterialMapper {
     private final Entry[] entries;
     private final String[] spriteNames;
     private final AtomicInteger count = new AtomicInteger(0);
+    private final AtomicLong epoch = new AtomicLong(1L);
     private final AtomicBoolean capacityExhaustedLogged = new AtomicBoolean(false);
     private final Object writeLock = new Object();
 
@@ -247,6 +249,10 @@ public final class SpriteMaterialMapper {
         return capacity;
     }
 
+    public long epoch() {
+        return epoch.get();
+    }
+
     public void clear() {
         synchronized (writeLock) {
             int n = count.getAndSet(0);
@@ -255,6 +261,7 @@ public final class SpriteMaterialMapper {
                 entries[i] = null;
                 spriteNames[i] = null;
             }
+            epoch.incrementAndGet();
         }
     }
 }

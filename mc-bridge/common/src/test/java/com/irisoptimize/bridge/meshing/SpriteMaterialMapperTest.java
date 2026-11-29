@@ -9,6 +9,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -82,6 +83,67 @@ class SpriteMaterialMapperTest {
             assertEquals(1, mapper.count());
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void spriteIdentityCacheResolvesNameOnceHitsFourSlotLruAndInvalidatesOnMapperClear() {
+        SpriteMaterialMapper mapper = new SpriteMaterialMapper(256);
+        long initialEpoch = mapper.epoch();
+        Object stoneSpriteToken = new Object();
+        AtomicInteger nameResolveCalls = new AtomicInteger(0);
+
+        try (MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)) {
+            int firstId = -1;
+            for (int i = 0; i < 64; i++) {
+                MeshingCaptureContext.CachedSpriteSlot slot = ctx.getOrCreateSpriteSlotForTest(
+                    stoneSpriteToken,
+                    () -> {
+                        nameResolveCalls.incrementAndGet();
+                        return "minecraft:block/stone";
+                    },
+                    0.0f, 0.0f, 0.25f, 0.25f
+                );
+                int id = ctx.resolveCachedMaterial(slot, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE, 0);
+                if (i == 0) {
+                    firstId = id;
+                } else {
+                    assertEquals(firstId, id);
+                }
+            }
+            assertEquals(1, nameResolveCalls.get(), "Sprite name must be resolved at most once per sprite");
+            assertEquals(1, ctx.spriteCacheSizeForTest());
+
+            // Populate 4 inline LRU slots + 5th variant (evicts LRU, still never re-resolves sprite name)
+            MeshingCaptureContext.CachedSpriteSlot slot = ctx.getOrCreateSpriteSlotForTest(
+                stoneSpriteToken, () -> {
+                    nameResolveCalls.incrementAndGet();
+                    return "minecraft:block/stone";
+                }, 0.0f, 0.0f, 0.25f, 0.25f
+            );
+            int t1 = ctx.resolveCachedMaterial(slot, 0.0f, 0xFF112233, 0);
+            int t2 = ctx.resolveCachedMaterial(slot, 0.0f, 0xFF223344, 0);
+            int t3 = ctx.resolveCachedMaterial(slot, 0.0f, 0xFF334455, 0);
+            int t4 = ctx.resolveCachedMaterial(slot, 0.0f, 0xFF445566, 0);
+            assertNotEquals(t1, t2);
+            assertNotEquals(t3, t4);
+            assertEquals(1, nameResolveCalls.get());
+
+            // Clear increments mapper epoch and invalidates MeshingCaptureContext identity cache safely
+            mapper.clear();
+            assertEquals(initialEpoch + 1L, mapper.epoch());
+
+            MeshingCaptureContext.CachedSpriteSlot postClearSlot = ctx.getOrCreateSpriteSlotForTest(
+                stoneSpriteToken,
+                () -> {
+                    nameResolveCalls.incrementAndGet();
+                    return "minecraft:block/stone";
+                },
+                0.0f, 0.0f, 0.25f, 0.25f
+            );
+            int postClearId = ctx.resolveCachedMaterial(postClearSlot, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE, 0);
+            assertEquals(0, postClearId);
+            assertEquals(2, nameResolveCalls.get(), "Epoch change after clear() must invalidate sprite identity cache");
         }
     }
 }
