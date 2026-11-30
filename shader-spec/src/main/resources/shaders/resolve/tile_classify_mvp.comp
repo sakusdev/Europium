@@ -2,14 +2,16 @@
 #include "include/common_structs.glsl"
 
 // Pass 4: 8x8 Pixel Tile Classification (SPEC §6 Pass 4 + C4 + §7.2)
-// Pass-local bindings: 7 SSBOs (0..6 <= 8) and 2 Compute Texture units (0..1 <= 16).
+// Pass-local bindings: 7 SSBOs (0..6 <= 8) and 3 Compute Texture/Image units (0..2 <= 16).
 // Routes tiles with a single active texture bucket (0..4) to dedicated single-bucket lists
-// and multi-bucket / legacy-atlas tiles to list 5, updating 6 DispatchIndirectCommands.
+// and multi-bucket / legacy-atlas tiles to list 5, updating 6 DispatchIndirectCommands,
+// while writing clean black to sky pixels directly in u_HdrOut (eliminating full-screen clear).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 0) uniform usampler2D u_VBuffer;
 layout(binding = 1) uniform sampler2D u_DepthBuffer;
+layout(r11f_g11f_b10f, binding = 2) writeonly uniform image2D u_HdrOut;
 
 layout(std430, binding = 0) readonly buffer VisibleClusterBuffer {
     uint b_VisibleClusterMeta[];
@@ -55,7 +57,9 @@ void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x < dims.x && pixel.y < dims.y) {
         float depth = texelFetch(u_DepthBuffer, pixel, 0).r;
-        if (depth > 0.0) {
+        if (depth <= 0.0) {
+            imageStore(u_HdrOut, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        } else {
             atomicOr(s_HasGeometry, 1u);
             uint visWord = texelFetch(u_VBuffer, pixel, 0).r;
             uint visClusterIdx = decodeVBufferClusterIdx(visWord);

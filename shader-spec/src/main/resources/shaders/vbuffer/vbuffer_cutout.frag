@@ -32,31 +32,6 @@ layout(location = 14) flat in uint v_PbrFlags;
 
 layout(location = 0) out uint o_VBuffer;
 
-void getCutoutBucketDimensions(uint bucketID, out vec2 texSize, out int levels) {
-    switch (bucketID) {
-        case 0u:
-            texSize = vec2(textureSize(u_Bucket0, 0).xy);
-            levels = textureQueryLevels(u_Bucket0);
-            break;
-        case 1u:
-            texSize = vec2(textureSize(u_Bucket1, 0).xy);
-            levels = textureQueryLevels(u_Bucket1);
-            break;
-        case 2u:
-            texSize = vec2(textureSize(u_Bucket2, 0).xy);
-            levels = textureQueryLevels(u_Bucket2);
-            break;
-        case 3u:
-            texSize = vec2(textureSize(u_Bucket3, 0).xy);
-            levels = textureQueryLevels(u_Bucket3);
-            break;
-        default:
-            texSize = vec2(textureSize(u_Bucket4, 0).xy);
-            levels = textureQueryLevels(u_Bucket4);
-            break;
-    }
-}
-
 float sampleCutoutBucketAlpha(uint bucketID, vec2 uv, float layer, float lod) {
     switch (bucketID) {
         case 0u:
@@ -79,27 +54,30 @@ void main() {
 
     float alpha;
     if (((v_PbrFlags & 1u) != 0u) && (v_BucketID < 5u)) {
-        vec2 texSize;
-        int texLevels;
-        getCutoutBucketDimensions(v_BucketID, texSize, texLevels);
+        float dim = float(16u << v_BucketID);
+        vec2 texSize = vec2(dim);
+        int texLevels = int(5u + v_BucketID);
         vec4 uvRect = vec4(0.0, 0.0, 1.0, 1.0);
-        float spriteTexels = max(texSize.x, texSize.y);
-        float texelsPerMeter = v_UvPerWorld * spriteTexels;
+        float texelsPerMeter = v_UvPerWorld * dim;
         float lod = computeCutoutLod(v_CamRelPos, v_Normal, texelsPerMeter, uvRect, texSize, texLevels);
         vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, lod);
 
-        uint frameCount = max(v_FrameCount, 1u);
-        float frameTime = max(v_FrameTime, 1.0);
-        float animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(frameCount));
-        uint frame0 = uint(floor(animPos)) % frameCount;
-        float layer0 = float(v_BaseLayer + frame0);
+        if (v_FrameCount <= 1u) {
+            float layer0 = float(v_BaseLayer);
+            alpha = sampleCutoutBucketAlpha(v_BucketID, sampleUv, layer0, lod);
+        } else {
+            float frameTime = max(v_FrameTime, 1.0);
+            float animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(v_FrameCount));
+            uint frame0 = uint(floor(animPos)) % v_FrameCount;
+            float layer0 = float(v_BaseLayer + frame0);
 
-        alpha = sampleCutoutBucketAlpha(v_BucketID, sampleUv, layer0, lod);
-        if (((v_PbrFlags & 4u) != 0u) && (frameCount > 1u)) {
-            uint frame1 = (frame0 + 1u) % frameCount;
-            float layer1 = float(v_BaseLayer + frame1);
-            float alpha1 = sampleCutoutBucketAlpha(v_BucketID, sampleUv, layer1, lod);
-            alpha = mix(alpha, alpha1, fract(animPos));
+            alpha = sampleCutoutBucketAlpha(v_BucketID, sampleUv, layer0, lod);
+            if ((v_PbrFlags & 4u) != 0u) {
+                uint frame1 = (frame0 + 1u) % v_FrameCount;
+                float layer1 = float(v_BaseLayer + frame1);
+                float alpha1 = sampleCutoutBucketAlpha(v_BucketID, sampleUv, layer1, lod);
+                alpha = mix(alpha, alpha1, fract(animPos));
+            }
         }
     } else {
         vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));

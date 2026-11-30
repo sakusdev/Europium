@@ -1028,7 +1028,7 @@ public final class IrisOptimizeWorldRenderer {
                 131_072,
                 32L * 1024L * 1024L,
                 null,
-                false
+                true
             );
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
             this.pipeline.setFastStateGuard(true);
@@ -1192,7 +1192,7 @@ public final class IrisOptimizeWorldRenderer {
                     prof.getLastPassTimeMs(MvpRenderPipeline.SUB_P3B_2),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_END_HIZ),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_4_TILE_CLASSIFY),
-                    prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_CLEAR),
+                    Math.max(0.0, prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_CLEAR)),
                     prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6A),
                     prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6B),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)

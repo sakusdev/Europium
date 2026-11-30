@@ -58,6 +58,16 @@ fp16vec3 applySimpleFog(fp16vec3 color, float viewDist, fp16vec3 fogColor, float
 }
 
 #ifdef IRIS_ENABLE_SPARSE_LIGHT_SAMPLING
+vec2 fetchPageLightVoxel(uint pageBase, ivec3 lv) {
+    uint voxelIdx = uint((lv.y << 8) | (lv.z << 4) | lv.x);
+    uint packedWord = b_LightPages[pageBase + (voxelIdx >> 2u)];
+    uint lightByte = (packedWord >> ((voxelIdx & 3u) * 8u)) & 0xFFu;
+    return vec2(
+        float((lightByte >> 4u) & 0xFu) / 15.0,
+        float(lightByte & 0xFu) / 15.0
+    );
+}
+
 vec2 fetchSparseVoxelLightTap(
     ivec3 worldVoxel,
     SectionInfo curSec,
@@ -89,23 +99,17 @@ vec2 fetchSparseVoxelLightTap(
     }
 
     uint pageIdx = lightEntry & 0x7FFFFFFFu;
-    ivec3 lv = worldVoxel & 15;
-    uint voxelIdx = uint((lv.y << 8) | (lv.z << 4) | lv.x);
-    uint packedWord = b_LightPages[pageIdx * 1024u + (voxelIdx >> 2u)];
-    uint lightByte = (packedWord >> ((voxelIdx & 3u) * 8u)) & 0xFFu;
-    return vec2(
-        float((lightByte >> 4u) & 0xFu) / 15.0,
-        float(lightByte & 0xFu) / 15.0
-    );
+    return fetchPageLightVoxel(pageIdx * 1024u, worldVoxel & 15);
 }
 
-// SPEC §4.3: Uniform fast path (1 fetch) + 8-tap cross-section trilinear interpolation
+// SPEC §4.3: Layer 1a 4-tap planar bilinear + single-section fast paths + Layer 1b 8-tap trilinear
 vec2 sampleSparseVoxelLight(
     uint curSecId,
     SectionInfo curSec,
     vec3 localHit,
     vec3 normal,
-    vec2 fallbackLight01
+    vec2 fallbackLight01,
+    bool isAxisQuad
 ) {
     if (u_SectionGridMask.w == 0) {
         return fallbackLight01;
@@ -115,17 +119,99 @@ vec2 sampleSparseVoxelLight(
     vec3 samplePos = localHit + safeNormal * 0.5;
     vec3 p = samplePos - 0.5;
     ivec3 baseLocal = ivec3(floor(p));
-
-    if ((curSec.lightEntry & 0x80000000u) == 0u
-        && all(greaterThanEqual(baseLocal, ivec3(0)))
-        && all(lessThanEqual(baseLocal, ivec3(14)))) {
-        return vec2(unpackUniformSectionLight(curSec.lightEntry));
-    }
-
     vec3 f = p - vec3(baseLocal);
     ivec3 curSecCoord = curSec.origin >> 4;
-    ivec3 baseWorld = curSec.origin + baseLocal;
 
+    if (isAxisQuad) {
+        vec3 ax = abs(safeNormal);
+        ivec3 minLocal = baseLocal;
+        ivec3 stepU;
+        ivec3 stepV;
+        float fu;
+        float fv;
+        if (ax.x >= ax.y && ax.x >= ax.z) {
+            minLocal.x = int(floor(samplePos.x));
+            stepU = ivec3(0, 1, 0);
+            stepV = ivec3(0, 0, 1);
+            fu = f.y;
+            fv = f.z;
+        } else if (ax.y >= ax.x && ax.y >= ax.z) {
+            minLocal.y = int(floor(samplePos.y));
+            stepU = ivec3(1, 0, 0);
+            stepV = ivec3(0, 0, 1);
+            fu = f.x;
+            fv = f.z;
+        } else {
+            minLocal.z = int(floor(samplePos.z));
+            stepU = ivec3(1, 0, 0);
+            stepV = ivec3(0, 1, 0);
+            fu = f.x;
+            fv = f.y;
+        }
+        ivec3 maxLocal = minLocal + stepU + stepV;
+        ivec3 minSecCoord = (curSec.origin + minLocal) >> 4;
+        ivec3 maxSecCoord = (curSec.origin + maxLocal) >> 4;
+
+        if (all(equal(minSecCoord, maxSecCoord))) {
+            SectionInfo targetSec;
+            if (all(equal(minSecCoord, curSecCoord))) {
+                targetSec = curSec;
+            } else {
+                ivec3 gridCoord = minSecCoord & u_SectionGridMask.xyz;
+                uint targetSecId = texelFetch(u_SectionGrid, gridCoord, 0).r;
+                if (targetSecId == 0u) {
+                    return fallbackLight01;
+                }
+                targetSec = b_Sections[targetSecId];
+                if (!all(equal(targetSec.origin, minSecCoord << 4))) {
+                    return fallbackLight01;
+                }
+            }
+            if ((targetSec.lightEntry & 0x80000000u) == 0u) {
+                return vec2(unpackUniformSectionLight(targetSec.lightEntry));
+            }
+            uint pageBase = (targetSec.lightEntry & 0x7FFFFFFFu) * 1024u;
+            ivec3 lv00 = (curSec.origin + minLocal) & 15;
+            vec2 c00 = fetchPageLightVoxel(pageBase, lv00);
+            vec2 c10 = fetchPageLightVoxel(pageBase, lv00 + stepU);
+            vec2 c01 = fetchPageLightVoxel(pageBase, lv00 + stepV);
+            vec2 c11 = fetchPageLightVoxel(pageBase, lv00 + stepU + stepV);
+            return mix(mix(c00, c10, fu), mix(c01, c11, fu), fv);
+        }
+
+        ivec3 baseWorld = curSec.origin + minLocal;
+        vec2 c00 = fetchSparseVoxelLightTap(baseWorld, curSec, curSecCoord, curSecId, fallbackLight01);
+        vec2 c10 = fetchSparseVoxelLightTap(baseWorld + stepU, curSec, curSecCoord, curSecId, fallbackLight01);
+        vec2 c01 = fetchSparseVoxelLightTap(baseWorld + stepV, curSec, curSecCoord, curSecId, fallbackLight01);
+        vec2 c11 = fetchSparseVoxelLightTap(baseWorld + stepU + stepV, curSec, curSecCoord, curSecId, fallbackLight01);
+        return mix(mix(c00, c10, fu), mix(c01, c11, fu), fv);
+    }
+
+    if (all(greaterThanEqual(baseLocal, ivec3(0)))
+        && all(lessThanEqual(baseLocal, ivec3(14)))) {
+        if ((curSec.lightEntry & 0x80000000u) == 0u) {
+            return vec2(unpackUniformSectionLight(curSec.lightEntry));
+        }
+        uint pageBase = (curSec.lightEntry & 0x7FFFFFFFu) * 1024u;
+        vec2 c000 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 0, 0));
+        vec2 c100 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 0, 0));
+        vec2 c010 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 1, 0));
+        vec2 c110 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 1, 0));
+        vec2 c001 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 0, 1));
+        vec2 c101 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 0, 1));
+        vec2 c011 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 1, 1));
+        vec2 c111 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 1, 1));
+
+        vec2 c00 = mix(c000, c100, f.x);
+        vec2 c10 = mix(c010, c110, f.x);
+        vec2 c01 = mix(c001, c101, f.x);
+        vec2 c11 = mix(c011, c111, f.x);
+        vec2 c0 = mix(c00, c10, f.y);
+        vec2 c1 = mix(c01, c11, f.y);
+        return mix(c0, c1, f.z);
+    }
+
+    ivec3 baseWorld = curSec.origin + baseLocal;
     vec2 c000 = fetchSparseVoxelLightTap(baseWorld + ivec3(0, 0, 0), curSec, curSecCoord, curSecId, fallbackLight01);
     vec2 c100 = fetchSparseVoxelLightTap(baseWorld + ivec3(1, 0, 0), curSec, curSecCoord, curSecId, fallbackLight01);
     vec2 c010 = fetchSparseVoxelLightTap(baseWorld + ivec3(0, 1, 0), curSec, curSecCoord, curSecId, fallbackLight01);

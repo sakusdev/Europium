@@ -159,22 +159,34 @@ vec4 sampleMaterialWithGuard(
         uvRect = mat.atlasUvRect;
     }
 
+    float maxMip = computeSpriteMaxMip(uvRect, texSize, texLevels);
     float spriteTexels = max(abs(uvRect.z) * texSize.x, abs(uvRect.w) * texSize.y);
     float texelsPerMeter = uvPerWorld * spriteTexels;
-    float lod = isCutout
+    bool effectiveIsCutout = isCutout && !isPromotedLeaf;
+    float lod = effectiveIsCutout
         ? computeCutoutLod(camRelHit, normal, texelsPerMeter, uvRect, texSize, texLevels)
-        : computeAnalyticAtlasLod(
-            camRelHit,
-            normal,
-            texelsPerMeter,
-            computeSpriteMaxMip(uvRect, texSize, texLevels)
-        );
+        : computeAnalyticAtlasLod(camRelHit, normal, texelsPerMeter, maxMip);
+
+    if (isPromotedLeaf) {
+        float leafLod = clamp(max(lod, 2.0), 0.0, maxMip);
+        vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, leafLod);
+        vec4 texel = sampleMaterialTexel(arrayBacked, mat.bucketID, sampleUv, layer, leafLod);
+        if (texel.a < effectiveCutoff) {
+            float fallbackMip = min(maxMip, 3.0);
+            vec2 centerUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, fallbackMip);
+            vec4 fallbackTexel = sampleMaterialTexel(arrayBacked, mat.bucketID, centerUv, layer, fallbackMip);
+            if (fallbackTexel.a > texel.a) {
+                texel = fallbackTexel;
+            }
+        }
+        return texel;
+    }
 
     vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, lod);
     vec4 texel = sampleMaterialTexel(arrayBacked, mat.bucketID, sampleUv, layer, lod);
 
-    // Cutout white-dot guard & solidified-leaf opaque fallback (shared across Atlas & TextureArray)
-    if ((isCutout || isPromotedLeaf) && texel.a < effectiveCutoff) {
+    // Cutout white-dot guard (near non-promoted cutouts only; shared across Atlas & TextureArray)
+    if (effectiveIsCutout && texel.a < effectiveCutoff) {
         vec4 bestTexel = texel;
         vec2 rectMin = min(uvRect.xy, uvRect.xy + uvRect.zw);
         vec2 rectMax = max(uvRect.xy, uvRect.xy + uvRect.zw);
@@ -218,28 +230,6 @@ vec4 sampleMaterialWithGuard(
                 }
             }
         }
-        if (isPromotedLeaf && bestTexel.a < effectiveCutoff) {
-            float fallbackMip = min(computeSpriteMaxMip(uvRect, texSize, texLevels), 3.0);
-            vec2 mipUv = mapAtlasUvClamped(tileUv, uvRect, texSize, fallbackMip);
-            vec4 mipTexel = sampleMaterialTexel(arrayBacked, mat.bucketID, mipUv, layer, fallbackMip);
-            if (mipTexel.a > bestTexel.a) {
-                bestTexel = mipTexel;
-            }
-            if (bestTexel.a < effectiveCutoff) {
-                vec2 centerMipUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, fallbackMip);
-                vec4 centerMip = sampleMaterialTexel(arrayBacked, mat.bucketID, centerMipUv, layer, fallbackMip);
-                if (centerMip.a > bestTexel.a) {
-                    bestTexel = centerMip;
-                }
-            }
-            if (bestTexel.a < effectiveCutoff) {
-                vec2 centerBaseUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, 0.0);
-                vec4 centerBase = sampleMaterialTexel(arrayBacked, mat.bucketID, centerBaseUv, layer, 0.0);
-                if (centerBase.a > bestTexel.a) {
-                    bestTexel = centerBase;
-                }
-            }
-        }
         texel = bestTexel;
     }
     return texel;
@@ -261,7 +251,9 @@ void main() {
 
     float depth = texelFetch(u_DepthBuffer, pixel, 0).r;
     if (depth <= 0.0) {
+#ifndef USE_TILE_LIST
         imageStore(u_HdrOut, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+#endif
         return;
     }
 
@@ -358,6 +350,7 @@ void main() {
     MaterialEntry mat = b_Materials[materialID];
     bool isPromotedLeaf = ((meta.layerAndFlags & (1u << 16u)) != 0u) && (decodeVBufferFlag(visWord) == 0u);
     isCutout = isCutout || (mat.alphaCutoff > 0.0);
+    bool effectiveIsCutout = isCutout && !isPromotedLeaf;
     float effectiveCutoff = isPromotedLeaf ? max(mat.alphaCutoff, 0.95) : mat.alphaCutoff;
 
     if (isCutout && dot(normal, -camRelHit) < 0.0) {
@@ -366,7 +359,7 @@ void main() {
 
     vec2 light01 = emissive
         ? vec2(1.0)
-        : sampleSparseVoxelLight(sectionID, sec, localHit, normal, fallbackLight01);
+        : sampleSparseVoxelLight(sectionID, sec, localHit, normal, fallbackLight01, layerID == 0u);
 
     // Zero-transfer .mcmeta animation calculation (SPEC §4.2)
     uint frameCount = max(mat.frameCount, 1u);
@@ -376,13 +369,13 @@ void main() {
     float layer0 = float(mat.baseLayer + frame0);
 
     vec4 texel = sampleMaterialWithGuard(
-        mat, tileUv, camRelHit, normal, uvPerWorld, isCutout, isPromotedLeaf, effectiveCutoff, layer0
+        mat, tileUv, camRelHit, normal, uvPerWorld, effectiveIsCutout, isPromotedLeaf, effectiveCutoff, layer0
     );
     if (((mat.pbrFlags & 1u) != 0u) && ((mat.pbrFlags & 4u) != 0u) && (frameCount > 1u)) {
         uint frame1 = (frame0 + 1u) % frameCount;
         float layer1 = float(mat.baseLayer + frame1);
         vec4 texel1 = sampleMaterialWithGuard(
-            mat, tileUv, camRelHit, normal, uvPerWorld, isCutout, isPromotedLeaf, effectiveCutoff, layer1
+            mat, tileUv, camRelHit, normal, uvPerWorld, effectiveIsCutout, isPromotedLeaf, effectiveCutoff, layer1
         );
         texel = mix(texel, texel1, fract(animPos));
     }

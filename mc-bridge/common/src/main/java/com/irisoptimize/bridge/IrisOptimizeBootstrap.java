@@ -35,7 +35,7 @@ public final class IrisOptimizeBootstrap {
     public static final String GC_LOG_ENV = "IRISOPTIMIZE_GC_LOG";
     public static final String LEAF_SOLIDIFY_DISTANCE_PROPERTY = "irisoptimize.leafSolidifyDistance";
     public static final String LEAF_SOLIDIFY_DISTANCE_ENV = "IRISOPTIMIZE_LEAF_SOLIDIFY_DISTANCE";
-    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
+    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 16.0f;
     public static final String STOCHASTIC_ALPHA_PROPERTY = "irisoptimize.stochasticAlpha";
     public static final String STOCHASTIC_ALPHA_ENV = "IRISOPTIMIZE_STOCHASTIC_ALPHA";
     public static final String TEXTURE_ARRAYS_PROPERTY = "irisoptimize.textureArrays";

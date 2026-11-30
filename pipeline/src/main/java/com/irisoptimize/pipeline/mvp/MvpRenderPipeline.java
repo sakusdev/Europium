@@ -130,7 +130,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public static final int LAYER_1A_AXIS = 0;
     public static final int LAYER_1B_SUBVOXEL = 1;
-    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 24.0f;
+    public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 16.0f;
     private static final long INDIRECT_COMMAND_BUFFER_BYTES = 80L * 16L;
     private static final long INDIRECT_COUNT_BUFFER_BYTES = 128L * 4L;
     private static final long SPD_COUNTER_BUFFER_BYTES = 16L;
@@ -401,7 +401,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
-    private final FloatBuffer clearHdrZeroScratch = MemoryUtil.memAllocFloat(4);
     private final IntBuffer counterReadbackScratch = MemoryUtil.memAllocInt(COUNTER_READBACK_UINTS);
     private final GlPixelUnpackState.Snapshot prologueUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private boolean closed;
@@ -520,7 +519,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
-            clearHdrZeroScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 1.0f);
 
             GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
             ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
@@ -1938,6 +1936,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
         int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
 
         int tilesX = Math.max(1, (activeWidth + 7) >>> 3);
         int tilesY = Math.max(1, (activeHeight + 7) >>> 3);
@@ -1946,6 +1945,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.useProgram(tileClassifyProgram);
         tracker.bindTextureUnit(0, vbufTex);
         tracker.bindTextureUnit(1, depthTex);
+        tracker.bindImageTexture(2, hdrTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
         tracker.bindSsboBase(0, visibleClusterBuffer.id());
         tracker.bindSsboBase(1, clusterMetaBuffer.id());
         tracker.bindSsboBase(2, axisQuadBuffer.id());
@@ -1964,18 +1964,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
         float biomeGridParam = biomeColorMap.isEnabled() ? (float) biomeColorMap.gridBlocksXZ() : 0.0f;
-
-        if (shouldUseTileBucketResolve()) {
-            // Clear HDR target so sky-only 8x8 tiles (skipped by tile classifier) remain clean black.
-            int resClearHandle = profiler.beginPass(SUB_RES_CLEAR);
-            try {
-                clearHdrZeroScratch.position(0).limit(3);
-                GL45C.glClearTexImage(hdrTex, 0, GL11C.GL_RGB, GL11C.GL_FLOAT, clearHdrZeroScratch);
-                GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
-            } finally {
-                profiler.endPass(resClearHandle);
-            }
-        }
 
         tracker.bindTextureUnit(0, activeBlockAtlasTexId);
         tracker.bindTextureUnit(1, vbufTex);
@@ -2607,10 +2595,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             .addPass(new RenderGraphPass(
                 PASS_4_TILE_CLASSIFY,
                 Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
-                Set.of(RES_TILE_LISTS),
+                Set.of(RES_TILE_LISTS, RES_HDR_COLOR),
                 false,
                 7,
-                2
+                3
             ))
             .addPass(new RenderGraphPass(
                 PASS_6A_RESOLVE,
@@ -2723,7 +2711,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
                 ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
                 ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
-                ResourceAccess.write(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO)
+                ResourceAccess.write(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
             ),
             this::executePass4TileClassify
         );
@@ -3467,7 +3456,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(sectionVisMirrorPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
-            MemoryUtil.memFree(clearHdrZeroScratch);
             MemoryUtil.memFree(counterReadbackScratch);
         }
     }

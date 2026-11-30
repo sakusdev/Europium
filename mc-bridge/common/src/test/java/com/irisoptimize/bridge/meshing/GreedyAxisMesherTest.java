@@ -260,8 +260,8 @@ class GreedyAxisMesherTest {
             }
         }
 
-        // Verify IrisOptimizeBootstrap Phase 2B property parsers & defaults
-        assertEquals(24.0f, IrisOptimizeBootstrap.parseLeafSolidifyDistance(null, null));
+        // Verify IrisOptimizeBootstrap Phase 2B / Step 2 property parsers & defaults
+        assertEquals(16.0f, IrisOptimizeBootstrap.parseLeafSolidifyDistance(null, null));
         assertEquals(32.5f, IrisOptimizeBootstrap.parseLeafSolidifyDistance("32.5", "12.0"));
         assertEquals(16.0f, IrisOptimizeBootstrap.parseLeafSolidifyDistance("", "16.0"));
         assertFalse(IrisOptimizeBootstrap.isStochasticAlphaEnabled("false", null));
