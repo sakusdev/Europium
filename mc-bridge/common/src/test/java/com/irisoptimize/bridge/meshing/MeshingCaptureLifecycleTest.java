@@ -3,6 +3,7 @@ package com.irisoptimize.bridge.meshing;
 import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
+import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.SectionTableManager;
@@ -586,6 +587,84 @@ class MeshingCaptureLifecycleTest {
             assertEquals(10, drainedBiomeXs.size());
         } finally {
             renderer.onLevelUnload();
+        }
+    }
+
+    @Test
+    void uploadDirectionalAxisBucketsCompactsTinyBucketsToFewerClustersWhilePreservingLargeDirectionalCulling() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(64, 64, "iris-bridge-tiny-bucket-pipeline-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+                IrisOptimizeWorldRenderer renderer = IrisOptimizeWorldRenderer.getInstance();
+                renderer.onLevelUnload();
+
+                try (
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(64, 64);
+                    MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)
+                ) {
+                    ctx.beginSection(0, 4, 0);
+                    // 16 distinct +Y quads (dir 1 >= 16 -> preserves dir 1)
+                    for (int i = 0; i < 16; i++) {
+                        int mat = mapper.getOrRegister(
+                            "mat_" + i, (i & 3) * 0.1f, 0f, 0.1f, 0.1f, 0f,
+                            SpriteMaterialMapper.DEFAULT_TINT_WHITE, PackedAxisQuadLayout.TINT_NONE, true
+                        );
+                        SectionQuadClassifier.classifyAndEmit(
+                            i, 10.0f, 0.0f, 0f, 0f,
+                            i, 10.0f, 1.0f, 0f, 1f,
+                            i + 1.0f, 10.0f, 1.0f, 1f, 1f,
+                            i + 1.0f, 10.0f, 0.0f, 1f, 0f,
+                            mat, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                        );
+                    }
+                    int mat0 = mapper.getOrRegister(0f, 0f, 0.1f, 0.1f, 0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+                    // 2 tiny buckets: dir 0 (1 quad) + dir 3 (1 quad) -> merged into 1 non-directional cluster
+                    SectionQuadClassifier.classifyAndEmit(
+                        1f, 2f, 1f, 0f, 0f, 2f, 2f, 1f, 1f, 0f, 2f, 2f, 2f, 1f, 1f, 1f, 2f, 2f, 0f, 1f,
+                        mat0, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                    );
+                    SectionQuadClassifier.classifyAndEmit(
+                        4f, 2f, 5f, 0f, 0f, 5f, 2f, 5f, 1f, 0f, 5f, 3f, 5f, 1f, 1f, 4f, 3f, 5f, 0f, 1f,
+                        mat0, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                    );
+
+                    try (SectionMeshPayload payload = ctx.buildPayloadAndReset()) {
+                        assertNotNull(payload);
+                        renderer.applySectionPayload(pipeline, 0, 4, 0, payload);
+                        assertEquals(18, pipeline.allocatedAxisQuadCount());
+                        // 1 cluster for dir 1 (>= 16) + 1 combined cluster for tiny dirs (instead of 3!)
+                        assertEquals(2, pipeline.allocatedClusterCount());
+                    }
+                } finally {
+                    renderer.onLevelUnload();
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
         }
     }
 

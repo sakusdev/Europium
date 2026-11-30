@@ -38,6 +38,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
     private static final int INITIAL_BUCKET_CAP = 512;
     private static final int INITIAL_CLUSTER_CAP = 32;
+    private static final int TINY_BUCKET_THRESHOLD = 16;
     private static final int LAYER_1A_AXIS = MvpRenderPipeline.LAYER_1A_AXIS;
     private static final int LAYER_1B_SUBVOXEL = MvpRenderPipeline.LAYER_1B_SUBVOXEL;
 
@@ -467,14 +468,42 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         if (aoCount + acCount > 0) {
             bucketCounts = new int[SectionMeshPayload.TOTAL_AXIS_DIR_BUCKETS];
             bucketBounds = new float[SectionMeshPayload.TOTAL_AXIS_DIR_BUCKETS * 6];
-            copyDirBuckets(opaqueMergeResult, SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE, bucketCounts, bucketBounds);
-            copyDirBuckets(cutoutMergeResult, SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE, bucketCounts, bucketBounds);
-            copyDirBuckets(leafMergeResult, SectionMeshPayload.AXIS_BUCKET_LEAF_CUTOUT_BASE, bucketCounts, bucketBounds);
-        }
+            if (aoCount > 0) {
+                compactAndCopyDirBuckets(
+                    greedyOpaqueBuf,
+                    axisOpaqueBuf,
+                    opaqueMergeResult,
+                    SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE,
+                    bucketCounts,
+                    bucketBounds
+                );
+            }
+            if (acNonLeafCount > 0) {
+                compactAndCopyDirBuckets(
+                    greedyCutoutBuf,
+                    axisCutoutBuf,
+                    cutoutMergeResult,
+                    SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE,
+                    bucketCounts,
+                    bucketBounds
+                );
+            }
+            if (acLeafCount > 0) {
+                long leafDst = greedyCutoutBuf + (long) acNonLeafCount * PackedAxisQuadLayout.SIZE_BYTES;
+                compactAndCopyDirBuckets(
+                    leafDst,
+                    axisLeafCutoutBuf,
+                    leafMergeResult,
+                    SectionMeshPayload.AXIS_BUCKET_LEAF_CUTOUT_BASE,
+                    bucketCounts,
+                    bucketBounds
+                );
+            }
 
-        emitMergedAxisClusters(opaqueMergeResult, 0, false, false);
-        emitMergedAxisClusters(cutoutMergeResult, 0, true, false);
-        emitMergedAxisClusters(leafMergeResult, acNonLeafCount, true, true);
+            emitMergedAxisClusters(0, SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE, bucketCounts, bucketBounds, false, false);
+            emitMergedAxisClusters(0, SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE, bucketCounts, bucketBounds, true, false);
+            emitMergedAxisClusters(acNonLeafCount, SectionMeshPayload.AXIS_BUCKET_LEAF_CUTOUT_BASE, bucketCounts, bucketBounds, true, true);
+        }
         flushCluster(subOpaqueCluster, LAYER_1B_SUBVOXEL, false);
         flushCluster(subCutoutCluster, LAYER_1B_SUBVOXEL, true);
 
@@ -533,17 +562,59 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         );
     }
 
-    private static void copyDirBuckets(
+    /**
+     * Copies directional bucket counts & bounds, and if 2 or more buckets in the category have fewer
+     * than {@value #TINY_BUCKET_THRESHOLD} quads, compacts those tiny buckets into a single trailing
+     * non-directional bucket ({@code baseBucket + AXIS_BUCKET_TINY_OFFSET}) while leaving {@code >= 16}
+     * directional buckets and solo tiny buckets untouched.
+     */
+    private static void compactAndCopyDirBuckets(
+        long dstBuf,
+        long scratchBuf,
         GreedyAxisMesher.MergeResult src,
         int baseBucket,
         int[] dstCounts,
         float[] dstBounds
     ) {
+        int tinyBucketCount = 0;
+        for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
+            int count = src.dirCounts[dir];
+            if (count > 0 && count < TINY_BUCKET_THRESHOLD) {
+                tinyBucketCount++;
+            }
+        }
+        int tinyBucketSlot = baseBucket + SectionMeshPayload.AXIS_BUCKET_TINY_OFFSET;
+        if (tinyBucketCount < 2) {
+            for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
+                int count = src.dirCounts[dir];
+                int bIdx = baseBucket + dir;
+                dstCounts[bIdx] = count;
+                if (count > 0) {
+                    int fBase = bIdx * 6;
+                    dstBounds[fBase] = src.dirMinX[dir];
+                    dstBounds[fBase + 1] = src.dirMinY[dir];
+                    dstBounds[fBase + 2] = src.dirMinZ[dir];
+                    dstBounds[fBase + 3] = src.dirMaxX[dir];
+                    dstBounds[fBase + 4] = src.dirMaxY[dir];
+                    dstBounds[fBase + 5] = src.dirMaxZ[dir];
+                }
+            }
+            dstCounts[tinyBucketSlot] = 0;
+            return;
+        }
+
+        int dirTotal = src.totalOutputCount - src.extraBypassCount;
+        int writeIdx = 0;
+
         for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
             int count = src.dirCounts[dir];
             int bIdx = baseBucket + dir;
-            dstCounts[bIdx] = count;
-            if (count > 0) {
+            if (count >= TINY_BUCKET_THRESHOLD) {
+                long srcAddr = dstBuf + (long) src.dirOffsets[dir] * PackedAxisQuadLayout.SIZE_BYTES;
+                long dstAddr = scratchBuf + (long) writeIdx * PackedAxisQuadLayout.SIZE_BYTES;
+                MemoryUtil.memCopy(srcAddr, dstAddr, (long) count * PackedAxisQuadLayout.SIZE_BYTES);
+                src.dirOffsets[dir] = writeIdx;
+                dstCounts[bIdx] = count;
                 int fBase = bIdx * 6;
                 dstBounds[fBase] = src.dirMinX[dir];
                 dstBounds[fBase + 1] = src.dirMinY[dir];
@@ -551,40 +622,89 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
                 dstBounds[fBase + 3] = src.dirMaxX[dir];
                 dstBounds[fBase + 4] = src.dirMaxY[dir];
                 dstBounds[fBase + 5] = src.dirMaxZ[dir];
+                writeIdx += count;
+            } else {
+                dstCounts[bIdx] = 0;
             }
         }
+
+        int tinyTotal = 0;
+        float tinyMinX = Float.POSITIVE_INFINITY;
+        float tinyMinY = Float.POSITIVE_INFINITY;
+        float tinyMinZ = Float.POSITIVE_INFINITY;
+        float tinyMaxX = Float.NEGATIVE_INFINITY;
+        float tinyMaxY = Float.NEGATIVE_INFINITY;
+        float tinyMaxZ = Float.NEGATIVE_INFINITY;
+
+        for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
+            int count = src.dirCounts[dir];
+            if (count > 0 && count < TINY_BUCKET_THRESHOLD) {
+                long srcAddr = dstBuf + (long) src.dirOffsets[dir] * PackedAxisQuadLayout.SIZE_BYTES;
+                long dstAddr = scratchBuf + (long) writeIdx * PackedAxisQuadLayout.SIZE_BYTES;
+                MemoryUtil.memCopy(srcAddr, dstAddr, (long) count * PackedAxisQuadLayout.SIZE_BYTES);
+                tinyMinX = Math.min(tinyMinX, src.dirMinX[dir]);
+                tinyMinY = Math.min(tinyMinY, src.dirMinY[dir]);
+                tinyMinZ = Math.min(tinyMinZ, src.dirMinZ[dir]);
+                tinyMaxX = Math.max(tinyMaxX, src.dirMaxX[dir]);
+                tinyMaxY = Math.max(tinyMaxY, src.dirMaxY[dir]);
+                tinyMaxZ = Math.max(tinyMaxZ, src.dirMaxZ[dir]);
+                writeIdx += count;
+                tinyTotal += count;
+                src.dirCounts[dir] = 0;
+                src.dirOffsets[dir] = writeIdx;
+            }
+        }
+
+        if (dirTotal > 0) {
+            MemoryUtil.memCopy(scratchBuf, dstBuf, (long) dirTotal * PackedAxisQuadLayout.SIZE_BYTES);
+        }
+
+        dstCounts[tinyBucketSlot] = tinyTotal;
+        int fBase = tinyBucketSlot * 6;
+        dstBounds[fBase] = tinyMinX;
+        dstBounds[fBase + 1] = tinyMinY;
+        dstBounds[fBase + 2] = tinyMinZ;
+        dstBounds[fBase + 3] = tinyMaxX;
+        dstBounds[fBase + 4] = tinyMaxY;
+        dstBounds[fBase + 5] = tinyMaxZ;
     }
 
     private void emitMergedAxisClusters(
-        GreedyAxisMesher.MergeResult res,
         int baseOffsetInBuffer,
+        int baseBucket,
+        int[] bucketCounts,
+        float[] bucketBounds,
         boolean cutout,
         boolean leafCutout
     ) {
-        int baseFlags = ClusterMetaLayout.FLAG_ACTIVE
-            | ClusterMetaLayout.FLAG_HAS_FACE_DIR
-            | (cutout ? ClusterMetaLayout.FLAG_CUTOUT : 0)
-            | (leafCutout ? ClusterMetaLayout.FLAG_LEAF_CUTOUT : 0);
-        for (int dir = 0; dir < GreedyAxisMesher.FACE_DIR_COUNT; dir++) {
-            int remaining = res.dirCounts[dir];
+        int cursor = baseOffsetInBuffer;
+        for (int slot = 0; slot < SectionMeshPayload.AXIS_BUCKETS_PER_CATEGORY; slot++) {
+            int bIdx = baseBucket + slot;
+            int remaining = bucketCounts[bIdx];
             if (remaining <= 0) {
                 continue;
             }
-            int cursor = baseOffsetInBuffer + res.dirOffsets[dir];
+            boolean hasDir = slot < GreedyAxisMesher.FACE_DIR_COUNT;
+            int faceDir = hasDir ? slot : 0;
+            int baseFlags = ClusterMetaLayout.FLAG_ACTIVE
+                | (hasDir ? ClusterMetaLayout.FLAG_HAS_FACE_DIR : 0)
+                | (cutout ? ClusterMetaLayout.FLAG_CUTOUT : 0)
+                | (leafCutout ? ClusterMetaLayout.FLAG_LEAF_CUTOUT : 0);
+            int fBase = bIdx * 6;
+            float minX = bucketBounds[fBase];
+            float minY = bucketBounds[fBase + 1];
+            float minZ = bucketBounds[fBase + 2];
             int extentPack = ClusterMetaLayout.packAabbExtent(
-                res.dirMaxX[dir] - res.dirMinX[dir],
-                res.dirMaxY[dir] - res.dirMinY[dir],
-                res.dirMaxZ[dir] - res.dirMinZ[dir]
+                bucketBounds[fBase + 3] - minX,
+                bucketBounds[fBase + 4] - minY,
+                bucketBounds[fBase + 5] - minZ
             );
-            float minX = res.dirMinX[dir];
-            float minY = res.dirMinY[dir];
-            float minZ = res.dirMinZ[dir];
             while (remaining > 0) {
                 int slice = Math.min(remaining, VBufferWord.MAX_LOCAL_PRIMS);
                 int idx = clusterScratchCount++;
                 ensureClusterCapacity(clusterScratchCount);
                 long addr = clusterScratchBuf + (long) idx * ClusterMetaLayout.SIZE_BYTES;
-                int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(LAYER_1A_AXIS, dir, slice, baseFlags);
+                int layerAndFlags = ClusterMetaLayout.packLayerAndFlags(LAYER_1A_AXIS, faceDir, slice, baseFlags);
                 ClusterMetaLayout.write(addr, layerAndFlags, cursor, 0, 0, minX, minY, minZ, extentPack);
                 cursor += slice;
                 remaining -= slice;

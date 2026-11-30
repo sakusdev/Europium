@@ -14,12 +14,14 @@ class FallbackBypassContractTest {
     @BeforeEach
     void setUp() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
     @AfterEach
     void tearDown() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
@@ -56,6 +58,33 @@ class FallbackBypassContractTest {
         assertTrue(RendererFallbackHooks.shouldInterceptMeshing());
         assertTrue(RendererFallbackHooks.shouldCancelSodiumDraw());
         assertTrue(RendererFallbackHooks.shouldExecuteMvpRender());
+        assertTrue(RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload());
+    }
+
+    @Test
+    void suppressSodiumOpaqueUploadDefaultsTrueSupportsOverridesAndNeverTriggersUnderFallback() {
+        assertTrue(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled(null, null));
+        assertFalse(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled("false", null));
+        assertFalse(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled(null, "0"));
+        assertTrue(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled("true", "0"));
+        assertTrue(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled(null, "1"));
+        assertTrue(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled());
+
+        // Under FALLBACK_SODIUM (forced or locked), suppression MUST NEVER trigger
+        System.setProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY, "true");
+        IrisOptimizeBootstrap.evaluateGlLimits(FallbackBypassContractTest::passingGl46Limits);
+        assertFalse(RendererFallbackHooks.shouldCancelSodiumDraw());
+        assertFalse(RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload());
+
+        // Active GL 4.6 enables suppression by default and respects property=false override
+        System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
+        IrisOptimizeBootstrap.resetForTesting();
+        IrisOptimizeBootstrap.evaluateGlLimits(FallbackBypassContractTest::passingGl46Limits);
+        assertTrue(RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload());
+
+        System.setProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY, "false");
+        assertFalse(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled());
+        assertFalse(RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload());
     }
 
     private static GlCapabilityLimits passingGl46Limits() {

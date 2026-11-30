@@ -18,6 +18,9 @@ import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.BuilderTaskOutput;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
+import net.caffeinemc.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts;
+import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
@@ -368,6 +371,40 @@ public final class IrisOptimizeWorldRenderer {
         }
     }
 
+    /**
+     * Removes and frees Sodium's redundant {@code SOLID} and {@code CUTOUT} vertex buffers from
+     * filtered {@link ChunkBuildOutput} results once captured by our pipeline, leaving
+     * {@code TRANSLUCENT}, {@code translucentData}, {@code info} (occlusion graph), and
+     * {@code FALLBACK_SODIUM} completely untouched.
+     */
+    public static void suppressSodiumOpaqueAndCutoutMeshes(List<BuilderTaskOutput> filteredResults) {
+        if (filteredResults == null || filteredResults.isEmpty()) {
+            return;
+        }
+        for (int i = 0, n = filteredResults.size(); i < n; i++) {
+            BuilderTaskOutput out = filteredResults.get(i);
+            if (!(out instanceof ChunkBuildOutput buildOutput)) {
+                continue;
+            }
+            Map<TerrainRenderPass, BuiltSectionMeshParts> meshes = buildOutput.meshes;
+            if (meshes == null || meshes.isEmpty()) {
+                continue;
+            }
+            try {
+                BuiltSectionMeshParts solid = meshes.remove(DefaultTerrainRenderPasses.SOLID);
+                if (solid != null && solid.getVertexData() != null) {
+                    solid.getVertexData().free();
+                }
+                BuiltSectionMeshParts cutout = meshes.remove(DefaultTerrainRenderPasses.CUTOUT);
+                if (cutout != null && cutout.getVertexData() != null) {
+                    cutout.getVertexData().free();
+                }
+            } catch (UnsupportedOperationException ignored) {
+                // Guard cleanly if a caller/mod supplies an unmodifiable mesh map.
+            }
+        }
+    }
+
     public int drainPendingUploadsWithinBudget(MvpRenderPipeline active, long budgetNs, boolean ensureAtLeastOne) {
         if (pendingUploadQueue.isEmpty()) {
             return 0;
@@ -562,12 +599,13 @@ public final class IrisOptimizeWorldRenderer {
             && staged.sectionId() == sectionId
             && active.workerStagingPool().isSlotCycleValid(staged.slot(), staged.slotCycle());
         int cursor = startQuadOffset;
-        for (int dir = 0; dir < 6; dir++) {
-            int bIdx = bucketBase + dir;
+        for (int slot = 0; slot < SectionMeshPayload.AXIS_BUCKETS_PER_CATEGORY; slot++) {
+            int bIdx = bucketBase + slot;
             int count = payload.axisBucketCount(bIdx);
             if (count <= 0) {
                 continue;
             }
+            int faceDir = slot < 6 ? slot : -1;
             long byteOffset = (long) cursor * PackedAxisQuadLayout.SIZE_BYTES;
             float minX = payload.axisBucketMinX(bIdx);
             float minY = payload.axisBucketMinY(bIdx);
@@ -580,7 +618,7 @@ public final class IrisOptimizeWorldRenderer {
                     sectionId,
                     MvpRenderPipeline.LAYER_1A_AXIS,
                     cutout,
-                    dir,
+                    faceDir,
                     leafCutout,
                     staged.slot(),
                     staged.bufferOffset() + byteOffset,
@@ -598,7 +636,7 @@ public final class IrisOptimizeWorldRenderer {
                     hostPtr + byteOffset,
                     count,
                     cutout,
-                    dir,
+                    faceDir,
                     leafCutout,
                     minX,
                     minY,

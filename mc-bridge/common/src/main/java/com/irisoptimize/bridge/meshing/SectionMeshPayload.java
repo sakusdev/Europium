@@ -65,10 +65,12 @@ public final class SectionMeshPayload implements AutoCloseable {
         }
     }
 
+    public static final int AXIS_BUCKETS_PER_CATEGORY = 7; // 0..5 directional + 6 combined non-directional tiny bucket
+    public static final int AXIS_BUCKET_TINY_OFFSET = 6;
     public static final int AXIS_BUCKET_OPAQUE_BASE = 0;
-    public static final int AXIS_BUCKET_CUTOUT_BASE = 6;
-    public static final int AXIS_BUCKET_LEAF_CUTOUT_BASE = 12;
-    public static final int TOTAL_AXIS_DIR_BUCKETS = 18;
+    public static final int AXIS_BUCKET_CUTOUT_BASE = 7;
+    public static final int AXIS_BUCKET_LEAF_CUTOUT_BASE = 14;
+    public static final int TOTAL_AXIS_DIR_BUCKETS = 21;
     public static final int LIGHT_POOL_MAX_BUFFERS = 512;
 
     private static final ConcurrentLinkedQueue<byte[]> LIGHT_BUFFER_POOL = new ConcurrentLinkedQueue<>();

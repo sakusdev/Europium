@@ -1,6 +1,7 @@
 package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.bridge.IrisOptimizeBootstrap;
+import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
@@ -317,6 +318,114 @@ class GreedyAxisMesherTest {
                 assertEquals(16, PackedAxisQuadLayout.unpackWidth(posAndSize));
                 assertEquals(16, PackedAxisQuadLayout.unpackHeight(posAndSize));
                 assertEquals(PackedAxisQuadLayout.TINT_GRASS, PackedAxisQuadLayout.unpackTintType(posAndSize));
+            }
+        }
+    }
+
+    @Test
+    void mergesMultipleTinyDirectionalBucketsWhilePreservingLargeAndSoloDirectionalBuckets() {
+        SpriteMaterialMapper mapper = new SpriteMaterialMapper(64);
+        int matStone = mapper.getOrRegister(0.0f, 0.0f, 0.25f, 0.25f, 0.0f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+        int matCutout = mapper.getOrRegister(0.25f, 0.0f, 0.25f, 0.25f, 0.5f, SpriteMaterialMapper.DEFAULT_TINT_WHITE);
+
+        try (MeshingCaptureContext ctx = new MeshingCaptureContext(mapper)) {
+            ctx.beginSection(2, 4, -1);
+
+            // 20 distinct non-mergeable opaque +Y quads (dir 1 >= 16 -> MUST keep explicit faceDir 1)
+            for (int i = 0; i < 20; i++) {
+                int x = (i * 2) & 15;
+                int z = (i >> 3) * 2;
+                int mat = mapper.getOrRegister(
+                    "stone_" + i, (i & 3) * 0.1f, 0.0f, 0.1f, 0.1f, 0.0f,
+                    SpriteMaterialMapper.DEFAULT_TINT_WHITE, PackedAxisQuadLayout.TINT_NONE, true
+                );
+                SectionQuadClassifier.classifyAndEmit(
+                    x, 5.0f, z, 0.0f, 0.0f,
+                    x, 5.0f, z + 1.0f, 0.0f, 1.0f,
+                    x + 1.0f, 5.0f, z + 1.0f, 1.0f, 1.0f,
+                    x + 1.0f, 5.0f, z, 1.0f, 0.0f,
+                    mat, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                );
+            }
+
+            // Tiny opaque buckets across 3 directions: -Y (dir 0: 2 quads), -Z (dir 2: 3 quads), -X (dir 4: 1 quad)
+            for (int i = 0; i < 2; i++) {
+                SectionQuadClassifier.classifyAndEmit(
+                    i * 3.0f, 2.0f, 1.0f, 0f, 0f,
+                    i * 3.0f + 1.0f, 2.0f, 1.0f, 1f, 0f,
+                    i * 3.0f + 1.0f, 2.0f, 2.0f, 1f, 1f,
+                    i * 3.0f, 2.0f, 2.0f, 0f, 1f,
+                    matStone, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                );
+            }
+            for (int i = 0; i < 3; i++) {
+                SectionQuadClassifier.classifyAndEmit(
+                    i * 2.0f + 1.0f, 3.0f, 8.0f, 0f, 0f,
+                    i * 2.0f + 1.0f, 4.0f, 8.0f, 0f, 1f,
+                    i * 2.0f, 4.0f, 8.0f, 1f, 1f,
+                    i * 2.0f, 3.0f, 8.0f, 1f, 0f,
+                    matStone, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+                );
+            }
+            SectionQuadClassifier.classifyAndEmit(
+                10.0f, 6.0f, 3.0f, 0f, 0f,
+                10.0f, 6.0f, 4.0f, 1f, 0f,
+                10.0f, 7.0f, 4.0f, 1f, 1f,
+                10.0f, 7.0f, 3.0f, 0f, 1f,
+                matStone, 0, 0, false, false, false, false, 15, 0, true, false, ctx
+            );
+
+            // Solo tiny cutout bucket in +Z (dir 3: 4 quads) -> MUST NOT be merged when tinyBucketCount < 2
+            for (int i = 0; i < 4; i++) {
+                SectionQuadClassifier.classifyAndEmit(
+                    i * 2.0f, 1.0f, 12.0f, 0f, 0f,
+                    i * 2.0f + 1.0f, 1.0f, 12.0f, 1f, 0f,
+                    i * 2.0f + 1.0f, 2.0f, 12.0f, 1f, 1f,
+                    i * 2.0f, 2.0f, 12.0f, 0f, 1f,
+                    matCutout, 0, 0, true, false, false, false, 15, 0, true, false, ctx
+                );
+            }
+
+            try (SectionMeshPayload payload = ctx.buildPayloadAndReset()) {
+                assertNotNull(payload);
+                assertEquals(26, payload.axisOpaqueCount());
+                assertEquals(4, payload.axisCutoutCount());
+
+                // Opaque: dir 1 kept as 20 directional quads; dirs 0, 2, 4 merged into trailing tiny slot 6 (6 quads)
+                assertEquals(20, payload.axisBucketCount(SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE + 1));
+                assertEquals(0, payload.axisBucketCount(SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE + 0));
+                assertEquals(0, payload.axisBucketCount(SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE + 2));
+                assertEquals(0, payload.axisBucketCount(SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE + 4));
+                int tinyIdx = SectionMeshPayload.AXIS_BUCKET_OPAQUE_BASE + SectionMeshPayload.AXIS_BUCKET_TINY_OFFSET;
+                assertEquals(6, payload.axisBucketCount(tinyIdx));
+                assertEquals(0.0f, payload.axisBucketMinX(tinyIdx));
+                assertEquals(2.0f, payload.axisBucketMinY(tinyIdx));
+                assertEquals(1.0f, payload.axisBucketMinZ(tinyIdx));
+                assertEquals(10.0f, payload.axisBucketMaxX(tinyIdx));
+                assertEquals(7.0f, payload.axisBucketMaxY(tinyIdx));
+                assertEquals(8.0f, payload.axisBucketMaxZ(tinyIdx));
+
+                // Cutout: solo tiny dir 3 stays directional, tiny slot remains 0
+                assertEquals(4, payload.axisBucketCount(SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE + 3));
+                assertEquals(0, payload.axisBucketCount(
+                    SectionMeshPayload.AXIS_BUCKET_CUTOUT_BASE + SectionMeshPayload.AXIS_BUCKET_TINY_OFFSET));
+
+                // ClusterMeta count shrunk from 5 (1 large + 3 tiny + 1 cutout) to 3 (1 large + 1 combined tiny + 1 cutout)
+                assertEquals(3, payload.clusterMetaCount());
+                long meta0 = payload.clusterMetaPtr();
+                long meta1 = meta0 + ClusterMetaLayout.SIZE_BYTES;
+                long meta2 = meta0 + 2L * ClusterMetaLayout.SIZE_BYTES;
+
+                assertTrue((ClusterMetaLayout.readFlags(meta0) & ClusterMetaLayout.FLAG_HAS_FACE_DIR) != 0);
+                assertEquals(1, ClusterMetaLayout.readFaceDir(meta0));
+                assertEquals(20, ClusterMetaLayout.readPrimCount(meta0));
+
+                assertEquals(0, ClusterMetaLayout.readFlags(meta1) & ClusterMetaLayout.FLAG_HAS_FACE_DIR);
+                assertEquals(6, ClusterMetaLayout.readPrimCount(meta1));
+
+                assertTrue((ClusterMetaLayout.readFlags(meta2) & ClusterMetaLayout.FLAG_HAS_FACE_DIR) != 0);
+                assertEquals(3, ClusterMetaLayout.readFaceDir(meta2));
+                assertEquals(4, ClusterMetaLayout.readPrimCount(meta2));
             }
         }
     }

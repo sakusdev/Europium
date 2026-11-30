@@ -131,7 +131,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final int LAYER_1A_AXIS = 0;
     public static final int LAYER_1B_SUBVOXEL = 1;
     public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 16.0f;
-    private static final long INDIRECT_COMMAND_BUFFER_BYTES = 80L * 16L;
+    private static final long INDIRECT_COMMAND_BUFFER_BYTES = 88L * 16L;
     private static final long INDIRECT_COUNT_BUFFER_BYTES = 128L * 4L;
     private static final long SPD_COUNTER_BUFFER_BYTES = 16L;
     private static final long TILE_DISPATCH_INDIRECT_BYTES = 6L * 16L;
@@ -143,6 +143,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private static final long CMD_OFFSET_PASS2B_CULL_DISPATCH = 73L * 16L;
     private static final long CMD_OFFSET_END_HIZ_COPY_DISPATCH = 74L * 16L;
     private static final long CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE = 75L * 16L;
+    private static final long CMD_OFFSET_PASS2B_HIZ_COPY_DISPATCH = 79L * 16L;
+    private static final long CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE = 80L * 16L;
     private static final long CNT_OFFSET_OPAQUE_2A = 0L;
     private static final long CNT_OFFSET_CUTOUT_2A = 4L;
     private static final long CNT_OFFSET_OPAQUE_2B = 8L;
@@ -286,6 +288,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private long subVoxelQuadMirrorPtr;
     private long clusterMetaMirrorPtr;
     private long sectionVisMirrorPtr;
+    private long sectionVisScratchPtr;
 
     private int axisQuadCapacity;
     private int subVoxelQuadCapacity;
@@ -334,6 +337,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private boolean fastStateGuard;
     private long lastFrameDmaBytes;
     private int lastVisibleSectionCount;
+
+    private int staticFrameStreak;
+    private boolean frameWorldDirty;
+    private boolean currentFrameStaticHiZValid;
+    private boolean hasPrevCameraSnapshot;
+    private int prevStaticCamBlockX;
+    private int prevStaticCamBlockY;
+    private int prevStaticCamBlockZ;
+    private float prevStaticCamFracX;
+    private float prevStaticCamFracY;
+    private float prevStaticCamFracZ;
+    private final float[] prevStaticCurrViewProj = new float[16];
 
     private int opaqueAxisCount;
     private int opaqueSubVoxelCount;
@@ -504,6 +519,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
             this.clusterMetaMirrorPtr = MemoryUtil.nmemCalloc(clusterCapacity, ClusterMetaLayout.SIZE_BYTES);
             this.sectionVisMirrorPtr = MemoryUtil.nmemCalloc(sectionVisWordCapacity, 4L);
+            this.sectionVisScratchPtr = MemoryUtil.nmemCalloc(sectionVisWordCapacity, 4L);
 
             this.clusterSectionIds = new int[clusterCapacity];
             this.clusterLayerKinds = new int[clusterCapacity];
@@ -646,6 +662,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.hiZCullingEnabled = enabled;
         if (!enabled) {
             this.hasPrevHiZ = false;
+            this.staticFrameStreak = 0;
         }
     }
 
@@ -655,6 +672,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public void resetHiZHistory() {
         this.hasPrevHiZ = false;
+        this.staticFrameStreak = 0;
     }
 
     public void setProfilingEnabled(boolean enabled) {
@@ -757,12 +775,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public void updateVisibleSections(SectionVisibilityPredicate predicate) {
         ensureOpen();
         if (predicate == null) {
+            if (useSectionVisMask) {
+                frameWorldDirty = true;
+            }
             useSectionVisMask = false;
             lastVisibleSectionCount = sectionTable.loadedSectionCount();
             return;
         }
         ensureSectionVisCapacity();
-        MemoryUtil.memSet(sectionVisMirrorPtr, 0, (long) sectionVisWordCapacity * 4L);
+        long byteLen = (long) sectionVisWordCapacity * 4L;
+        MemoryUtil.memSet(sectionVisScratchPtr, 0, byteLen);
         int loadedCount = sectionTable.loadedSectionCount();
         int visCount = 0;
         for (int i = 0; i < loadedCount; i++) {
@@ -774,14 +796,28 @@ public final class MvpRenderPipeline implements AutoCloseable {
             )) {
                 int wordIdx = secId >>> 5;
                 int bit = 1 << (secId & 31);
-                long addr = sectionVisMirrorPtr + (long) wordIdx * 4L;
+                long addr = sectionVisScratchPtr + (long) wordIdx * 4L;
                 MemoryUtil.memPutInt(addr, MemoryUtil.memGetInt(addr) | bit);
                 visCount++;
             }
         }
+        boolean changed = !useSectionVisMask;
+        if (!changed) {
+            for (int w = 0; w < sectionVisWordCapacity; w++) {
+                long off = (long) w * 4L;
+                if (MemoryUtil.memGetInt(sectionVisScratchPtr + off) != MemoryUtil.memGetInt(sectionVisMirrorPtr + off)) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            MemoryUtil.memCopy(sectionVisScratchPtr, sectionVisMirrorPtr, byteLen);
+            sectionVisDirty = true;
+            frameWorldDirty = true;
+        }
         lastVisibleSectionCount = visCount;
         useSectionVisMask = true;
-        sectionVisDirty = true;
     }
 
     /**
@@ -1377,6 +1413,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     );
                 }
 
+                boolean worldDirty = frameWorldDirty
+                    || dmaBytes > FrameUboLayout.SIZE_BYTES
+                    || workerCopied > 0
+                    || lastIdleDefragMoves > 0
+                    || dirtyGridCells > 0;
+                boolean cameraChanged = isCameraChanged(externalFrameState);
+                if (cameraChanged || worldDirty || !hasPrevHiZ || !hiZCullingEnabled) {
+                    staticFrameStreak = 0;
+                } else {
+                    staticFrameStreak++;
+                }
+                snapshotStaticCameraState(externalFrameState);
+                frameWorldDirty = false;
+                currentFrameStaticHiZValid = (staticFrameStreak >= 2 && hasPrevHiZ && hiZCullingEnabled);
+
                 profiler.endPass(subUploadDefragHandle);
                 subUploadDefragEnded = true;
 
@@ -1610,11 +1661,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass2bHiZ(RenderGraphExecutor.PassContext ctx) {
-        if (!hiZCullingEnabled) {
+        if (!hiZCullingEnabled || clusterHighWaterMark <= 0) {
             return;
         }
         int depthTex = ctx.resourceHandle(RES_DEPTH);
-        buildHiZPyramid(depthTex, currHiZTex, false);
+        buildHiZPyramid(
+            depthTex,
+            currHiZTex,
+            true,
+            CMD_OFFSET_PASS2B_HIZ_COPY_DISPATCH,
+            CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE
+        );
     }
 
     private void executePass2bCull(RenderGraphExecutor.PassContext ctx) {
@@ -1771,7 +1828,13 @@ public final class MvpRenderPipeline implements AutoCloseable {
             return;
         }
         int depthTex = ctx.resourceHandle(RES_DEPTH);
-        buildHiZPyramid(depthTex, currHiZTex, true);
+        buildHiZPyramid(
+            depthTex,
+            currHiZTex,
+            true,
+            CMD_OFFSET_END_HIZ_COPY_DISPATCH,
+            CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE
+        );
         GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
 
@@ -1796,6 +1859,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                         spdStepSrcLevels[2],
                         spdStepSrcLevels[3]
                     );
+                    GL41C.glProgramUniform1ui(finalizeIndirectProgram, 2, currentFrameStaticHiZValid ? 1 : 0);
                     GL43C.glDispatchCompute(1, 1, 1);
                 } finally {
                     profiler.endPass(finHandle);
@@ -1809,7 +1873,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.useProgram(prepareCompactProgram);
             tracker.bindSsboBase(0, drawIndirectBuffer.id());
             tracker.bindSsboBase(1, indirectCountBuffer.id());
-            GL41C.glProgramUniform2ui(prepareCompactProgram, 0, passIdx, compactedPrimCapacity);
+            GL41C.glProgramUniform4ui(prepareCompactProgram, 0, passIdx, compactedPrimCapacity, activeWidth, activeHeight);
+            GL41C.glProgramUniform4ui(prepareCompactProgram, 1, hiZCullingEnabled ? 1 : 0, spdStepCount, 0, 0);
+            GL41C.glProgramUniform4ui(
+                prepareCompactProgram,
+                2,
+                spdStepSrcLevels[0],
+                spdStepSrcLevels[1],
+                spdStepSrcLevels[2],
+                spdStepSrcLevels[3]
+            );
             GL43C.glDispatchCompute(1, 1, 1);
             GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
         } finally {
@@ -1853,21 +1926,28 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 spdStepSrcLevels[2],
                 spdStepSrcLevels[3]
             );
+            GL41C.glProgramUniform1ui(finalizeIndirectProgram, 2, currentFrameStaticHiZValid ? 1 : 0);
             GL43C.glDispatchCompute(1, 1, 1);
         } finally {
             profiler.endPass(finHandle);
         }
     }
 
-    private void buildHiZPyramid(int depthTex, GlTexture2D hiZTex, boolean indirect) {
+    private void buildHiZPyramid(
+        int depthTex,
+        GlTexture2D hiZTex,
+        boolean indirect,
+        long copyCmdOffset,
+        long spdCmdBaseOffset
+    ) {
         tracker.useProgram(depthCopyHiZProgram);
         tracker.bindTextureUnit(0, depthTex);
         tracker.bindImageTexture(1, hiZTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F);
         if (indirect) {
-            validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_END_HIZ_COPY_DISPATCH);
+            validateIndirectDispatch(drawIndirectBuffer, copyCmdOffset);
             GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
             try {
-                GL43C.glDispatchComputeIndirect(CMD_OFFSET_END_HIZ_COPY_DISPATCH);
+                GL43C.glDispatchComputeIndirect(copyCmdOffset);
             } finally {
                 GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
             }
@@ -1909,7 +1989,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 GL41C.glProgramUniform2ui(spdHiZProgram, 2, srcW, srcH);
 
                 if (indirect) {
-                    long dispatchOffset = CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE + (long) s * 16L;
+                    long dispatchOffset = spdCmdBaseOffset + (long) s * 16L;
                     validateIndirectDispatch(drawIndirectBuffer, dispatchOffset);
                     GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
                     try {
@@ -2390,6 +2470,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         long oldBytes = (long) sectionVisWordCapacity * 4L;
         long newBytes = (long) requiredWords * 4L;
         sectionVisMirrorPtr = reallocAndZeroTail(sectionVisMirrorPtr, oldBytes, newBytes);
+        sectionVisScratchPtr = reallocAndZeroTail(sectionVisScratchPtr, oldBytes, newBytes);
         sectionVisBitsetBuffer = growGpuBuffer(sectionVisBitsetBuffer, newBytes, "sectionVisBitsetBuffer");
         sectionVisWordCapacity = requiredWords;
         sectionVisDirty = true;
@@ -2554,7 +2635,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ))
             .addPass(new RenderGraphPass(
                 PASS_2B_HIZ,
-                Set.of(RES_DEPTH),
+                Set.of(RES_DEPTH, RES_DRAW_INDIRECT),
                 Set.of(RES_CURR_HIZ),
                 false,
                 1,
@@ -2655,6 +2736,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             PASS_2B_HIZ,
             List.of(
                 ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
                 ResourceAccess.write(RES_CURR_HIZ, ResourceAccess.ResourceStage.IMAGE)
             ),
             this::executePass2bHiZ
@@ -2750,6 +2832,44 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.prevHiZTex = createHiZTexture(width, height, hiZMipLevels);
         this.currHiZTex = createHiZTexture(width, height, hiZMipLevels);
         this.hasPrevHiZ = false;
+        this.staticFrameStreak = 0;
+        this.hasPrevCameraSnapshot = false;
+    }
+
+    private boolean isCameraChanged(CameraRelativeFrameState state) {
+        if (!hasPrevCameraSnapshot) {
+            return true;
+        }
+        if (state.camBlockX() != prevStaticCamBlockX
+            || state.camBlockY() != prevStaticCamBlockY
+            || state.camBlockZ() != prevStaticCamBlockZ
+            || Float.floatToRawIntBits(state.camFracX()) != Float.floatToRawIntBits(prevStaticCamFracX)
+            || Float.floatToRawIntBits(state.camFracY()) != Float.floatToRawIntBits(prevStaticCamFracY)
+            || Float.floatToRawIntBits(state.camFracZ()) != Float.floatToRawIntBits(prevStaticCamFracZ)) {
+            return true;
+        }
+        float[] currVp = state.currViewProj();
+        for (int i = 0; i < 16; i++) {
+            if (Float.floatToRawIntBits(currVp[i]) != Float.floatToRawIntBits(prevStaticCurrViewProj[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void snapshotStaticCameraState(CameraRelativeFrameState state) {
+        this.prevStaticCamBlockX = state.camBlockX();
+        this.prevStaticCamBlockY = state.camBlockY();
+        this.prevStaticCamBlockZ = state.camBlockZ();
+        this.prevStaticCamFracX = state.camFracX();
+        this.prevStaticCamFracY = state.camFracY();
+        this.prevStaticCamFracZ = state.camFracZ();
+        System.arraycopy(state.currViewProj(), 0, this.prevStaticCurrViewProj, 0, 16);
+        this.hasPrevCameraSnapshot = true;
+    }
+
+    public int staticFrameStreak() {
+        return staticFrameStreak;
     }
 
     private GlTexture2D createHiZTexture(int width, int height, int levels) {
@@ -3454,6 +3574,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(subVoxelQuadMirrorPtr);
             MemoryUtil.nmemFree(clusterMetaMirrorPtr);
             MemoryUtil.nmemFree(sectionVisMirrorPtr);
+            MemoryUtil.nmemFree(sectionVisScratchPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
             MemoryUtil.memFree(counterReadbackScratch);

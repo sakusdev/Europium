@@ -13,7 +13,9 @@ layout(std430, binding = 1) buffer IndirectCountBuffer {
     uint b_IndirectCounts[];
 };
 
-layout(location = 0) uniform uvec2 u_Params; // x=passIndex (0=Pass2a, 1=Pass2b), y=compactedPrimCapacity
+layout(location = 0) uniform uvec4 u_Params;        // x=passIndex (0=Pass2a, 1=Pass2b), y=compactedPrimCapacity, z=width, w=height
+layout(location = 1) uniform uvec4 u_HiZParams;     // x=hiZEnabled, y=spdStepCount, z=0, w=0
+layout(location = 2) uniform uvec4 u_SpdStepLevels; // srcLevel for up to 4 Pass 2b Hi-Z SPD dispatches
 
 void main() {
     uint passIdx = u_Params.x;
@@ -50,6 +52,29 @@ void main() {
         b_IndirectCmds[73].instanceCount = 1u;
         b_IndirectCmds[73].first = 1u;
         b_IndirectCmds[73].baseInstance = 0u;
+
+        bool buildPass2bHiZ = (candCount > 0u) && (u_HiZParams.x != 0u);
+        if (buildPass2bHiZ) {
+            uint w = u_Params.z;
+            uint h = u_Params.w;
+            b_IndirectCmds[79] = DrawArraysIndirectCommand((w + 7u) >> 3u, (h + 7u) >> 3u, 1u, 0u);
+            uint stepCount = min(u_HiZParams.y, 4u);
+            for (uint s = 0u; s < 4u; s++) {
+                if (s < stepCount) {
+                    uint srcLvl = u_SpdStepLevels[s];
+                    uint srcW = max(1u, w >> srcLvl);
+                    uint srcH = max(1u, h >> srcLvl);
+                    b_IndirectCmds[80u + s] = DrawArraysIndirectCommand((srcW + 63u) >> 6u, (srcH + 63u) >> 6u, 1u, 0u);
+                } else {
+                    b_IndirectCmds[80u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+                }
+            }
+        } else {
+            b_IndirectCmds[79] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+            for (uint s = 0u; s < 4u; s++) {
+                b_IndirectCmds[80u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+            }
+        }
     } else {
         uint base2a = b_IndirectCounts[CNT_PASS2A_TOTAL_PRIMS];
         b_IndirectCounts[CNT_PASS2B_TOTAL_PRIMS] = (cursor >= base2a) ? (cursor - base2a) : 0u;

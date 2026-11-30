@@ -42,6 +42,9 @@ public abstract class RenderSectionManagerMixin {
         List<BuilderTaskOutput> filtered = original.call(results);
         if (RendererFallbackHooks.shouldInterceptMeshing()) {
             IrisOptimizeWorldRenderer.getInstance().uploadSectionPayloads(filtered);
+            if (RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload()) {
+                IrisOptimizeWorldRenderer.suppressSodiumOpaqueAndCutoutMeshes(filtered);
+            }
         }
         return filtered;
     }

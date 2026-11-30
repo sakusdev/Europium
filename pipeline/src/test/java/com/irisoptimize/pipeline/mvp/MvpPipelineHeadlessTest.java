@@ -2344,7 +2344,7 @@ class MvpPipelineHeadlessTest {
                         GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntReadback);
                         assertEquals(2, cntReadback.get(5), "Frame 0 has no prevHiZ -> both clusters pass Pass 2a");
                         assertEquals(0, cntReadback.get(6));
-                        assertEquals(1, cntReadback.get(17), "Frame 0 has 0 cutouts & 0 pass2b opaque -> end Hi-Z skipped");
+                        assertEquals(0, cntReadback.get(17), "Frame 0 skips Pass 2b Hi-Z (candCount==0) and builds End-Hi-Z to seed prevHiZ");
 
                         // Frame 1: slight move to (8.05, 72, 20), far red quad STILL occluded by near green wall
                         pipeline.frameState().updateFromMatrices(8.05, 72.0, 20.0, 8.0, 72.0, 20.0, view, view, proj);
@@ -4131,6 +4131,376 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(rgbaReadback);
                         MemoryUtil.memFree(depthReadback);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void sixtyFourThreadCompactionMatchesReferenceFor1To128PrimitivesUnderBothSubgroupAndFallback() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-step3-compact64-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                GlslPreprocessor pre = new GlslPreprocessor((cur, inc) -> {
+                    String path = inc.startsWith("shaders/") ? inc : "shaders/" + inc;
+                    try (InputStream in = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream(path)) {
+                        if (in == null) {
+                            return null;
+                        }
+                        return new GlslPreprocessor.ResolvedInclude(path, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                    }
+                });
+                GlShaderCompiler compiler = new GlShaderCompiler(pre);
+                String compactSrc;
+                try (InputStream in = MvpPipelineHeadlessTest.class.getClassLoader().getResourceAsStream("shaders/cull/compact_prims.comp")) {
+                    assertNotNull(in);
+                    compactSrc = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+
+                List<Boolean> modes = new ArrayList<>();
+                modes.add(Boolean.FALSE); // Shared-memory 64-element fallback (always tested)
+                if (GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported()) {
+                    modes.add(Boolean.TRUE); // Subgroup path when supported
+                }
+
+                int[] primCountsToTest = {1, 17, 63, 64, 65, 97, 127, 128};
+                int totalPrims = 0;
+                for (int pc : primCountsToTest) {
+                    totalPrims += pc;
+                }
+
+                for (boolean useSubgroup : modes) {
+                    int prog = compiler.compileCompute("shaders/cull/compact_prims.comp", compactSrc, Map.of(), false, useSubgroup);
+                    try (
+                        GlBuffer clusterMetaBuf = new GlBuffer();
+                        GlBuffer visClusterBuf = new GlBuffer();
+                        GlBuffer workQueueBuf = new GlBuffer();
+                        GlBuffer compactedPrimBuf = new GlBuffer();
+                        GlBuffer indirectCmdBuf = new GlBuffer();
+                        GlBuffer indirectCntBuf = new GlBuffer()
+                    ) {
+                        int n = primCountsToTest.length;
+                        clusterMetaBuf.allocateImmutable(
+                            (long) n * com.irisoptimize.coregl.layout.ClusterMetaLayout.SIZE_BYTES,
+                            org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT
+                        );
+                        visClusterBuf.allocateImmutable((long) n * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+                        workQueueBuf.allocateImmutable((long) n * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+                        compactedPrimBuf.allocateImmutable((long) totalPrims * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+                        indirectCmdBuf.allocateImmutable(36L * 16L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+                        indirectCntBuf.allocateImmutable(128L * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+
+                        ByteBuffer metaBytes = MemoryUtil.memAlloc(n * com.irisoptimize.coregl.layout.ClusterMetaLayout.SIZE_BYTES);
+                        IntBuffer visData = MemoryUtil.memAllocInt(n);
+                        IntBuffer wqData = MemoryUtil.memAllocInt(n);
+                        IntBuffer cntData = MemoryUtil.memAllocInt(128);
+                        IntBuffer cmdData = MemoryUtil.memAllocInt(36 * 4);
+                        IntBuffer primReadback = MemoryUtil.memAllocInt(totalPrims);
+                        try {
+                            long metaAddr = MemoryUtil.memAddress(metaBytes);
+                            List<GpuCompactionReference.ClusterCandidate> refCandidates = new ArrayList<>();
+                            for (int i = 0; i < n; i++) {
+                                int pc = primCountsToTest[i];
+                                boolean cutout = (i & 1) != 0;
+                                int flags = com.irisoptimize.coregl.layout.ClusterMetaLayout.FLAG_ACTIVE
+                                    | (cutout ? com.irisoptimize.coregl.layout.ClusterMetaLayout.FLAG_CUTOUT : 0);
+                                int layerAndFlags = com.irisoptimize.coregl.layout.ClusterMetaLayout.packLayerAndFlags(0, 0, pc, flags);
+                                com.irisoptimize.coregl.layout.ClusterMetaLayout.write(
+                                    metaAddr + (long) i * com.irisoptimize.coregl.layout.ClusterMetaLayout.SIZE_BYTES,
+                                    layerAndFlags, 0, 1, 0, 0f, 0f, 0f, 0
+                                );
+                                visData.put(i, i);
+                                int slot = cutout ? 16 : 2;
+                                wqData.put(i, (i << 6) | ((slot & 0x1F) << 1) | (cutout ? 1 : 0));
+                                refCandidates.add(new GpuCompactionReference.ClusterCandidate(
+                                    i, 0, pc, cutout, cutout ? 10f : 10f, true, false
+                                ));
+                            }
+
+                            int slot2Prims = 0;
+                            int slot16Prims = 0;
+                            for (int i = 0; i < n; i++) {
+                                if ((i & 1) == 0) slot2Prims += primCountsToTest[i];
+                                else slot16Prims += primCountsToTest[i];
+                            }
+
+                            for (int i = 0; i < 128; i++) cntData.put(i, 0);
+                            // Slot 2 range: [0, slot2Prims)
+                            cntData.put(56 + 2 * 2, 0);
+                            cntData.put(56 + 2 * 2 + 1, slot2Prims);
+                            // Slot 16 range: [slot2Prims, slot2Prims + slot16Prims)
+                            cntData.put(56 + 16 * 2, slot2Prims);
+                            cntData.put(56 + 16 * 2 + 1, slot2Prims + slot16Prims);
+
+                            for (int i = 0; i < 36 * 4; i++) cmdData.put(i, 0);
+                            cmdData.put(2 * 4 + 1, 1);
+                            cmdData.put(2 * 4 + 2, 0);
+                            cmdData.put(16 * 4 + 1, 1);
+                            cmdData.put(16 * 4 + 2, slot2Prims * 6);
+
+                            GL45C.glNamedBufferSubData(clusterMetaBuf.id(), 0L, metaBytes);
+                            GL45C.glNamedBufferSubData(visClusterBuf.id(), 0L, visData);
+                            GL45C.glNamedBufferSubData(workQueueBuf.id(), 0L, wqData);
+                            GL45C.glNamedBufferSubData(indirectCntBuf.id(), 0L, cntData);
+                            GL45C.glNamedBufferSubData(indirectCmdBuf.id(), 0L, cmdData);
+
+                            GL20C.glUseProgram(prog);
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 0, clusterMetaBuf.id());
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 1, visClusterBuf.id());
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 2, workQueueBuf.id());
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 3, compactedPrimBuf.id());
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 4, indirectCmdBuf.id());
+                            GL45C.glBindBufferBase(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER, 5, indirectCntBuf.id());
+                            GL41C.glProgramUniform1ui(prog, 0, 0);
+                            org.lwjgl.opengl.GL43C.glDispatchCompute(n, 1, 1);
+                            org.lwjgl.opengl.GL42C.glMemoryBarrier(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+                            GL11C.glFinish();
+
+                            GL45C.glGetNamedBufferSubData(indirectCmdBuf.id(), 0L, cmdData);
+                            GL45C.glGetNamedBufferSubData(compactedPrimBuf.id(), 0L, primReadback);
+
+                            assertEquals(slot2Prims * 6, cmdData.get(2 * 4), "Slot 2 count mismatch for useSubgroup=" + useSubgroup);
+                            assertEquals(slot16Prims * 6, cmdData.get(16 * 4), "Slot 16 count mismatch for useSubgroup=" + useSubgroup);
+
+                            // Verify every single compacted word across <= 64 and 65..128 primitives
+                            GpuCompactionReference.SimulationResult refSim =
+                                GpuCompactionReference.simulateTwoPass(refCandidates, n, totalPrims);
+                            assertEquals(totalPrims, refSim.compactedPrims().length);
+
+                            int[] seenCounts = new int[n];
+                            for (int p = 0; p < totalPrims; p++) {
+                                int word = primReadback.get(p);
+                                int visIdx = VBufferWord.unpackVisibleClusterIdx(word);
+                                int localPrim = VBufferWord.unpackLocalPrimId(word);
+                                boolean cutoutFlag = VBufferWord.unpackFlag(word);
+                                assertTrue(visIdx >= 0 && visIdx < n);
+                                assertEquals((visIdx & 1) != 0, cutoutFlag);
+                                if ((visIdx & 1) == 0) {
+                                    assertTrue(p < slot2Prims, "Opaque prim landed outside slot 2 range");
+                                } else {
+                                    assertTrue(p >= slot2Prims, "Cutout prim landed outside slot 16 range");
+                                }
+                                assertEquals(seenCounts[visIdx], localPrim,
+                                    "Out-of-order localPrimID for cluster " + visIdx + " under useSubgroup=" + useSubgroup);
+                                assertEquals(GpuCompactionReference.packVBufferWord(visIdx, localPrim, cutoutFlag), word);
+                                seenCounts[visIdx]++;
+                            }
+                            for (int i = 0; i < n; i++) {
+                                assertEquals(primCountsToTest[i], seenCounts[i]);
+                            }
+
+                            // Verify slot capacity clamping across wave boundary (cap=70 on 128-prim cluster)
+                            for (int i = 0; i < 128; i++) cntData.put(i, 0);
+                            cntData.put(56 + 2 * 2, 0);
+                            cntData.put(56 + 2 * 2 + 1, 70);
+                            for (int i = 0; i < 36 * 4; i++) cmdData.put(i, 0);
+                            cmdData.put(2 * 4 + 1, 1);
+                            visData.put(0, 0);
+                            wqData.put(0, (0 << 6) | (2 << 1));
+                            com.irisoptimize.coregl.layout.ClusterMetaLayout.write(
+                                metaAddr,
+                                com.irisoptimize.coregl.layout.ClusterMetaLayout.packLayerAndFlags(
+                                    0, 0, 128, com.irisoptimize.coregl.layout.ClusterMetaLayout.FLAG_ACTIVE
+                                ),
+                                0, 1, 0, 0f, 0f, 0f, 0
+                            );
+                            GL45C.glNamedBufferSubData(clusterMetaBuf.id(), 0L, metaBytes);
+                            GL45C.glNamedBufferSubData(visClusterBuf.id(), 0L, visData);
+                            GL45C.glNamedBufferSubData(workQueueBuf.id(), 0L, wqData);
+                            GL45C.glNamedBufferSubData(indirectCntBuf.id(), 0L, cntData);
+                            GL45C.glNamedBufferSubData(indirectCmdBuf.id(), 0L, cmdData);
+                            compactedPrimBuf.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+                            org.lwjgl.opengl.GL43C.glDispatchCompute(1, 1, 1);
+                            org.lwjgl.opengl.GL42C.glMemoryBarrier(org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+                            GL11C.glFinish();
+
+                            GL45C.glGetNamedBufferSubData(indirectCmdBuf.id(), 0L, cmdData);
+                            GL45C.glGetNamedBufferSubData(compactedPrimBuf.id(), 0L, primReadback);
+                            assertEquals(70 * 6, cmdData.get(2 * 4), "Clamped count mismatch for useSubgroup=" + useSubgroup);
+                            for (int p = 0; p < 70; p++) {
+                                assertEquals(GpuCompactionReference.packVBufferWord(0, p, false), primReadback.get(p));
+                            }
+                            assertEquals(0, primReadback.get(70), "Must not write past clamped slot capacity 70");
+                        } finally {
+                            MemoryUtil.memFree(metaBytes);
+                            MemoryUtil.memFree(visData);
+                            MemoryUtil.memFree(wqData);
+                            MemoryUtil.memFree(cntData);
+                            MemoryUtil.memFree(cmdData);
+                            MemoryUtil.memFree(primReadback);
+                        }
+                    } finally {
+                        GL20C.glDeleteProgram(prog);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void stationaryCutoutsSkipEndHiZAndPass2bHiZGatesOnDisoccludedCandidates() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-step3-stationary-hiz-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matCutout = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:cutout_cyan", 0.0f, 0.5f, 0.5f, 0.5f, 0.5f
+                    );
+
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        // Opaque red quad
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 4, 4, 3, false, 0, matRed, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 6f, 8f, 5f);
+                        // Cutout cyan quad in same visible section (must NOT force End-Hi-Z when stationary)
+                        int cutFlags = PackedAxisQuadLayout.packFlags(true, 0, false);
+                        PackedAxisQuadLayout.write(qPtr, 9, 4, 4, 4, 4, 3, false, cutFlags, matCutout, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, true, 3, false, 9f, 4f, 5f, 13f, 8f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
+                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(88 * 4);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        MvpRenderPipeline.SectionVisibilityPredicate allVisible = (sx, sy, sz) -> true;
+                        for (int frame = 0; frame < 4; frame++) {
+                            pipeline.updateVisibleSections(allVisible);
+                            renderAndReadCenter(
+                                pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, frame, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                            );
+                            pipeline.pollCounterReadback();
+                            cntBuf.clear();
+                            GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+                            cmdBuf.clear();
+                            GL45C.glGetNamedBufferSubData(pipeline.drawIndirectBuffer().id(), 0L, cmdBuf);
+
+                            // No disoccluded candidates -> Pass 2b Hi-Z indirect dispatch [79..83] must be zeroed
+                            assertEquals(0, cntBuf.get(7), "Expected 0 disoccluded candidates");
+                            assertEquals(0, cmdBuf.get(79 * 4), "Pass 2b Hi-Z copy dispatch must be 0 when candCount == 0");
+                            assertEquals(0, cmdBuf.get(80 * 4), "Pass 2b Hi-Z SPD dispatch must be 0 when candCount == 0");
+
+                            if (frame < 2) {
+                                assertEquals(0, cntBuf.get(17), "Frame " + frame + " seeds Hi-Z ping-pong pair");
+                            } else {
+                                assertEquals(1, cntBuf.get(17),
+                                    "Stationary frame " + frame + " with cutouts must skip End-Hi-Z");
+                                assertTrue(pipeline.staticFrameStreak() >= 2);
+                            }
+                        }
+                        assertTrue(pipeline.lastEndHiZSkipped());
+
+                        // Pan camera -> staticFrameStreak resets to 0 and End-Hi-Z rebuilds cleanly
+                        pipeline.updateVisibleSections(allVisible);
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX + 1.5, camY, camZ, view, proj, 4, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        pipeline.pollCounterReadback();
+                        cntBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+                        assertEquals(0, pipeline.staticFrameStreak());
+                        assertEquals(0, cntBuf.get(17), "Camera pan must re-enable End-Hi-Z rebuild");
+                        assertFalse(pipeline.lastEndHiZSkipped());
+
+                        int[] redPx = projectWorldPointToPixel(pipeline, 4.0, 70.0, 5.0);
+                        int rIdx = (redPx[1] * WIDTH + redPx[0]) * 4;
+                        assertTrue((colorReadback.get(rIdx) & 0xFF) >= 160);
+
+                        int[] cutPx = projectWorldPointToPixel(pipeline, 11.0, 70.0, 5.0);
+                        int cIdx = (cutPx[1] * WIDTH + cutPx[0]) * 4;
+                        assertTrue((colorReadback.get(cIdx + 2) & 0xFF) >= 160);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(cntBuf);
+                        MemoryUtil.memFree(cmdBuf);
                     }
                 }
                 assertEquals(0, debugMessenger.highOrMediumCount(),

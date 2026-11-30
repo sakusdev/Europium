@@ -16,6 +16,7 @@ layout(std430, binding = 1) buffer IndirectCountBuffer {
 
 layout(location = 0) uniform uvec4 u_Params;        // x=passIndex (0=Pass2a, 1=Pass2b), y=width, z=height, w=endHiZSpdSteps
 layout(location = 1) uniform uvec4 u_SpdStepLevels; // srcLevel for up to 4 End-Hi-Z SPD dispatches
+layout(location = 2) uniform uint u_StaticHiZValid; // 1 when staticFrameStreak >= 2 && hasPrevHiZ
 
 void main() {
     uint passIdx = u_Params.x;
@@ -53,8 +54,10 @@ void main() {
         b_IndirectCounts[CNT_OPAQUE_2B_DRAWS] = opaqueDraws;
         b_IndirectCounts[CNT_CUTOUT_2B_DRAWS] = cutoutDraws;
 
-        uint totalCutoutPrims = b_IndirectCounts[CNT_PASS2A_CUTOUT_PRIM] + b_IndirectCounts[CNT_PASS2B_CUTOUT_PRIM];
-        bool skipEndHiZ = (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u) && (totalCutoutPrims == 0u);
+        bool pass2bHiZBuilt = (b_IndirectCounts[CNT_DISOCCLUDED_CANDS] > 0u);
+        bool skipEndHiZ = pass2bHiZBuilt
+            ? (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u)
+            : (u_StaticHiZValid != 0u);
         b_IndirectCounts[CNT_END_HIZ_SKIPPED] = skipEndHiZ ? 1u : 0u;
 
         if (skipEndHiZ) {

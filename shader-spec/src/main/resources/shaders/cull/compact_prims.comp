@@ -6,10 +6,10 @@
 #include "include/common_structs.glsl"
 #include "include/cull_common.glsl"
 
-// C2 GPU Compaction: 1 visible cluster = 1 workgroup of 128 threads (SPEC C2 + §6 Pass 2a/2b).
+// C2 GPU Compaction: 1 visible cluster = 1 workgroup of 64 threads handling up to 2 primitives each (SPEC C2 + §6 Pass 2a/2b).
 // Pass-local bindings: 6 SSBOs (0..5 <= 8), 0 Compute Texture/Image units (<= 16).
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer ClusterMetaBuffer {
     ClusterMeta b_Clusters[];
@@ -38,10 +38,11 @@ layout(std430, binding = 5) buffer IndirectCountBuffer {
 layout(location = 0) uniform uint u_RawCmdOffset; // 0 for Pass 2a, 18 for Pass 2b
 
 #ifdef USE_SUBGROUP
-shared uint s_SubgroupTotals[32];
+shared uint s_SubgroupTotals[16];
 #else
-shared uint s_Scan[128];
+shared uint s_Scan[64];
 #endif
+shared uint s_Wave0Total;
 shared uint s_PrimBase;
 shared uint s_WritableCount;
 
@@ -56,32 +57,43 @@ void main() {
     ClusterMeta meta = b_Clusters[clusterIdx];
     uint primCount = ((meta.layerAndFlags >> 6u) & 0x7Fu) + 1u;
 
-    uint activeFlag = (t < primCount) ? 1u : 0u;
-    uint inclusive;
+    uint i0 = t;
+    uint i1 = t + 64u;
+    uint flag0 = (i0 < primCount) ? 1u : 0u;
+    uint flag1 = (i1 < primCount) ? 1u : 0u;
+    uint inc0;
+    uint inc1;
 
 #ifdef USE_SUBGROUP
-    uint sgInc = subgroupInclusiveAdd(activeFlag);
-    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
-        s_SubgroupTotals[gl_SubgroupID] = sgInc;
-    }
-    barrier();
-    for (uint offset = 1u; offset < 32u; offset <<= 1u) {
-        uint addVal = 0u;
-        if (t >= offset && t < gl_NumSubgroups) {
-            addVal = s_SubgroupTotals[t - offset];
+    uint sgInc0 = subgroupInclusiveAdd(flag0);
+    uint sgInc1 = subgroupInclusiveAdd(flag1);
+    if (gl_NumSubgroups == 1u) {
+        inc0 = sgInc0;
+        inc1 = sgInc1;
+    } else {
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u && gl_SubgroupID < 16u) {
+            s_SubgroupTotals[gl_SubgroupID] = sgInc0 | (sgInc1 << 16u);
         }
         barrier();
-        if (t >= offset && t < gl_NumSubgroups) {
-            s_SubgroupTotals[t] += addVal;
+        for (uint offset = 1u; offset < gl_NumSubgroups; offset <<= 1u) {
+            uint addVal = 0u;
+            if (t >= offset && t < gl_NumSubgroups) {
+                addVal = s_SubgroupTotals[t - offset];
+            }
+            barrier();
+            if (t >= offset && t < gl_NumSubgroups) {
+                s_SubgroupTotals[t] += addVal;
+            }
+            barrier();
         }
-        barrier();
+        uint sgBase = (gl_SubgroupID > 0u) ? s_SubgroupTotals[gl_SubgroupID - 1u] : 0u;
+        inc0 = (sgBase & 0xFFFFu) + sgInc0;
+        inc1 = (sgBase >> 16u) + sgInc1;
     }
-    uint sgBase = (gl_SubgroupID > 0u) ? s_SubgroupTotals[gl_SubgroupID - 1u] : 0u;
-    inclusive = sgBase + sgInc;
 #else
-    s_Scan[t] = activeFlag;
+    s_Scan[t] = flag0 | (flag1 << 16u);
     barrier();
-    for (uint offset = 1u; offset < 128u; offset <<= 1u) {
+    for (uint offset = 1u; offset < 64u; offset <<= 1u) {
         uint addVal = (t >= offset) ? s_Scan[t - offset] : 0u;
         barrier();
         if (t >= offset) {
@@ -89,13 +101,19 @@ void main() {
         }
         barrier();
     }
-    inclusive = s_Scan[t];
+    uint packedInc = s_Scan[t];
+    inc0 = packedInc & 0xFFFFu;
+    inc1 = packedInc >> 16u;
 #endif
 
-    uint exclusive = inclusive - activeFlag;
+    uint exc0 = inc0 - flag0;
+    uint exc1 = inc1 - flag1;
 
-    if (t == 127u) {
-        uint totalSurviving = inclusive;
+    if (t == 63u) {
+        uint total0 = inc0;
+        uint total1 = inc1;
+        s_Wave0Total = total0;
+        uint totalSurviving = total0 + total1;
         s_PrimBase = 0u;
         s_WritableCount = 0u;
         if (totalSurviving > 0u) {
@@ -120,8 +138,13 @@ void main() {
     }
     barrier();
 
-    if (activeFlag != 0u && exclusive < s_WritableCount) {
-        b_CompactedPrims[s_PrimBase + exclusive] =
-            (visClusterIdx << 8u) | ((t & 0x7Fu) << 1u) | (isCutoutFlag & 1u);
+    if (flag0 != 0u && exc0 < s_WritableCount) {
+        b_CompactedPrims[s_PrimBase + exc0] =
+            (visClusterIdx << 8u) | ((i0 & 0x7Fu) << 1u) | (isCutoutFlag & 1u);
+    }
+    uint outIdx1 = s_Wave0Total + exc1;
+    if (flag1 != 0u && outIdx1 < s_WritableCount) {
+        b_CompactedPrims[s_PrimBase + outIdx1] =
+            (visClusterIdx << 8u) | ((i1 & 0x7Fu) << 1u) | (isCutoutFlag & 1u);
     }
 }

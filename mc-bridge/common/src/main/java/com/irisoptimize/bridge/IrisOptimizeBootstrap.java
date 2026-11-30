@@ -42,6 +42,8 @@ public final class IrisOptimizeBootstrap {
     public static final String TEXTURE_ARRAYS_ENV = "IRISOPTIMIZE_TEXTURE_ARRAYS";
     public static final String BC7_ALL_RES_PROPERTY = "irisoptimize.bc7AllRes";
     public static final String BC7_ALL_RES_ENV = "IRISOPTIMIZE_BC7_ALL_RES";
+    public static final String SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY = "irisoptimize.suppressSodiumOpaqueUpload";
+    public static final String SUPPRESS_SODIUM_OPAQUE_UPLOAD_ENV = "IRISOPTIMIZE_SUPPRESS_SODIUM_OPAQUE_UPLOAD";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -194,6 +196,29 @@ public final class IrisOptimizeBootstrap {
             System.getProperty(BC7_ALL_RES_PROPERTY, "false"),
             System.getenv(BC7_ALL_RES_ENV)
         );
+    }
+
+    /**
+     * Returns {@code true} when Sodium's redundant {@code SOLID}/{@code CUTOUT} VBO uploads should
+     * be suppressed after {@code IrisOptimizeWorldRenderer} captures section payloads (defaults to
+     * {@code true}).
+     */
+    public static boolean isSuppressSodiumOpaqueUploadEnabled() {
+        return isSuppressSodiumOpaqueUploadEnabled(
+            System.getProperty(SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY),
+            System.getenv(SUPPRESS_SODIUM_OPAQUE_UPLOAD_ENV)
+        );
+    }
+
+    public static boolean isSuppressSodiumOpaqueUploadEnabled(String propertyValue, String envValue) {
+        if (propertyValue != null && !propertyValue.isBlank()) {
+            return Boolean.parseBoolean(propertyValue.trim());
+        }
+        if (envValue != null && !envValue.isBlank()) {
+            String trimmed = envValue.trim();
+            return "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+        }
+        return true;
     }
 
     private static boolean isFlagConfigured(String propertyValue, String envValue) {

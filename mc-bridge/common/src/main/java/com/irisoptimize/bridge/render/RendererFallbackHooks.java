@@ -23,4 +23,8 @@ public final class RendererFallbackHooks {
     public static boolean shouldExecuteMvpRender() {
         return IrisOptimizeBootstrap.isActiveGl46();
     }
+
+    public static boolean shouldSuppressSodiumOpaqueUpload() {
+        return shouldCancelSodiumDraw() && IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled();
+    }
 }
