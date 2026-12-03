@@ -2567,7 +2567,7 @@ class MvpPipelineHeadlessTest {
                     FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
                     FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
                     IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
-                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(80 * 4);
+                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(MvpRenderPipeline.INDIRECT_COMMAND_COUNT * 4);
                     IntBuffer visBuf = MemoryUtil.memAllocInt(8);
                     IntBuffer primBuf = MemoryUtil.memAllocInt(16);
                     clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
@@ -2612,10 +2612,11 @@ class MvpPipelineHeadlessTest {
                         int opaqueDraws = cntBuf.get(0);
                         assertEquals(refSim.pass2aOpaqueCmds().size(), opaqueDraws);
                         for (int d = 0; d < opaqueDraws; d++) {
-                            int gpuCount = cmdBuf.get((36 + d) * 4);
-                            int gpuInstance = cmdBuf.get((36 + d) * 4 + 1);
-                            int gpuFirst = cmdBuf.get((36 + d) * 4 + 2);
-                            int gpuBaseInst = cmdBuf.get((36 + d) * 4 + 3);
+                            int cmdBase = (MvpRenderPipeline.CMD_INDEX_OPAQUE_2A_BASE + d) * 4;
+                            int gpuCount = cmdBuf.get(cmdBase);
+                            int gpuInstance = cmdBuf.get(cmdBase + 1);
+                            int gpuFirst = cmdBuf.get(cmdBase + 2);
+                            int gpuBaseInst = cmdBuf.get(cmdBase + 3);
                             GpuCompactionReference.IndirectCommand refCmd = refSim.pass2aOpaqueCmds().get(d);
                             assertEquals(refCmd.countVertices(), gpuCount);
                             assertEquals(1, gpuInstance);
@@ -2625,7 +2626,7 @@ class MvpPipelineHeadlessTest {
 
                         // Verify every 32-bit word in CompactedPrimBuffer matches C2 layout and slot's expected cluster/prims
                         // Raw slot order in CompactedPrimBuffer is: slot 2 (c1, 2 prims), slot 5 (c0, 3 prims),
-                        // slot 12 (c2, 2 prims), slot 17 (c3, 1 prim), while DrawIndirectBuffer orders draws
+                        // slot 12 (c2, 2 prims), slot 21 (c3, 1 prim), while DrawIndirectBuffer orders draws
                         // strictly Front-to-Back by band (band 2 -> band 4 -> band 5).
                         int[] expectedClusterPerPrim = {1, 1, 0, 0, 0, 2, 2, 3};
                         int[] expectedLocalPrim = {0, 1, 0, 1, 2, 0, 1, 0};
@@ -4214,14 +4215,14 @@ class MvpPipelineHeadlessTest {
                         visClusterBuf.allocateImmutable((long) n * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
                         workQueueBuf.allocateImmutable((long) n * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
                         compactedPrimBuf.allocateImmutable((long) totalPrims * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
-                        indirectCmdBuf.allocateImmutable(36L * 16L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
+                        indirectCmdBuf.allocateImmutable(48L * 16L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
                         indirectCntBuf.allocateImmutable(128L * 4L, org.lwjgl.opengl.GL44C.GL_DYNAMIC_STORAGE_BIT);
 
                         ByteBuffer metaBytes = MemoryUtil.memAlloc(n * com.irisoptimize.coregl.layout.ClusterMetaLayout.SIZE_BYTES);
                         IntBuffer visData = MemoryUtil.memAllocInt(n);
                         IntBuffer wqData = MemoryUtil.memAllocInt(n);
                         IntBuffer cntData = MemoryUtil.memAllocInt(128);
-                        IntBuffer cmdData = MemoryUtil.memAllocInt(36 * 4);
+                        IntBuffer cmdData = MemoryUtil.memAllocInt(48 * 4);
                         IntBuffer primReadback = MemoryUtil.memAllocInt(totalPrims);
                         try {
                             long metaAddr = MemoryUtil.memAddress(metaBytes);
@@ -4240,7 +4241,7 @@ class MvpPipelineHeadlessTest {
                                 int slot = cutout ? 16 : 2;
                                 wqData.put(i, (i << 6) | ((slot & 0x1F) << 1) | (cutout ? 1 : 0));
                                 refCandidates.add(new GpuCompactionReference.ClusterCandidate(
-                                    i, 0, pc, cutout, cutout ? 10f : 10f, true, false
+                                    i, 0, pc, cutout, cutout ? 2.0f : 10.0f, true, false
                                 ));
                             }
 
@@ -4252,14 +4253,14 @@ class MvpPipelineHeadlessTest {
                             }
 
                             for (int i = 0; i < 128; i++) cntData.put(i, 0);
-                            // Slot 2 range: [0, slot2Prims)
-                            cntData.put(56 + 2 * 2, 0);
-                            cntData.put(56 + 2 * 2 + 1, slot2Prims);
+                            // CNT_SLOT_RANGE_BASE = 68; Slot 2 range: [0, slot2Prims)
+                            cntData.put(68 + 2 * 2, 0);
+                            cntData.put(68 + 2 * 2 + 1, slot2Prims);
                             // Slot 16 range: [slot2Prims, slot2Prims + slot16Prims)
-                            cntData.put(56 + 16 * 2, slot2Prims);
-                            cntData.put(56 + 16 * 2 + 1, slot2Prims + slot16Prims);
+                            cntData.put(68 + 16 * 2, slot2Prims);
+                            cntData.put(68 + 16 * 2 + 1, slot2Prims + slot16Prims);
 
-                            for (int i = 0; i < 36 * 4; i++) cmdData.put(i, 0);
+                            for (int i = 0; i < 48 * 4; i++) cmdData.put(i, 0);
                             cmdData.put(2 * 4 + 1, 1);
                             cmdData.put(2 * 4 + 2, 0);
                             cmdData.put(16 * 4 + 1, 1);
@@ -4318,9 +4319,9 @@ class MvpPipelineHeadlessTest {
 
                             // Verify slot capacity clamping across wave boundary (cap=70 on 128-prim cluster)
                             for (int i = 0; i < 128; i++) cntData.put(i, 0);
-                            cntData.put(56 + 2 * 2, 0);
-                            cntData.put(56 + 2 * 2 + 1, 70);
-                            for (int i = 0; i < 36 * 4; i++) cmdData.put(i, 0);
+                            cntData.put(68 + 2 * 2, 0);
+                            cntData.put(68 + 2 * 2 + 1, 70);
+                            for (int i = 0; i < 48 * 4; i++) cmdData.put(i, 0);
                             cmdData.put(2 * 4 + 1, 1);
                             visData.put(0, 0);
                             wqData.put(0, (0 << 6) | (2 << 1));
@@ -4650,6 +4651,300 @@ class MvpPipelineHeadlessTest {
                         );
                         pipeline.pollCounterReadback();
                         assertFalse(pipeline.lastEndHiZSkipped());
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(cntBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void directSingleBucket2dResolveSkipsPass4AndSwitchesBackToMultiBucketOnMixedMaterials() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-direct-single-bucket-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                    int layerRed = buckets.allocateLayers(0, 1);
+                    int layerCut = buckets.allocateLayers(0, 1);
+                    ByteBuffer redBuf = makeSolidRgba(16, 16, 220, 40, 40, 255);
+                    ByteBuffer cutBuf = makeCutoutBorderRgba(16, 16, 40, 200, 240);
+                    try {
+                        buckets.uploadLayerRgba8(0, layerRed, redBuf, true);
+                        buckets.uploadLayerRgba8(0, layerCut, cutBuf, true);
+                    } finally {
+                        MemoryUtil.memFree(redBuf);
+                        MemoryUtil.memFree(cutBuf);
+                    }
+
+                    int matRed = pipeline.materialRegistry().registerOrUpdate(
+                        "test:b0_red", 0, layerRed, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+                    );
+                    int matCut = pipeline.materialRegistry().registerOrUpdate(
+                        "test:b0_cut", 0, layerCut, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.5f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+                    );
+
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long axPtr = MemoryUtil.nmemAlloc(2L * PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(axPtr, 2, 4, 4, 4, 4, 3, false, 0, matRed, 0, secId, 0);
+                        PackedAxisQuadLayout.write(
+                            axPtr + PackedAxisQuadLayout.SIZE_BYTES,
+                            10, 4, 4, 4, 4, 3, false, PackedAxisQuadLayout.packFlags(true, 0, false), matCut, 0, secId, 0
+                        );
+                        pipeline.uploadAxisQuads(secId, axPtr, 1, false, 3, false, 2f, 4f, 5f, 6f, 8f, 5f);
+                        pipeline.uploadAxisQuads(secId, axPtr + PackedAxisQuadLayout.SIZE_BYTES, 1, true, 3, false, 10f, 4f, 5f, 14f, 8f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 16.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer tileIndirectCmds = MemoryUtil.memAllocInt(6 * 4);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Frame 0: Sole Bucket 0 -> direct 2D resolve active, Pass 4 skipped (tileDispatchIndirect == 0)
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        assertEquals(0, pipeline.activeDirectSingleBucket());
+                        tileIndirectCmds.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.tileDispatchIndirectBuffer().id(), 0L, tileIndirectCmds);
+                        assertEquals(0, tileIndirectCmds.get(0), "Pass 4 must be skipped in direct single-bucket mode");
+                        assertEquals(0, tileIndirectCmds.get(5 * 4));
+                        assertSkyPixel(colorReadback, depthReadback, 2, HEIGHT - 2);
+
+                        int[] redPx = projectWorldPointToPixel(pipeline, 4.0, 70.0, 5.0);
+                        int rIdx = (redPx[1] * WIDTH + redPx[0]) * 4;
+                        assertTrue((colorReadback.get(rIdx) & 0xFF) >= 160 && (colorReadback.get(rIdx + 2) & 0xFF) < 60);
+
+                        int[] cutPx = projectWorldPointToPixel(pipeline, 12.5, 70.5, 5.0);
+                        int cIdx = (cutPx[1] * WIDTH + cutPx[0]) * 4;
+                        assertTrue((colorReadback.get(cIdx + 2) & 0xFF) >= 160 && (colorReadback.get(cIdx) & 0xFF) < 60);
+
+                        // Add a Bucket 2 material -> dynamically disables direct single-bucket & enables Pass 4 + 6a/6b!
+                        int layerB2 = buckets.allocateLayers(2, 1);
+                        ByteBuffer green64 = makeSolidRgba(64, 64, 30, 220, 30, 255);
+                        try {
+                            buckets.uploadLayerRgba8(2, layerB2, green64, true);
+                        } finally {
+                            MemoryUtil.memFree(green64);
+                        }
+                        int matGreenB2 = pipeline.materialRegistry().registerOrUpdate(
+                            "test:b2_green", 2, layerB2, 1, 0.0f,
+                            MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                            0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+                        );
+                        long axB2Ptr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                        try {
+                            PackedAxisQuadLayout.write(axB2Ptr, 6, 4, 4, 3, 4, 3, false, 0, matGreenB2, 0, secId, 0);
+                            pipeline.uploadAxisQuads(secId, axB2Ptr, 1, false, 3, false, 6f, 4f, 5f, 9f, 8f, 5f);
+                        } finally {
+                            MemoryUtil.nmemFree(axB2Ptr);
+                        }
+
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 1, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        assertEquals(-1, pipeline.activeDirectSingleBucket());
+                        tileIndirectCmds.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.tileDispatchIndirectBuffer().id(), 0L, tileIndirectCmds);
+                        assertTrue(tileIndirectCmds.get(0) > 0, "Expected Bucket 0 tile list populated via Pass 4");
+                        assertTrue(tileIndirectCmds.get(2 * 4) > 0, "Expected Bucket 2 tile list populated via Pass 4");
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(tileIndirectCmds);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void cutoutFrontToBackBandsAndLayer1aCullVsLayer1bDoubleSided() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-cutout-cull-bands-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    int matCutout = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:cutout_cyan", 0.0f, 0.5f, 0.5f, 0.5f, 0.5f
+                    );
+                    int secNear = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    int secFar = pipeline.sectionTable().loadSection(
+                        0, 4, -3, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    long axPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long subPtr = MemoryUtil.nmemAlloc(SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        // Near L1a cutout front-facing (+Z, band 0 at dist=5m)
+                        int cutFlags = PackedAxisQuadLayout.packFlags(true, 0, false);
+                        PackedAxisQuadLayout.write(axPtr, 2, 4, 9, 3, 4, 3, false, cutFlags, matCutout, 0, secNear, 0);
+                        pipeline.uploadAxisQuads(secNear, axPtr, 1, true, -1, false, 2f, 4f, 10f, 5f, 8f, 10f);
+
+                        // Far L1a cutout back-facing (-Z, band 2 at dist=58m): Pass 3b HW CullFace must cull it
+                        PackedAxisQuadLayout.write(axPtr, 10, 4, 0, 4, 4, 2, false, cutFlags, matCutout, 0, secFar, 0);
+                        pipeline.uploadAxisQuads(secFar, axPtr, 1, true, -1, false, 10f, 4f, 0f, 14f, 8f, 0f);
+
+                        // Near L1b SubVoxelQuad back-facing (-Z winding) must stay visible (setCullFace(false))
+                        SubVoxelQuadLayout.write(
+                            subPtr,
+                            9.0f, 5.0f, 10.0f,
+                            -3.0f, 0.0f, 0.0f,
+                            0.0f, 3.0f, 0.0f,
+                            matCutout,
+                            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                            0, secNear, SubVoxelQuadLayout.FLAG_CUTOUT
+                        );
+                        pipeline.uploadSubVoxelQuads(secNear, subPtr, 1, true);
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                        MemoryUtil.nmemFree(subPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 15.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer cntBuf = MemoryUtil.memAllocInt(120);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+
+                        cntBuf.clear();
+                        GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+                        // L1a has 2 distinct cutout distance bands (band 0 + band 2), L1b has 1 band -> total = 3 draws
+                        assertEquals(2, cntBuf.get(116), "Expected 2 Front-to-Back L1a cutout draws");
+                        assertEquals(1, cntBuf.get(117), "Expected 1 L1b cutout draw");
+                        assertEquals(3, cntBuf.get(1), "Total cutout2aDraws must equal 1a + 1b = 3");
+
+                        // 1. Front-facing L1a cutout renders cyan center
+                        int[] nearAxPx = projectWorldPointToPixel(pipeline, 3.5, 70.5, 10.0);
+                        int nIdx = (nearAxPx[1] * WIDTH + nearAxPx[0]) * 4;
+                        assertTrue((colorReadback.get(nIdx + 2) & 0xFF) >= 160 && (colorReadback.get(nIdx) & 0xFF) < 60,
+                            "Front-facing L1a cutout must render cyan");
+
+                        // 2. Back-facing L1b SubVoxelQuad (facing away, x in [6..9]) still renders cyan (double-sided!)
+                        int[] subBackPx = projectWorldPointToPixel(pipeline, 7.5, 70.5, 10.0);
+                        int sIdx = (subBackPx[1] * WIDTH + subBackPx[0]) * 4;
+                        assertTrue((colorReadback.get(sIdx + 2) & 0xFF) >= 160 && (colorReadback.get(sIdx) & 0xFF) < 60,
+                            "Back-facing L1b cutout must stay double-sided");
+
+                        // 3. Back-facing L1a PackedAxisQuad at (12.0, 70.0, -48.0) is HW culled -> sky visible!
+                        int[] backAxPx = projectWorldPointToPixel(pipeline, 12.0, 70.0, -48.0);
+                        assertSkyPixel(colorReadback, depthReadback, backAxPx[0], backAxPx[1]);
                     } finally {
                         MemoryUtil.memFree(colorReadback);
                         MemoryUtil.memFree(depthReadback);

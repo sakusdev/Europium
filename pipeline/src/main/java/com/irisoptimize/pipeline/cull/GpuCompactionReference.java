@@ -15,9 +15,10 @@ import java.util.Objects;
 public final class GpuCompactionReference {
     public static final int MAX_VISIBLE_CLUSTER_LIMIT = VBufferWord.MAX_VISIBLE_CLUSTERS;
     public static final int NUM_OPAQUE_BANDS = 8;
+    public static final int NUM_CUTOUT_BANDS = 4;
     public static final int SLOT_CUTOUT_L1A = 16;
-    public static final int SLOT_CUTOUT_L1B = 17;
-    public static final int NUM_INDIRECT_SLOTS = 18;
+    public static final int SLOT_CUTOUT_L1B = 20;
+    public static final int NUM_INDIRECT_SLOTS = 24;
 
     public record ClusterCandidate(
         int clusterIdx,
@@ -91,10 +92,11 @@ public final class GpuCompactionReference {
      * Matches GLSL {@code computeIndirectSlot(uint layerID, uint isCutout, float dist)}.
      */
     public static int computeIndirectSlot(int layerId, boolean cutout, float dist) {
-        if (cutout) {
-            return (layerId == 0) ? SLOT_CUTOUT_L1A : SLOT_CUTOUT_L1B;
-        }
         int band = computeFrontToBackBand(dist);
+        if (cutout) {
+            int cutBand = band >>> 1;
+            return (layerId == 0) ? (SLOT_CUTOUT_L1A + cutBand) : (SLOT_CUTOUT_L1B + cutBand);
+        }
         return (layerId == 0) ? band : (NUM_OPAQUE_BANDS + band);
     }
 
@@ -254,7 +256,7 @@ public final class GpuCompactionReference {
 
     private static List<IndirectCommand> collectCutoutCommands(int[] starts, int[] counts) {
         List<IndirectCommand> cmds = new ArrayList<>();
-        for (int s = SLOT_CUTOUT_L1A; s <= SLOT_CUTOUT_L1B; s++) {
+        for (int s = SLOT_CUTOUT_L1A; s < NUM_INDIRECT_SLOTS; s++) {
             if (counts[s] > 0) {
                 cmds.add(new IndirectCommand(s, counts[s] * 6, starts[s] * 6, 1, 0));
             }

@@ -138,6 +138,41 @@ class BiomeColorMapManagerTest {
         }
     }
 
+    @Test
+    void fiveTapProbeAnd5x5BilinearInterpolationAreExactAtKnotsAndSmoothInside() {
+        int[] uniformGrass = new int[25];
+        int[] uniformFoliage = new int[25];
+        Arrays.fill(uniformGrass, 0xFF33AA44);
+        Arrays.fill(uniformFoliage, 0xFF228833);
+        assertTrue(BiomeColorMapManager.areFiveTapProbesUniform(uniformGrass, uniformFoliage));
+
+        uniformFoliage[12] = 0xFF991122; // center differs -> triggers 5x5 grid path
+        assertFalse(BiomeColorMapManager.areFiveTapProbesUniform(uniformGrass, uniformFoliage));
+
+        // Linearly varying color ramp: R = x * 16, G = 240 - z * 16, B = 64
+        int[] grid25 = new int[25];
+        int[] coords = BiomeColorMapManager.BIOME_GRID_5X5_COORDS;
+        for (int gz = 0; gz < 5; gz++) {
+            for (int gx = 0; gx < 5; gx++) {
+                int r = coords[gx] * 16;
+                int g = 240 - coords[gz] * 16;
+                int b = 64;
+                grid25[gz * 5 + gx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        int[] out256 = new int[256];
+        BiomeColorMapManager.interpolateBiomeGrid5x5(grid25, out256);
+
+        for (int lz = 0; lz < 16; lz++) {
+            for (int lx = 0; lx < 16; lx++) {
+                int c = out256[(lz << 4) | lx];
+                assertEquals(lx * 16, (c >>> 16) & 0xFF, "R mismatch at (" + lx + "," + lz + ")");
+                assertEquals(240 - lz * 16, (c >>> 8) & 0xFF, "G mismatch at (" + lx + "," + lz + ")");
+                assertEquals(64, c & 0xFF, "B mismatch at (" + lx + "," + lz + ")");
+            }
+        }
+    }
+
     private static int[] sampleBiome(
         int prog,
         int biomeTexId,

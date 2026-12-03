@@ -183,6 +183,23 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         return false;
     }
 
+    /**
+     * Returns the sole active bucket index ({@code 0..4}) if strictly one bucket holds allocated
+     * layers, or {@code -1} if none or multiple buckets are active.
+     */
+    public int soleActiveBucketId() {
+        int sole = -1;
+        for (int b = 0; b < BUCKET_COUNT; b++) {
+            if (isBucketActive(b)) {
+                if (sole >= 0) {
+                    return -1;
+                }
+                sole = b;
+            }
+        }
+        return sole;
+    }
+
     public int usedLayerCount(int bucket) {
         validateBucket(bucket);
         return usedLayers[bucket];

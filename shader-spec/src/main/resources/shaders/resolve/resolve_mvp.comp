@@ -75,32 +75,12 @@ layout(location = 2) uniform ivec4 u_SectionGridMask;
 
 void getBucketDimensions(uint bucketID, out vec2 texSize, out int levels) {
 #ifdef SINGLE_BUCKET_ID
-    texSize = vec2(textureSize(u_SingleBucket, 0).xy);
-    levels = textureQueryLevels(u_SingleBucket);
+    uint id = uint(SINGLE_BUCKET_ID);
 #else
-    switch (bucketID) {
-        case 0u:
-            texSize = vec2(textureSize(u_Bucket0, 0).xy);
-            levels = textureQueryLevels(u_Bucket0);
-            break;
-        case 1u:
-            texSize = vec2(textureSize(u_Bucket1, 0).xy);
-            levels = textureQueryLevels(u_Bucket1);
-            break;
-        case 2u:
-            texSize = vec2(textureSize(u_Bucket2, 0).xy);
-            levels = textureQueryLevels(u_Bucket2);
-            break;
-        case 3u:
-            texSize = vec2(textureSize(u_Bucket3, 0).xy);
-            levels = textureQueryLevels(u_Bucket3);
-            break;
-        default:
-            texSize = vec2(textureSize(u_Bucket4, 0).xy);
-            levels = textureQueryLevels(u_Bucket4);
-            break;
-    }
+    uint id = min(bucketID, 4u);
 #endif
+    texSize = vec2(float(16u << id));
+    levels = int(5u + id);
 }
 
 vec4 sampleBucketConstant(uint bucketID, vec2 uv, float layer, float lod) {
@@ -169,11 +149,11 @@ vec4 sampleMaterialWithGuard(
 
     if (isPromotedLeaf) {
         float leafLod = clamp(max(lod, 2.0), 0.0, maxMip);
-        vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, leafLod);
+        vec2 sampleUv = arrayBacked ? clamp(tileUv, 0.0, 1.0) : mapAtlasUvClamped(tileUv, uvRect, texSize, leafLod);
         vec4 texel = sampleMaterialTexel(arrayBacked, mat.bucketID, sampleUv, layer, leafLod);
         if (texel.a < effectiveCutoff) {
             float fallbackMip = min(maxMip, 3.0);
-            vec2 centerUv = mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, fallbackMip);
+            vec2 centerUv = arrayBacked ? vec2(0.5, 0.5) : mapAtlasUvClamped(vec2(0.5, 0.5), uvRect, texSize, fallbackMip);
             vec4 fallbackTexel = sampleMaterialTexel(arrayBacked, mat.bucketID, centerUv, layer, fallbackMip);
             if (fallbackTexel.a > texel.a) {
                 texel = fallbackTexel;
@@ -182,40 +162,31 @@ vec4 sampleMaterialWithGuard(
         return texel;
     }
 
-    vec2 sampleUv = mapAtlasUvClamped(tileUv, uvRect, texSize, lod);
+    vec2 sampleUv = arrayBacked ? clamp(tileUv, 0.0, 1.0) : mapAtlasUvClamped(tileUv, uvRect, texSize, lod);
     vec4 texel = sampleMaterialTexel(arrayBacked, mat.bucketID, sampleUv, layer, lod);
 
-    // Cutout white-dot guard (near non-promoted cutouts only; shared across Atlas & TextureArray)
+    // Cutout white-dot guard (max 5 extra taps at lod 0.0: center first, 4-tap cross only if needed)
     if (effectiveIsCutout && texel.a < effectiveCutoff) {
         vec4 bestTexel = texel;
-        vec2 rectMin = min(uvRect.xy, uvRect.xy + uvRect.zw);
-        vec2 rectMax = max(uvRect.xy, uvRect.xy + uvRect.zw);
-        vec2 safeTex = max(texSize, vec2(1.0));
-        vec2 halfTexel = min(0.5 * exp2(max(lod, 0.0)) / safeTex, 0.49 * abs(uvRect.zw));
-        vec2 lo = rectMin + halfTexel;
-        vec2 hi = max(rectMax - halfTexel, lo);
-        vec2 stepLod = exp2(max(lod, 0.0)) / safeTex;
-        vec2 offsets[4] = vec2[4](
-            vec2(stepLod.x, 0.0),
-            vec2(-stepLod.x, 0.0),
-            vec2(0.0, stepLod.y),
-            vec2(0.0, -stepLod.y)
-        );
-        for (int k = 0; k < 4; k++) {
-            vec4 cand = sampleMaterialTexel(arrayBacked, mat.bucketID, clamp(sampleUv + offsets[k], lo, hi), layer, lod);
-            if (cand.a > bestTexel.a) {
-                bestTexel = cand;
-            }
+        vec2 uv0 = arrayBacked ? sampleUv : mapAtlasUvClamped(tileUv, uvRect, texSize, 0.0);
+        vec4 center0 = sampleMaterialTexel(arrayBacked, mat.bucketID, uv0, layer, 0.0);
+        if (center0.a > bestTexel.a) {
+            bestTexel = center0;
         }
         if (bestTexel.a < effectiveCutoff) {
-            vec2 uv0 = mapAtlasUvClamped(tileUv, uvRect, texSize, 0.0);
-            vec2 half0 = min(0.5 / safeTex, 0.49 * abs(uvRect.zw));
-            vec2 lo0 = rectMin + half0;
-            vec2 hi0 = max(rectMax - half0, lo0);
+            vec2 safeTex = max(texSize, vec2(1.0));
             vec2 step0 = 1.0 / safeTex;
-            vec4 center0 = sampleMaterialTexel(arrayBacked, mat.bucketID, uv0, layer, 0.0);
-            if (center0.a > bestTexel.a) {
-                bestTexel = center0;
+            vec2 lo0;
+            vec2 hi0;
+            if (arrayBacked) {
+                lo0 = vec2(0.0);
+                hi0 = vec2(1.0);
+            } else {
+                vec2 rectMin = min(uvRect.xy, uvRect.xy + uvRect.zw);
+                vec2 rectMax = max(uvRect.xy, uvRect.xy + uvRect.zw);
+                vec2 half0 = min(0.5 / safeTex, 0.49 * abs(uvRect.zw));
+                lo0 = rectMin + half0;
+                hi0 = max(rectMax - half0, lo0);
             }
             vec2 offsets0[4] = vec2[4](
                 vec2(step0.x, 0.0),
@@ -362,16 +333,23 @@ void main() {
         : sampleSparseVoxelLight(sectionID, sec, localHit, normal, fallbackLight01, layerID == 0u);
 
     // Zero-transfer .mcmeta animation calculation (SPEC §4.2)
-    uint frameCount = max(mat.frameCount, 1u);
-    float frameTime = max(mat.frameTime, 1.0);
-    float animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(frameCount));
-    uint frame0 = uint(floor(animPos)) % frameCount;
-    float layer0 = float(mat.baseLayer + frame0);
+    uint frameCount = mat.frameCount;
+    float layer0;
+    uint frame0 = 0u;
+    float animPos = 0.0;
+    if (frameCount <= 1u) {
+        layer0 = float(mat.baseLayer);
+    } else {
+        float frameTime = max(mat.frameTime, 1.0);
+        animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(frameCount));
+        frame0 = uint(floor(animPos)) % frameCount;
+        layer0 = float(mat.baseLayer + frame0);
+    }
 
     vec4 texel = sampleMaterialWithGuard(
         mat, tileUv, camRelHit, normal, uvPerWorld, effectiveIsCutout, isPromotedLeaf, effectiveCutoff, layer0
     );
-    if (((mat.pbrFlags & 1u) != 0u) && ((mat.pbrFlags & 4u) != 0u) && (frameCount > 1u)) {
+    if (frameCount > 1u && ((mat.pbrFlags & 1u) != 0u) && ((mat.pbrFlags & 4u) != 0u)) {
         uint frame1 = (frame0 + 1u) % frameCount;
         float layer1 = float(mat.baseLayer + frame1);
         vec4 texel1 = sampleMaterialWithGuard(

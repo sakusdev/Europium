@@ -132,25 +132,35 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final int LAYER_1A_AXIS = 0;
     public static final int LAYER_1B_SUBVOXEL = 1;
     public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 16.0f;
-    static final int INDIRECT_COMMAND_COUNT = 88;
-    static final int CMD_INDEX_END_HIZ_SPD_BASE = 75;
-    static final int CMD_INDEX_PASS2B_HIZ_COPY = 79;
-    static final int CMD_INDEX_PASS2B_HIZ_SPD_BASE = 80;
+    static final int INDIRECT_COMMAND_COUNT = 112;
+    static final int CMD_INDEX_OPAQUE_2A_BASE = 48;
+    static final int CMD_INDEX_CUTOUT_1A_2A_BASE = 64;
+    static final int CMD_INDEX_CUTOUT_1B_2A_BASE = 68;
+    static final int CMD_INDEX_OPAQUE_2B_BASE = 72;
+    static final int CMD_INDEX_CUTOUT_1A_2B_BASE = 88;
+    static final int CMD_INDEX_CUTOUT_1B_2B_BASE = 92;
+    static final int CMD_INDEX_END_HIZ_SPD_BASE = 99;
+    static final int CMD_INDEX_PASS2B_HIZ_COPY = 103;
+    static final int CMD_INDEX_PASS2B_HIZ_SPD_BASE = 104;
     private static final long INDIRECT_COMMAND_BUFFER_BYTES = (long) INDIRECT_COMMAND_COUNT * 16L;
     private static final long INDIRECT_COUNT_BUFFER_BYTES = 128L * 4L;
     private static final long TILE_DISPATCH_INDIRECT_BYTES = 6L * 16L;
-    private static final long CMD_OFFSET_OPAQUE_2A = 36L * 16L;
-    private static final long CMD_OFFSET_CUTOUT_2A = 52L * 16L;
-    private static final long CMD_OFFSET_OPAQUE_2B = 54L * 16L;
-    private static final long CMD_OFFSET_CUTOUT_2B = 70L * 16L;
-    private static final long CMD_OFFSET_COMPACT_DISPATCH = 72L * 16L;
-    private static final long CMD_OFFSET_PASS2B_CULL_DISPATCH = 73L * 16L;
+    private static final long CMD_OFFSET_OPAQUE_2A = (long) CMD_INDEX_OPAQUE_2A_BASE * 16L;
+    private static final long CMD_OFFSET_CUTOUT_1A_2A = (long) CMD_INDEX_CUTOUT_1A_2A_BASE * 16L;
+    private static final long CMD_OFFSET_CUTOUT_1B_2A = (long) CMD_INDEX_CUTOUT_1B_2A_BASE * 16L;
+    private static final long CMD_OFFSET_OPAQUE_2B = (long) CMD_INDEX_OPAQUE_2B_BASE * 16L;
+    private static final long CMD_OFFSET_CUTOUT_1A_2B = (long) CMD_INDEX_CUTOUT_1A_2B_BASE * 16L;
+    private static final long CMD_OFFSET_CUTOUT_1B_2B = (long) CMD_INDEX_CUTOUT_1B_2B_BASE * 16L;
+    private static final long CMD_OFFSET_COMPACT_DISPATCH = 96L * 16L;
+    private static final long CMD_OFFSET_PASS2B_CULL_DISPATCH = 97L * 16L;
     private static final long CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE = (long) CMD_INDEX_END_HIZ_SPD_BASE * 16L;
     private static final long CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE = (long) CMD_INDEX_PASS2B_HIZ_SPD_BASE * 16L;
     private static final long CNT_OFFSET_OPAQUE_2A = 0L;
-    private static final long CNT_OFFSET_CUTOUT_2A = 4L;
     private static final long CNT_OFFSET_OPAQUE_2B = 8L;
-    private static final long CNT_OFFSET_CUTOUT_2B = 12L;
+    private static final long CNT_OFFSET_CUTOUT_1A_2A = 116L * 4L;
+    private static final long CNT_OFFSET_CUTOUT_1B_2A = 117L * 4L;
+    private static final long CNT_OFFSET_CUTOUT_1A_2B = 118L * 4L;
+    private static final long CNT_OFFSET_CUTOUT_1B_2B = 119L * 4L;
     private static final int MAX_DIRTY_SPANS = 4096;
     private static final int DEFAULT_IDLE_DEFRAG_MAX_MOVES = 16;
     private static final int WORKER_STAGED_AABB_EXTENT_PACK = ClusterMetaLayout.packAabbExtent(18.0f, 18.0f, 18.0f);
@@ -408,6 +418,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int resolveMvpProgram;
     private final int resolveTileMultiBucketProgram;
     private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
+    private final int[] resolveDirectSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private final int compositeProgram;
 
     private final TransientResourcePool resourcePool = new TransientResourcePool();
@@ -420,6 +431,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int activeWidth;
     private int activeHeight;
     private int activeBlockAtlasTexId;
+    private int activeDirectSingleBucket = -1;
 
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
@@ -639,6 +651,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     cache,
                     "shaders/resolve/resolve_mvp.comp",
                     Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1"),
+                    config.enableFp16(),
+                    false
+                );
+                this.resolveDirectSingleBucketPrograms[b] = compileComputeShader(
+                    compiler,
+                    cache,
+                    "shaders/resolve/resolve_mvp.comp",
+                    Map.of("SINGLE_BUCKET_ID", String.valueOf(b)),
                     config.enableFp16(),
                     false
                 );
@@ -1340,7 +1360,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 GlPixelUnpackState.restoreDefaultUnpackState();
                 drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-                tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+                this.activeDirectSingleBucket = resolveDirectSingleBucket();
+                if (this.activeDirectSingleBucket < 0) {
+                    tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+                }
                 biomeColorMap.flushDirtyUploads();
 
                 long dmaBytes = 0L;
@@ -1807,21 +1830,44 @@ public final class MvpRenderPipeline implements AutoCloseable {
         try {
             int p3b1Handle = profiler.beginPass(SUB_P3B_1);
             try {
-                validateIndirectMultiDraw(
-                    drawIndirectBuffer,
-                    CMD_OFFSET_CUTOUT_2A,
-                    indirectCountBuffer,
-                    CNT_OFFSET_CUTOUT_2A,
-                    2,
-                    DRAW_INDIRECT_COMMAND_STRIDE
-                );
-                GL46C.glMultiDrawArraysIndirectCount(
-                    GL11C.GL_TRIANGLES,
-                    CMD_OFFSET_CUTOUT_2A,
-                    CNT_OFFSET_CUTOUT_2A,
-                    2,
-                    DRAW_INDIRECT_COMMAND_STRIDE
-                );
+                if (cutoutAxisCount > 0) {
+                    tracker.setCullFace(true);
+                    GL11C.glCullFace(GL11C.GL_BACK);
+                    GL11C.glFrontFace(GL11C.GL_CCW);
+                    validateIndirectMultiDraw(
+                        drawIndirectBuffer,
+                        CMD_OFFSET_CUTOUT_1A_2A,
+                        indirectCountBuffer,
+                        CNT_OFFSET_CUTOUT_1A_2A,
+                        4,
+                        DRAW_INDIRECT_COMMAND_STRIDE
+                    );
+                    GL46C.glMultiDrawArraysIndirectCount(
+                        GL11C.GL_TRIANGLES,
+                        CMD_OFFSET_CUTOUT_1A_2A,
+                        CNT_OFFSET_CUTOUT_1A_2A,
+                        4,
+                        DRAW_INDIRECT_COMMAND_STRIDE
+                    );
+                }
+                if (cutoutSubVoxelCount > 0) {
+                    tracker.setCullFace(false);
+                    validateIndirectMultiDraw(
+                        drawIndirectBuffer,
+                        CMD_OFFSET_CUTOUT_1B_2A,
+                        indirectCountBuffer,
+                        CNT_OFFSET_CUTOUT_1B_2A,
+                        4,
+                        DRAW_INDIRECT_COMMAND_STRIDE
+                    );
+                    GL46C.glMultiDrawArraysIndirectCount(
+                        GL11C.GL_TRIANGLES,
+                        CMD_OFFSET_CUTOUT_1B_2A,
+                        CNT_OFFSET_CUTOUT_1B_2A,
+                        4,
+                        DRAW_INDIRECT_COMMAND_STRIDE
+                    );
+                }
             } finally {
                 profiler.endPass(p3b1Handle);
             }
@@ -1829,21 +1875,44 @@ public final class MvpRenderPipeline implements AutoCloseable {
             if (!currentFrameStaticHiZValid) {
                 int p3b2Handle = profiler.beginPass(SUB_P3B_2);
                 try {
-                    validateIndirectMultiDraw(
-                        drawIndirectBuffer,
-                        CMD_OFFSET_CUTOUT_2B,
-                        indirectCountBuffer,
-                        CNT_OFFSET_CUTOUT_2B,
-                        2,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
-                    GL46C.glMultiDrawArraysIndirectCount(
-                        GL11C.GL_TRIANGLES,
-                        CMD_OFFSET_CUTOUT_2B,
-                        CNT_OFFSET_CUTOUT_2B,
-                        2,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
+                    if (cutoutAxisCount > 0) {
+                        tracker.setCullFace(true);
+                        GL11C.glCullFace(GL11C.GL_BACK);
+                        GL11C.glFrontFace(GL11C.GL_CCW);
+                        validateIndirectMultiDraw(
+                            drawIndirectBuffer,
+                            CMD_OFFSET_CUTOUT_1A_2B,
+                            indirectCountBuffer,
+                            CNT_OFFSET_CUTOUT_1A_2B,
+                            4,
+                            DRAW_INDIRECT_COMMAND_STRIDE
+                        );
+                        GL46C.glMultiDrawArraysIndirectCount(
+                            GL11C.GL_TRIANGLES,
+                            CMD_OFFSET_CUTOUT_1A_2B,
+                            CNT_OFFSET_CUTOUT_1A_2B,
+                            4,
+                            DRAW_INDIRECT_COMMAND_STRIDE
+                        );
+                    }
+                    if (cutoutSubVoxelCount > 0) {
+                        tracker.setCullFace(false);
+                        validateIndirectMultiDraw(
+                            drawIndirectBuffer,
+                            CMD_OFFSET_CUTOUT_1B_2B,
+                            indirectCountBuffer,
+                            CNT_OFFSET_CUTOUT_1B_2B,
+                            4,
+                            DRAW_INDIRECT_COMMAND_STRIDE
+                        );
+                        GL46C.glMultiDrawArraysIndirectCount(
+                            GL11C.GL_TRIANGLES,
+                            CMD_OFFSET_CUTOUT_1B_2B,
+                            CNT_OFFSET_CUTOUT_1B_2B,
+                            4,
+                            DRAW_INDIRECT_COMMAND_STRIDE
+                        );
+                    }
                 } finally {
                     profiler.endPass(p3b2Handle);
                 }
@@ -1939,7 +2008,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindSsboBase(3, compactedPrimBuffer.id());
             tracker.bindSsboBase(4, drawIndirectBuffer.id());
             tracker.bindSsboBase(5, indirectCountBuffer.id());
-            GL41C.glProgramUniform1ui(compactPrimsProgram, 0, passIdx == 0 ? 0 : 18);
+            GL41C.glProgramUniform1ui(compactPrimsProgram, 0, passIdx == 0 ? 0 : 24);
 
             validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_COMPACT_DISPATCH);
             GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
@@ -2024,7 +2093,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass4TileClassify(RenderGraphExecutor.PassContext ctx) {
-        if (!shouldUseTileBucketResolve()) {
+        if (!shouldUseTileBucketResolve() || activeDirectSingleBucket >= 0) {
             return;
         }
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
@@ -2076,6 +2145,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int gridMaskX = sectionTable.maskX();
         int gridMaskY = sectionTable.maskY();
         int gridMaskZ = sectionTable.maskZ();
+
+        if (activeDirectSingleBucket >= 0) {
+            int res6aHandle = profiler.beginPass(SUB_RES_6A);
+            try {
+                int prog = resolveDirectSingleBucketPrograms[activeDirectSingleBucket];
+                tracker.useProgram(prog);
+                tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(activeDirectSingleBucket));
+                GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
+
+                int groupsX = (activeWidth + 7) >>> 3;
+                int groupsY = (activeHeight + 7) >>> 3;
+                GL43C.glDispatchCompute(groupsX, groupsY, 1);
+            } finally {
+                profiler.endPass(res6aHandle);
+            }
+            return;
+        }
 
         if (shouldUseTileBucketResolve()) {
             int tilesX = Math.max(1, (activeWidth + 7) >>> 3);
@@ -2146,6 +2233,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private boolean shouldUseTileBucketResolve() {
         return textureArraysEnabled && textureArrayManager.hasAllocatedLayers();
+    }
+
+    private int resolveDirectSingleBucket() {
+        if (!textureArraysEnabled) {
+            return -1;
+        }
+        int activeBucket = textureArrayManager.soleActiveBucketId();
+        if (activeBucket < 0) {
+            return -1;
+        }
+        return materialRegistry.soleArrayBucketId() == activeBucket ? activeBucket : -1;
+    }
+
+    public int activeDirectSingleBucket() {
+        return activeDirectSingleBucket;
     }
 
     private void executePass9Composite(RenderGraphExecutor.PassContext ctx) {
@@ -3586,6 +3688,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             GL20C.glDeleteProgram(resolveTileMultiBucketProgram);
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                 GL20C.glDeleteProgram(resolveSingleBucketPrograms[b]);
+                GL20C.glDeleteProgram(resolveDirectSingleBucketPrograms[b]);
             }
             GL20C.glDeleteProgram(compositeProgram);
 

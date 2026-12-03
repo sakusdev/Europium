@@ -52,4 +52,40 @@ class MaterialAtlasRegistryTest {
             assertEquals(0.125f, registry.atlasUSpan(leavesId), 1e-6f);
         }
     }
+
+    @Test
+    void tracksSoleArrayBucketAndLegacyAtlasTransitions() {
+        try (MaterialAtlasRegistry registry = new MaterialAtlasRegistry(16)) {
+            assertEquals(-1, registry.soleArrayBucketId());
+            assertEquals(0, registry.legacyAtlasMaterialCount());
+
+            int matA = registry.registerOrUpdate(
+                "minecraft:stone", 0, 0, 1, 0.0f, 1, 0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+            );
+            int matB = registry.registerOrUpdate(
+                "minecraft:dirt", 0, 1, 1, 0.0f, 1, 0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+            );
+            assertEquals(0, registry.soleArrayBucketId());
+            assertEquals(0, registry.legacyAtlasMaterialCount());
+
+            // Adding a legacy-atlas material disables single-bucket direct fast path
+            int matLeg = registry.registerAtlasSprite("minecraft:custom", 0f, 0f, 1f, 1f, 0.0f);
+            assertEquals(-1, registry.soleArrayBucketId());
+            assertEquals(1, registry.legacyAtlasMaterialCount());
+
+            // Overwriting legacy entry to array-backed Bucket 0 restores soleArrayBucketId == 0
+            registry.setMaterial(matLeg, 0, 2, 1, 0.0f, 1, 0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f);
+            assertEquals(0, registry.legacyAtlasMaterialCount());
+            assertEquals(0, registry.soleArrayBucketId());
+
+            // Overwriting one material to Bucket 1 -> multi-bucket -> returns -1
+            registry.setMaterial(matB, 1, 0, 1, 0.0f, 1, 0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f);
+            assertEquals(-1, registry.soleArrayBucketId());
+
+            // Switching matB back to Bucket 0 restores soleArrayBucketId == 0 cleanly
+            registry.setMaterial(matB, 0, 3, 1, 0.0f, 1, 0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f);
+            assertEquals(0, registry.soleArrayBucketId());
+            assertEquals(0, matA);
+        }
+    }
 }

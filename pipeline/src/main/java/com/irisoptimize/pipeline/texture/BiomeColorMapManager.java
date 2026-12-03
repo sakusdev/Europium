@@ -19,6 +19,19 @@ public final class BiomeColorMapManager implements AutoCloseable {
     public static final int LAYER_FOLIAGE = 1;
     public static final int LAYER_COUNT = 2;
     public static final int DEFAULT_GRID_BLOCKS_XZ = 1024;
+    public static final int[] BIOME_GRID_5X5_COORDS = {0, 4, 8, 12, 15};
+    private static final int[] SEG_INDEX_16 = {
+        0, 0, 0, 0,
+        1, 1, 1, 1,
+        2, 2, 2, 2,
+        3, 3, 3, 3
+    };
+    private static final float[] SEG_T_16 = {
+        0.0f, 0.25f, 0.50f, 0.75f,
+        0.0f, 0.25f, 0.50f, 0.75f,
+        0.0f, 0.25f, 0.50f, 0.75f,
+        0.0f, 1.0f / 3.0f, 2.0f / 3.0f, 1.0f
+    };
     private static final int CHUNK_PIXELS = 16 * 16;
     private static final int LAYER_TILE_BYTES = CHUNK_PIXELS * 4;
     private static final int SLOT_STAGING_BYTES = LAYER_TILE_BYTES * LAYER_COUNT;
@@ -223,6 +236,80 @@ public final class BiomeColorMapManager implements AutoCloseable {
         int g = (argb >>> 8) & 0xFF;
         int b = argb & 0xFF;
         return 0xFF00_0000 | (b << 16) | (g << 8) | r;
+    }
+
+    /**
+     * Returns {@code true} when all 5 probe samples ({@code (0,0), (15,0), (8,8), (0,15), (15,15)}
+     * = indices {@code 0, 4, 12, 20, 24}) of both 5x5 grids match their respective corner sample.
+     */
+    public static boolean areFiveTapProbesUniform(int[] grassGrid25, int[] foliageGrid25) {
+        int g0 = grassGrid25[0];
+        int f0 = foliageGrid25[0];
+        return grassGrid25[4] == g0
+            && grassGrid25[12] == g0
+            && grassGrid25[20] == g0
+            && grassGrid25[24] == g0
+            && foliageGrid25[4] == f0
+            && foliageGrid25[12] == f0
+            && foliageGrid25[20] == f0
+            && foliageGrid25[24] == f0;
+    }
+
+    /**
+     * Bilinearly expands a 5x5 sample grid taken at local chunk coordinates
+     * {@link #BIOME_GRID_5X5_COORDS} ({@code {0, 4, 8, 12, 15}}) into a 16x16 ({@code 256}-entry)
+     * ARGB tile with zero heap allocations, preserving exact sample values at all 25 grid knots.
+     */
+    public static void interpolateBiomeGrid5x5(int[] grid25, int[] out256) {
+        if (grid25 == null || grid25.length < 25) {
+            throw new IllegalArgumentException("grid25 must have length >= 25");
+        }
+        if (out256 == null || out256.length < CHUNK_PIXELS) {
+            throw new IllegalArgumentException("out256 must have length >= 256");
+        }
+        for (int lz = 0; lz < 16; lz++) {
+            int sz = SEG_INDEX_16[lz];
+            float tz = SEG_T_16[lz];
+            float itz = 1.0f - tz;
+            int row0 = sz * 5;
+            int row1 = row0 + 5;
+            int outRow = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int sx = SEG_INDEX_16[lx];
+                float tx = SEG_T_16[lx];
+                float itx = 1.0f - tx;
+
+                int c00 = grid25[row0 + sx];
+                int c10 = grid25[row0 + sx + 1];
+                int c01 = grid25[row1 + sx];
+                int c11 = grid25[row1 + sx + 1];
+
+                float w00 = itx * itz;
+                float w10 = tx * itz;
+                float w01 = itx * tz;
+                float w11 = tx * tz;
+
+                int r = Math.min(255, Math.max(0, Math.round(
+                    ((c00 >>> 16) & 0xFF) * w00
+                        + ((c10 >>> 16) & 0xFF) * w10
+                        + ((c01 >>> 16) & 0xFF) * w01
+                        + ((c11 >>> 16) & 0xFF) * w11
+                )));
+                int g = Math.min(255, Math.max(0, Math.round(
+                    ((c00 >>> 8) & 0xFF) * w00
+                        + ((c10 >>> 8) & 0xFF) * w10
+                        + ((c01 >>> 8) & 0xFF) * w01
+                        + ((c11 >>> 8) & 0xFF) * w11
+                )));
+                int b = Math.min(255, Math.max(0, Math.round(
+                    (c00 & 0xFF) * w00
+                        + (c10 & 0xFF) * w10
+                        + (c01 & 0xFF) * w01
+                        + (c11 & 0xFF) * w11
+                )));
+                out256[outRow | lx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
     }
 
     private void ensureOpen() {

@@ -46,8 +46,13 @@ class CompactionReferenceTest {
         assertEquals(6, GpuCompactionReference.computeFrontToBackBand(192.0f));
         assertEquals(7, GpuCompactionReference.computeFrontToBackBand(500.0f));
 
-        assertEquals(16, GpuCompactionReference.computeIndirectSlot(0, true, 10.0f));
-        assertEquals(17, GpuCompactionReference.computeIndirectSlot(1, true, 10.0f));
+        // Band 6 -> 192m -> cutBand 3 -> 16+3=19, 20+3=23; Band 2 (10m) -> cutBand 1 -> 17, 21
+        assertEquals(17, GpuCompactionReference.computeIndirectSlot(0, true, 10.0f));
+        assertEquals(21, GpuCompactionReference.computeIndirectSlot(1, true, 10.0f));
+        assertEquals(16, GpuCompactionReference.computeIndirectSlot(0, true, 2.0f));
+        assertEquals(20, GpuCompactionReference.computeIndirectSlot(1, true, 2.0f));
+        assertEquals(19, GpuCompactionReference.computeIndirectSlot(0, true, 200.0f));
+        assertEquals(23, GpuCompactionReference.computeIndirectSlot(1, true, 200.0f));
         assertEquals(3, GpuCompactionReference.computeIndirectSlot(0, false, 24.0f));
         assertEquals(11, GpuCompactionReference.computeIndirectSlot(1, false, 24.0f));
 
@@ -55,10 +60,10 @@ class CompactionReferenceTest {
             new ClusterCandidate(10, 0, 4, false, 150.0f, true, false),  // Pass2a L1a band 6
             new ClusterCandidate(11, 1, 2, false, 3.0f, true, false),    // Pass2a L1b band 0
             new ClusterCandidate(12, 0, 3, false, 5.0f, true, false),    // Pass2a L1a band 1
-            new ClusterCandidate(13, 1, 6, true, 12.0f, true, false),    // Pass2a L1b cutout slot 17
+            new ClusterCandidate(13, 1, 6, true, 12.0f, true, false),    // Pass2a L1b cutout band 1 (slot 21)
             new ClusterCandidate(14, 0, 5, false, 20.0f, false, true),   // Pass2b L1a band 3
             new ClusterCandidate(15, 0, 7, false, 60.0f, false, false),  // Fully occluded -> dropped
-            new ClusterCandidate(16, 1, 2, true, 8.0f, false, true)      // Pass2b L1b cutout slot 17
+            new ClusterCandidate(16, 1, 2, true, 8.0f, false, true)      // Pass2b L1b cutout band 1 (slot 21)
         );
 
         SimulationResult sim = GpuCompactionReference.simulateTwoPass(candidates, 1024, 1024);
@@ -90,12 +95,12 @@ class CompactionReferenceTest {
             assertTrue(band >= 0 && band <= 7);
         }
         assertEquals(1, sim.pass2aCutoutCmds().size());
-        assertEquals(17, sim.pass2aCutoutCmds().get(0).slot());
+        assertEquals(21, sim.pass2aCutoutCmds().get(0).slot());
 
         assertEquals(1, sim.pass2bOpaqueCmds().size());
         assertEquals(3, sim.pass2bOpaqueCmds().get(0).slot());
         assertEquals(1, sim.pass2bCutoutCmds().size());
-        assertEquals(17, sim.pass2bCutoutCmds().get(0).slot());
+        assertEquals(21, sim.pass2bCutoutCmds().get(0).slot());
     }
 
     @Test

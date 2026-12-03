@@ -21,6 +21,10 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
     public static final int DEFAULT_CAPACITY = 4_096;
     public static final int DEFAULT_TINT_WHITE = 0xFFFF_FFFF;
 
+    public static final int BUCKET_COUNT = 5;
+    private static final byte CLASS_UNSET = 0;
+    private static final byte CLASS_LEGACY_ATLAS = 6;
+
     private int capacity;
     private long basePtr;
     private long bufferBytes;
@@ -28,6 +32,9 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
 
     private int[] dirtyIds;
     private boolean[] dirtyFlags;
+    private byte[] materialBucketClass;
+    private final int[] arrayBucketMaterialCounts = new int[BUCKET_COUNT];
+    private int legacyAtlasMaterialCount;
     private int dirtyCount;
     private int nextAutoId;
     private boolean closed;
@@ -50,6 +57,7 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
         }
         this.dirtyIds = new int[capacity];
         this.dirtyFlags = new boolean[capacity];
+        this.materialBucketClass = new byte[capacity];
     }
 
     /**
@@ -177,7 +185,50 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
             uSpan,
             vSpan
         );
+        updateMaterialBucketClass(materialId, bucketId, pbrFlags);
         markDirty(materialId);
+    }
+
+    private void updateMaterialBucketClass(int materialId, int bucketId, int pbrFlags) {
+        byte prev = materialBucketClass[materialId];
+        if (prev >= 1 && prev <= BUCKET_COUNT) {
+            arrayBucketMaterialCounts[prev - 1]--;
+        } else if (prev == CLASS_LEGACY_ATLAS) {
+            legacyAtlasMaterialCount--;
+        }
+        boolean arrayBacked = ((pbrFlags & MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED) != 0)
+            && bucketId >= 0 && bucketId < BUCKET_COUNT;
+        byte next = arrayBacked ? (byte) (bucketId + 1) : CLASS_LEGACY_ATLAS;
+        materialBucketClass[materialId] = next;
+        if (arrayBacked) {
+            arrayBucketMaterialCounts[bucketId]++;
+        } else {
+            legacyAtlasMaterialCount++;
+        }
+    }
+
+    /**
+     * Returns the sole active array bucket index ({@code 0..4}) when zero legacy-atlas materials
+     * exist and all registered materials reside in a single bucket, or {@code -1} otherwise.
+     */
+    public int soleArrayBucketId() {
+        if (legacyAtlasMaterialCount > 0) {
+            return -1;
+        }
+        int sole = -1;
+        for (int b = 0; b < BUCKET_COUNT; b++) {
+            if (arrayBucketMaterialCounts[b] > 0) {
+                if (sole >= 0) {
+                    return -1;
+                }
+                sole = b;
+            }
+        }
+        return sole;
+    }
+
+    public int legacyAtlasMaterialCount() {
+        return legacyAtlasMaterialCount;
     }
 
     public int findMaterialId(String key) {
@@ -304,6 +355,7 @@ public final class MaterialAtlasRegistry implements AutoCloseable {
         this.capacity = newCapacity;
         this.dirtyIds = Arrays.copyOf(dirtyIds, newCapacity);
         this.dirtyFlags = Arrays.copyOf(dirtyFlags, newCapacity);
+        this.materialBucketClass = Arrays.copyOf(materialBucketClass, newCapacity);
     }
 
     public int dirtyCount() {

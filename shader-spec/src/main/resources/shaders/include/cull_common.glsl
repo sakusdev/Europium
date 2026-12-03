@@ -35,12 +35,16 @@ const uint CNT_PASS2A_CUTOUT_PRIM = 14u;
 const uint CNT_PASS2B_CUTOUT_PRIM = 15u;
 const uint CNT_PASS2B_OPAQUE_PRIM = 16u;
 const uint CNT_END_HIZ_SKIPPED    = 17u;
-const uint CNT_PASS2A_SLOT_BASE   = 20u; // 18 uints: [20..37]
-const uint CNT_PASS2B_SLOT_BASE   = 38u; // 18 uints: [38..55]
-const uint CNT_SLOT_RANGE_BASE    = 56u; // 36 uints: [56..91] (startPrim, endPrim) x 18
+const uint CNT_PASS2A_SLOT_BASE   = 20u; // 24 uints: [20..43]
+const uint CNT_PASS2B_SLOT_BASE   = 44u; // 24 uints: [44..67]
+const uint CNT_SLOT_RANGE_BASE    = 68u; // 48 uints: [68..115] (startPrim, endPrim) x 24
+const uint CNT_CUTOUT_1A_2A_DRAWS = 116u;
+const uint CNT_CUTOUT_1B_2A_DRAWS = 117u;
+const uint CNT_CUTOUT_1A_2B_DRAWS = 118u;
+const uint CNT_CUTOUT_1B_2B_DRAWS = 119u;
 
 const uint MAX_VISIBLE_CLUSTER_LIMIT = 16777216u; // 2^24 (SPEC C2)
-const uint NUM_INDIRECT_SLOTS = 18u;
+const uint NUM_INDIRECT_SLOTS = 24u;
 
 bool isAabbInsideReversedZFrustum(vec3 aabbMin, vec3 aabbMax, mat4 viewProj) {
     vec4 row0 = vec4(viewProj[0][0], viewProj[1][0], viewProj[2][0], viewProj[3][0]);
@@ -90,10 +94,11 @@ uint computeFrontToBackBand(float dist) {
 }
 
 uint computeIndirectSlot(uint layerID, uint isCutout, float dist) {
-    if (isCutout != 0u) {
-        return (layerID == 0u) ? 16u : 17u;
-    }
     uint band = computeFrontToBackBand(dist);
+    if (isCutout != 0u) {
+        uint cutBand = band >> 1u; // 4 Front-to-Back bands: [0..3]
+        return (layerID == 0u) ? (16u + cutBand) : (20u + cutBand);
+    }
     return (layerID == 0u) ? band : (8u + band);
 }
 

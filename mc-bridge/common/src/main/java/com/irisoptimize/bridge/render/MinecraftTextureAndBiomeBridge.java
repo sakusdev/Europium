@@ -29,6 +29,7 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,6 +48,8 @@ final class MinecraftTextureAndBiomeBridge {
     }
 
     private final BlockPos.MutableBlockPos biomeMutablePos = new BlockPos.MutableBlockPos();
+    private final int[] biomeGridGrass = new int[25];
+    private final int[] biomeGridFoliage = new int[25];
 
     boolean extractChunkBiomeColorsIfNeeded(
         MvpRenderPipeline active,
@@ -76,22 +79,53 @@ final class MinecraftTextureAndBiomeBridge {
         int maxY = level.getMaxBuildHeight() - 1;
         int fallbackY = Math.max(minY, Math.min(maxY, secY << 4));
 
-        for (int lz = 0; lz < 16; lz++) {
-            int wz = baseZ + lz;
-            for (int lx = 0; lx < 16; lx++) {
-                int wx = baseX + lx;
-                int surfY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz) - 1;
-                int sampleY = (surfY >= minY && surfY <= maxY) ? surfY : fallbackY;
-                biomeMutablePos.set(wx, sampleY, wz);
-                int idx = (lz << 4) | lx;
-                biomeGrassScratch[idx] = BiomeColors.getAverageGrassColor(level, biomeMutablePos);
-                biomeFoliageScratch[idx] = BiomeColors.getAverageFoliageColor(level, biomeMutablePos);
+        // 5-tap probe (4 corners + center) first; single-biome chunks exit without 251 extra calls.
+        sampleBiomeColumnPoint(level, baseX, baseZ, minY, maxY, fallbackY, 0);
+        sampleBiomeColumnPoint(level, baseX + 15, baseZ, minY, maxY, fallbackY, 4);
+        sampleBiomeColumnPoint(level, baseX + 8, baseZ + 8, minY, maxY, fallbackY, 12);
+        sampleBiomeColumnPoint(level, baseX, baseZ + 15, minY, maxY, fallbackY, 20);
+        sampleBiomeColumnPoint(level, baseX + 15, baseZ + 15, minY, maxY, fallbackY, 24);
+
+        if (BiomeColorMapManager.areFiveTapProbesUniform(biomeGridGrass, biomeGridFoliage)) {
+            Arrays.fill(biomeGrassScratch, 0, 256, biomeGridGrass[0]);
+            Arrays.fill(biomeFoliageScratch, 0, 256, biomeGridFoliage[0]);
+        } else {
+            int[] coords = BiomeColorMapManager.BIOME_GRID_5X5_COORDS;
+            for (int gz = 0; gz < 5; gz++) {
+                int wz = baseZ + coords[gz];
+                int row = gz * 5;
+                for (int gx = 0; gx < 5; gx++) {
+                    int idx = row + gx;
+                    if (idx == 0 || idx == 4 || idx == 12 || idx == 20 || idx == 24) {
+                        continue;
+                    }
+                    sampleBiomeColumnPoint(level, baseX + coords[gx], wz, minY, maxY, fallbackY, idx);
+                }
             }
+            BiomeColorMapManager.interpolateBiomeGrid5x5(biomeGridGrass, biomeGrassScratch);
+            BiomeColorMapManager.interpolateBiomeGrid5x5(biomeGridFoliage, biomeFoliageScratch);
         }
+
         biomeMap.queueChunkColorsArgb(secX, secZ, biomeGrassScratch, biomeFoliageScratch);
         biomeRingValid[slot] = true;
         biomeRingKeys[slot] = chunkKey;
         return true;
+    }
+
+    private void sampleBiomeColumnPoint(
+        ClientLevel level,
+        int wx,
+        int wz,
+        int minY,
+        int maxY,
+        int fallbackY,
+        int dstIdx
+    ) {
+        int surfY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz) - 1;
+        int sampleY = (surfY >= minY && surfY <= maxY) ? surfY : fallbackY;
+        biomeMutablePos.set(wx, sampleY, wz);
+        biomeGridGrass[dstIdx] = BiomeColors.getAverageGrassColor(level, biomeMutablePos);
+        biomeGridFoliage[dstIdx] = BiomeColors.getAverageFoliageColor(level, biomeMutablePos);
     }
 
     long syncSpritesToTextureArrays(

@@ -21,7 +21,7 @@ void main() {
     uint passIdx = u_Params.x;
     uint cap = u_Params.y;
     uint baseSlotCounter = (passIdx == 0u) ? CNT_PASS2A_SLOT_BASE : CNT_PASS2B_SLOT_BASE;
-    uint baseRawCmd = (passIdx == 0u) ? 0u : 18u;
+    uint baseRawCmd = (passIdx == 0u) ? 0u : NUM_INDIRECT_SLOTS;
     uint cursor = (passIdx == 0u) ? 0u : b_IndirectCounts[CNT_PASS2A_TOTAL_PRIMS];
 
     for (uint s = 0u; s < NUM_INDIRECT_SLOTS; s++) {
@@ -42,37 +42,37 @@ void main() {
     if (passIdx == 0u) {
         b_IndirectCounts[CNT_PASS2A_TOTAL_PRIMS] = cursor;
         uint pass2aVis = b_IndirectCounts[CNT_PASS2A_VIS];
-        b_IndirectCmds[72].count = pass2aVis;
-        b_IndirectCmds[72].instanceCount = 1u;
-        b_IndirectCmds[72].first = 1u;
-        b_IndirectCmds[72].baseInstance = 0u;
+        b_IndirectCmds[96].count = pass2aVis;
+        b_IndirectCmds[96].instanceCount = 1u;
+        b_IndirectCmds[96].first = 1u;
+        b_IndirectCmds[96].baseInstance = 0u;
 
         uint candCount = b_IndirectCounts[CNT_DISOCCLUDED_CANDS];
         bool staticHiZValid = (u_HiZParams.z != 0u);
         bool runPass2b = (candCount > 0u) && !staticHiZValid;
-        b_IndirectCmds[73].count = runPass2b ? ((candCount + 63u) >> 6u) : 0u;
-        b_IndirectCmds[73].instanceCount = 1u;
-        b_IndirectCmds[73].first = 1u;
-        b_IndirectCmds[73].baseInstance = 0u;
+        b_IndirectCmds[97].count = runPass2b ? ((candCount + 63u) >> 6u) : 0u;
+        b_IndirectCmds[97].instanceCount = 1u;
+        b_IndirectCmds[97].first = 1u;
+        b_IndirectCmds[97].baseInstance = 0u;
 
         bool buildPass2bHiZ = runPass2b && (u_HiZParams.x != 0u);
-        b_IndirectCmds[79] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+        b_IndirectCmds[103] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
         uint stepCount = buildPass2bHiZ ? min(u_HiZParams.y, 4u) : 0u;
         for (uint s = 0u; s < 4u; s++) {
             if (s < stepCount) {
                 uint packed = u_SpdStepGroups[s];
-                b_IndirectCmds[80u + s] = DrawArraysIndirectCommand(packed & 0xFFFFu, packed >> 16u, 1u, 0u);
+                b_IndirectCmds[104u + s] = DrawArraysIndirectCommand(packed & 0xFFFFu, packed >> 16u, 1u, 0u);
             } else {
-                b_IndirectCmds[80u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+                b_IndirectCmds[104u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
             }
         }
     } else {
         uint base2a = b_IndirectCounts[CNT_PASS2A_TOTAL_PRIMS];
         b_IndirectCounts[CNT_PASS2B_TOTAL_PRIMS] = (cursor >= base2a) ? (cursor - base2a) : 0u;
         uint pass2bVis = b_IndirectCounts[CNT_PASS2B_VIS];
-        b_IndirectCmds[72].count = pass2bVis;
-        b_IndirectCmds[72].instanceCount = 1u;
-        b_IndirectCmds[72].first = 1u;
-        b_IndirectCmds[72].baseInstance = 0u;
+        b_IndirectCmds[96].count = pass2bVis;
+        b_IndirectCmds[96].instanceCount = 1u;
+        b_IndirectCmds[96].first = 1u;
+        b_IndirectCmds[96].baseInstance = 0u;
     }
 }

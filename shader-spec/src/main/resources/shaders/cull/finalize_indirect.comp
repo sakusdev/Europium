@@ -20,9 +20,10 @@ layout(location = 2) uniform uint u_StaticHiZValid; // 1 when staticFrameStreak 
 
 void main() {
     uint passIdx = u_Params.x;
-    uint baseRawCmd = (passIdx == 0u) ? 0u : 18u;
-    uint outOpaqueBase = (passIdx == 0u) ? 36u : 54u;
-    uint outCutoutBase = (passIdx == 0u) ? 52u : 70u;
+    uint baseRawCmd = (passIdx == 0u) ? 0u : NUM_INDIRECT_SLOTS;
+    uint outOpaqueBase = (passIdx == 0u) ? 48u : 72u;
+    uint outCutout1aBase = (passIdx == 0u) ? 64u : 88u;
+    uint outCutout1bBase = (passIdx == 0u) ? 68u : 92u;
 
     uint opaqueDraws = 0u;
     for (uint band = 0u; band < 8u; band++) {
@@ -38,21 +39,34 @@ void main() {
         }
     }
 
-    uint cutoutDraws = 0u;
-    for (uint c = 16u; c < 18u; c++) {
-        DrawArraysIndirectCommand cmdCut = b_IndirectCmds[baseRawCmd + c];
-        if (cmdCut.count > 0u) {
-            b_IndirectCmds[outCutoutBase + cutoutDraws] = cmdCut;
-            cutoutDraws++;
+    uint cut1aDraws = 0u;
+    for (uint b = 0u; b < 4u; b++) {
+        DrawArraysIndirectCommand cmd1aCut = b_IndirectCmds[baseRawCmd + 16u + b];
+        if (cmd1aCut.count > 0u) {
+            b_IndirectCmds[outCutout1aBase + cut1aDraws] = cmd1aCut;
+            cut1aDraws++;
+        }
+    }
+
+    uint cut1bDraws = 0u;
+    for (uint b = 0u; b < 4u; b++) {
+        DrawArraysIndirectCommand cmd1bCut = b_IndirectCmds[baseRawCmd + 20u + b];
+        if (cmd1bCut.count > 0u) {
+            b_IndirectCmds[outCutout1bBase + cut1bDraws] = cmd1bCut;
+            cut1bDraws++;
         }
     }
 
     if (passIdx == 0u) {
         b_IndirectCounts[CNT_OPAQUE_2A_DRAWS] = opaqueDraws;
-        b_IndirectCounts[CNT_CUTOUT_2A_DRAWS] = cutoutDraws;
+        b_IndirectCounts[CNT_CUTOUT_2A_DRAWS] = cut1aDraws + cut1bDraws;
+        b_IndirectCounts[CNT_CUTOUT_1A_2A_DRAWS] = cut1aDraws;
+        b_IndirectCounts[CNT_CUTOUT_1B_2A_DRAWS] = cut1bDraws;
     } else {
         b_IndirectCounts[CNT_OPAQUE_2B_DRAWS] = opaqueDraws;
-        b_IndirectCounts[CNT_CUTOUT_2B_DRAWS] = cutoutDraws;
+        b_IndirectCounts[CNT_CUTOUT_2B_DRAWS] = cut1aDraws + cut1bDraws;
+        b_IndirectCounts[CNT_CUTOUT_1A_2B_DRAWS] = cut1aDraws;
+        b_IndirectCounts[CNT_CUTOUT_1B_2B_DRAWS] = cut1bDraws;
 
         bool staticHiZValid = (u_StaticHiZValid != 0u);
         bool pass2bHiZBuilt = (b_IndirectCounts[CNT_DISOCCLUDED_CANDS] > 0u) && !staticHiZValid;
@@ -60,14 +74,14 @@ void main() {
             || (pass2bHiZBuilt && (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u));
         b_IndirectCounts[CNT_END_HIZ_SKIPPED] = skipEndHiZ ? 1u : 0u;
 
-        b_IndirectCmds[74] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+        b_IndirectCmds[98] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
         uint stepCount = skipEndHiZ ? 0u : min(u_Params.w, 4u);
         for (uint s = 0u; s < 4u; s++) {
             if (s < stepCount) {
                 uint packed = u_SpdStepGroups[s];
-                b_IndirectCmds[75u + s] = DrawArraysIndirectCommand(packed & 0xFFFFu, packed >> 16u, 1u, 0u);
+                b_IndirectCmds[99u + s] = DrawArraysIndirectCommand(packed & 0xFFFFu, packed >> 16u, 1u, 0u);
             } else {
-                b_IndirectCmds[75u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+                b_IndirectCmds[99u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
             }
         }
     }

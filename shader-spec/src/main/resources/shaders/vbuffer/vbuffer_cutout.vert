@@ -32,6 +32,8 @@ layout(std430, binding = 6) readonly buffer MaterialTableBuffer {
     MaterialEntry b_Materials[];
 };
 
+layout(binding = 0) uniform sampler2D u_BlockAtlas;
+
 layout(location = 0) uniform uint u_LayerBase;
 
 layout(location = 0) flat out uint v_VisWord;
@@ -39,16 +41,14 @@ layout(location = 1) out vec2 v_LocalUv;
 layout(location = 2) flat out vec4 v_AtlasUvRect;
 layout(location = 3) flat out float v_AlphaCutoff;
 layout(location = 4) flat out uint v_IsAxisQuad;
-layout(location = 5) out vec3 v_CamRelPos;
-layout(location = 6) flat out vec3 v_Normal;
-layout(location = 7) flat out vec2 v_SizeWH;
-layout(location = 8) flat out uint v_UvOrient;
-layout(location = 9) flat out float v_UvPerWorld;
-layout(location = 10) flat out uint v_BucketID;
-layout(location = 11) flat out uint v_BaseLayer;
-layout(location = 12) flat out uint v_FrameCount;
-layout(location = 13) flat out float v_FrameTime;
-layout(location = 14) flat out uint v_PbrFlags;
+layout(location = 5) out float v_Lod;
+layout(location = 6) flat out vec2 v_SizeWH;
+layout(location = 7) flat out uint v_UvOrient;
+layout(location = 8) flat out uint v_BucketID;
+layout(location = 9) flat out float v_Layer0;
+layout(location = 10) flat out float v_Layer1;
+layout(location = 11) flat out float v_AnimFrac;
+layout(location = 12) flat out uint v_PbrFlags;
 
 const uint kCornerLUT[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);
 
@@ -112,19 +112,46 @@ void main() {
     vec3 camRel = sectionToCameraRelative(sec, localPos);
     gl_Position = u_Frame.currViewProj * vec4(camRel, 1.0);
 
+    bool arrayBacked = ((mat.pbrFlags & 1u) != 0u) && (mat.bucketID < 5u);
+    float lod;
+    if (arrayBacked) {
+        float dim = float(16u << mat.bucketID);
+        vec2 texSize = vec2(dim);
+        int texLevels = int(5u + mat.bucketID);
+        lod = computeCutoutLod(camRel, normal, uvPerWorld * dim, vec4(0.0, 0.0, 1.0, 1.0), texSize, texLevels);
+    } else {
+        vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));
+        int atlasLevels = textureQueryLevels(u_BlockAtlas);
+        float spriteTexels = max(abs(mat.atlasUvRect.z) * atlasSize.x, abs(mat.atlasUvRect.w) * atlasSize.y);
+        lod = computeCutoutLod(camRel, normal, uvPerWorld * spriteTexels, mat.atlasUvRect, atlasSize, atlasLevels);
+    }
+
+    float layer0 = float(mat.baseLayer);
+    float layer1 = layer0;
+    float animFrac = 0.0;
+    if (arrayBacked && mat.frameCount > 1u) {
+        float frameTime = max(mat.frameTime, 1.0);
+        float animPos = mod((float(u_Frame.currTick) + u_Frame.partialTick) / frameTime, float(mat.frameCount));
+        uint frame0 = uint(floor(animPos)) % mat.frameCount;
+        layer0 = float(mat.baseLayer + frame0);
+        if ((mat.pbrFlags & 4u) != 0u) {
+            uint frame1 = (frame0 + 1u) % mat.frameCount;
+            layer1 = float(mat.baseLayer + frame1);
+            animFrac = fract(animPos);
+        }
+    }
+
     v_VisWord = primWord;
     v_LocalUv = localUv;
     v_AtlasUvRect = mat.atlasUvRect;
     v_AlphaCutoff = mat.alphaCutoff;
     v_IsAxisQuad = (layerID == 0u) ? 1u : 0u;
-    v_CamRelPos = camRel;
-    v_Normal = normal;
+    v_Lod = lod;
     v_SizeWH = sizeWH;
     v_UvOrient = uvOrient;
-    v_UvPerWorld = uvPerWorld;
     v_BucketID = mat.bucketID;
-    v_BaseLayer = mat.baseLayer;
-    v_FrameCount = mat.frameCount;
-    v_FrameTime = mat.frameTime;
+    v_Layer0 = layer0;
+    v_Layer1 = layer1;
+    v_AnimFrac = animFrac;
     v_PbrFlags = mat.pbrFlags;
 }
