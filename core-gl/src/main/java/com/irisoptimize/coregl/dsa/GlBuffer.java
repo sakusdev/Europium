@@ -1,6 +1,8 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import org.lwjgl.opengl.GL15C;
+import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.GL44C;
 import org.lwjgl.opengl.GL45C;
 
@@ -120,6 +122,34 @@ public final class GlBuffer implements AutoCloseable {
     public void clearZero(int internalFormat, int format, int type) {
         ensureAllocated();
         GL45C.nglClearNamedBufferData(id, internalFormat, format, type, 0L);
+    }
+
+    /**
+     * Hints the GL driver that prior contents of this non-persistent buffer may be discarded.
+     */
+    public void invalidateData() {
+        ensureAllocated();
+        if ((storageFlags & GL44C.GL_MAP_PERSISTENT_BIT) != 0) {
+            throw new IllegalStateException("Cannot invalidate persistently mapped buffer(" + id + ")");
+        }
+        GL43C.glInvalidateBufferData(id);
+    }
+
+    /**
+     * Hints the GL driver that prior contents of {@code [offset, offset + length)} may be discarded.
+     */
+    public void invalidateSubData(long offset, long length) {
+        ensureAllocated();
+        if ((storageFlags & GL44C.GL_MAP_PERSISTENT_BIT) != 0) {
+            throw new IllegalStateException("Cannot invalidate persistently mapped buffer(" + id + ")");
+        }
+        checkRange(offset, length);
+        GL43C.glInvalidateBufferSubData(id, offset, length);
+    }
+
+    public void setLabel(String label) {
+        ensureOpen();
+        GlDebugLabels.labelBuffer(id, label);
     }
 
     public int id() {

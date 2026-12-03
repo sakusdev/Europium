@@ -10,8 +10,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
@@ -228,7 +230,25 @@ public final class ProgramBinaryCache {
             binaryBuf.get(outBytes, HEADER_BYTES, actualLen);
 
             Files.createDirectories(cacheDirectory);
-            Files.write(cacheFileForKey(cacheKey), outBytes);
+            Path targetFile = cacheFileForKey(cacheKey);
+            Path tempFile = cacheDirectory.resolve(
+                cacheKey + "." + ProcessHandle.current().pid() + "." + Thread.currentThread().threadId() + ".tmp"
+            );
+            try {
+                Files.write(tempFile, outBytes);
+                try {
+                    Files.move(
+                        tempFile,
+                        targetFile,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    );
+                } catch (AtomicMoveNotSupportedException ignored) {
+                    Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                deleteQuietly(tempFile);
+            }
             return true;
         } finally {
             MemoryUtil.memFree(formatBuf);

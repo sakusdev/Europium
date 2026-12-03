@@ -4,10 +4,14 @@ import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL31C;
+import org.lwjgl.opengl.GL33C;
 import org.lwjgl.opengl.GL42C;
 import org.lwjgl.opengl.GL43C;
+import org.lwjgl.opengl.GL44C;
 import org.lwjgl.opengl.GL45C;
+import org.lwjgl.system.MemoryStack;
 
+import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -49,6 +53,27 @@ public final class GlStateTracker {
         void bindTextureUnit(int unit, int texture);
 
         void bindImageTexture(int unit, int texture, int level, boolean layered, int layer, int access, int format);
+
+        default void bindSampler(int unit, int sampler) {
+        }
+
+        default void bindBuffersBase(int target, int first, int[] buffers, int count) {
+            for (int i = 0; i < count; i++) {
+                bindBufferBase(target, first + i, buffers[i]);
+            }
+        }
+
+        default void bindTextures(int first, int[] textures, int count) {
+            for (int i = 0; i < count; i++) {
+                bindTextureUnit(first + i, textures[i]);
+            }
+        }
+
+        default void bindSamplers(int first, int[] samplers, int count) {
+            for (int i = 0; i < count; i++) {
+                bindSampler(first + i, samplers[i]);
+            }
+        }
     }
 
     private static final Backend GL46_BACKEND = new Backend() {
@@ -110,6 +135,38 @@ public final class GlStateTracker {
         public void bindImageTexture(int unit, int texture, int level, boolean layered, int layer, int access, int format) {
             GL42C.glBindImageTexture(unit, texture, level, layered, layer, access, format);
         }
+
+        @Override
+        public void bindSampler(int unit, int sampler) {
+            GL33C.glBindSampler(unit, sampler);
+        }
+
+        @Override
+        public void bindBuffersBase(int target, int first, int[] buffers, int count) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer buf = stack.mallocInt(count);
+                buf.put(buffers, 0, count).flip();
+                GL44C.glBindBuffersBase(target, first, buf);
+            }
+        }
+
+        @Override
+        public void bindTextures(int first, int[] textures, int count) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer buf = stack.mallocInt(count);
+                buf.put(textures, 0, count).flip();
+                GL44C.glBindTextures(first, buf);
+            }
+        }
+
+        @Override
+        public void bindSamplers(int first, int[] samplers, int count) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer buf = stack.mallocInt(count);
+                buf.put(samplers, 0, count).flip();
+                GL44C.glBindSamplers(first, buf);
+            }
+        }
     };
 
     private final Backend backend;
@@ -135,6 +192,7 @@ public final class GlStateTracker {
     private final long[] uboSizes = new long[MAX_UBO_BINDINGS];
 
     private final int[] textureUnits = new int[MAX_TEXTURE_UNITS];
+    private final int[] samplerUnits = new int[MAX_TEXTURE_UNITS];
 
     private final int[] imageHandles = new int[MAX_IMAGE_UNITS];
     private final int[] imageLevels = new int[MAX_IMAGE_UNITS];
@@ -177,6 +235,7 @@ public final class GlStateTracker {
         Arrays.fill(uboSizes, -1L);
 
         Arrays.fill(textureUnits, UNKNOWN);
+        Arrays.fill(samplerUnits, UNKNOWN);
 
         Arrays.fill(imageHandles, UNKNOWN);
         Arrays.fill(imageLevels, UNKNOWN);
@@ -341,6 +400,77 @@ public final class GlStateTracker {
         return true;
     }
 
+    public boolean bindSampler(int unit, int sampler) {
+        checkRange(unit, MAX_TEXTURE_UNITS, "SamplerUnit");
+        if (samplerUnits[unit] == sampler) {
+            return false;
+        }
+        samplerUnits[unit] = sampler;
+        backend.bindSampler(unit, sampler);
+        return true;
+    }
+
+    public boolean bindSsboBases(int first, int[] buffers, int count) {
+        checkMultiRange(first, count, buffers != null ? buffers.length : 0, MAX_SSBO_BINDINGS, "SSBO");
+        boolean changed = false;
+        for (int i = 0; i < count; i++) {
+            int idx = first + i;
+            if (ssboHandles[idx] != buffers[i] || ssboOffsets[idx] != 0L || ssboSizes[idx] != -1L) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            int idx = first + i;
+            ssboHandles[idx] = buffers[i];
+            ssboOffsets[idx] = 0L;
+            ssboSizes[idx] = -1L;
+        }
+        backend.bindBuffersBase(GL43C.GL_SHADER_STORAGE_BUFFER, first, buffers, count);
+        return true;
+    }
+
+    public boolean bindTextureUnits(int first, int[] textures, int count) {
+        checkMultiRange(first, count, textures != null ? textures.length : 0, MAX_TEXTURE_UNITS, "TextureUnit");
+        boolean changed = false;
+        for (int i = 0; i < count; i++) {
+            if (textureUnits[first + i] != textures[i]) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            textureUnits[first + i] = textures[i];
+        }
+        backend.bindTextures(first, textures, count);
+        return true;
+    }
+
+    public boolean bindSamplers(int first, int[] samplers, int count) {
+        checkMultiRange(first, count, samplers != null ? samplers.length : 0, MAX_TEXTURE_UNITS, "SamplerUnit");
+        boolean changed = false;
+        for (int i = 0; i < count; i++) {
+            if (samplerUnits[first + i] != samplers[i]) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            samplerUnits[first + i] = samplers[i];
+        }
+        backend.bindSamplers(first, samplers, count);
+        return true;
+    }
+
     public boolean bindImageTexture(
         int unit,
         int texture,
@@ -412,6 +542,11 @@ public final class GlStateTracker {
         return textureUnits[unit];
     }
 
+    public int activeSampler(int unit) {
+        checkRange(unit, MAX_TEXTURE_UNITS, "SamplerUnit");
+        return samplerUnits[unit];
+    }
+
     public int activeImage(int unit) {
         checkRange(unit, MAX_IMAGE_UNITS, "ImageUnit");
         return imageHandles[unit];
@@ -420,6 +555,20 @@ public final class GlStateTracker {
     private static void checkRange(int index, int maxExclusive, String label) {
         if (index < 0 || index >= maxExclusive) {
             throw new IllegalArgumentException(label + " index " + index + " out of range [0, " + maxExclusive + ")");
+        }
+    }
+
+    private static void checkMultiRange(int first, int count, int arrayLen, int maxExclusive, String label) {
+        if (count <= 0) {
+            throw new IllegalArgumentException(label + " count must be > 0, got " + count);
+        }
+        if (arrayLen < count) {
+            throw new IllegalArgumentException(label + " array length " + arrayLen + " < count " + count);
+        }
+        if (first < 0 || first + count > maxExclusive) {
+            throw new IllegalArgumentException(
+                label + " range [" + first + ", " + (first + count) + ") out of range [0, " + maxExclusive + ")"
+            );
         }
     }
 }

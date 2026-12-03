@@ -1,8 +1,10 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
+import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.GL45C;
 
 import java.nio.ByteBuffer;
@@ -157,6 +159,19 @@ public final class GlTexture3D implements AutoCloseable {
         setParameter(GL11C.GL_TEXTURE_WRAP_S, wrapS);
         setParameter(GL11C.GL_TEXTURE_WRAP_T, wrapT);
         setParameter(GL12C.GL_TEXTURE_WRAP_R, wrapR);
+    }
+
+    public void invalidateImage(int level) {
+        ensureAllocated();
+        if (level < 0 || level >= levels) {
+            throw new IllegalArgumentException("level " + level + " out of range [0, " + levels + ")");
+        }
+        GL43C.glInvalidateTexImage(id, level);
+    }
+
+    public void setLabel(String label) {
+        ensureOpen();
+        GlDebugLabels.labelTexture(id, label);
     }
 
     public int id() {

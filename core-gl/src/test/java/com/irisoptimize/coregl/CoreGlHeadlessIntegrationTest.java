@@ -2,10 +2,12 @@ package com.irisoptimize.coregl;
 
 import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
 import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import com.irisoptimize.coregl.dsa.GlBuffer;
 import com.irisoptimize.coregl.dsa.GlFramebuffer;
+import com.irisoptimize.coregl.dsa.GlSampler;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
@@ -24,6 +26,7 @@ import org.lwjgl.opengl.GL12C;
 import org.lwjgl.opengl.GL13C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL30C;
+import org.lwjgl.opengl.GL33C;
 import org.lwjgl.opengl.GL41C;
 import org.lwjgl.opengl.GL42C;
 import org.lwjgl.opengl.GL43C;
@@ -341,6 +344,72 @@ class CoreGlHeadlessIntegrationTest {
                 fastGuard.restore(fastTracker);
                 assertTrue(GL11C.glIsEnabled(GL30C.GL_FRAMEBUFFER_SRGB));
                 GL11C.glDisable(GL30C.GL_FRAMEBUFFER_SRGB);
+
+                // 6. Test Modern GL 4.6 primitives: GlSampler + anisotropy, GlDebugLabels + groups,
+                //    DSA invalidation, GlStateTracker multi-bind, VanillaGlStateGuard sampler capture/restore,
+                //    and GlOptionalCapabilities.
+                GlOptionalCapabilities optCaps = GlOptionalCapabilities.queryFromCurrentContext();
+                assertNotNull(optCaps.summary());
+                assertTrue(optCaps.maxAnisotropy() >= 1.0f);
+
+                int errorsBeforeModern = syncMessenger.highOrMediumCount();
+                try (
+                    GlSampler samplerA = new GlSampler();
+                    GlSampler samplerB = new GlSampler();
+                    GlBuffer scratchSsboA = new GlBuffer();
+                    GlBuffer scratchSsboB = new GlBuffer();
+                    GlTexture2D transientTex = new GlTexture2D();
+                    GlFramebuffer transientFbo = new GlFramebuffer()
+                ) {
+                    samplerA.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    samplerA.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    samplerA.setLabel("test_sampler_a");
+                    samplerB.setFilter(GL11C.GL_LINEAR_MIPMAP_LINEAR, GL11C.GL_LINEAR);
+                    samplerB.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    float appliedAniso = samplerB.setMaxAnisotropy(8.0f);
+                    assertTrue(appliedAniso >= 1.0f && appliedAniso <= optCaps.maxAnisotropy());
+                    samplerB.setLabel("test_sampler_b");
+
+                    scratchSsboA.allocateImmutable(256L, 0);
+                    scratchSsboA.setLabel("test_scratch_a");
+                    scratchSsboB.allocateImmutable(256L, 0);
+                    scratchSsboB.setLabel("test_scratch_b");
+                    scratchSsboA.invalidateSubData(0L, 128L);
+                    scratchSsboA.invalidateData();
+
+                    transientTex.allocateImmutable(1, GL11C.GL_RGBA8, 16, 16);
+                    transientTex.setLabel("test_transient_tex");
+                    transientFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, transientTex, 0);
+                    transientFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    transientFbo.assertComplete();
+                    transientFbo.setLabel("test_transient_fbo");
+                    transientFbo.invalidateAttachment(GL30C.GL_COLOR_ATTACHMENT0);
+                    transientTex.invalidateImage(0);
+
+                    GlDebugLabels.pushGroup(42, "ModernGlSection");
+                    try {
+                        GL33C.glBindSampler(0, samplerA.id());
+                        fastGuard.capture(fastTracker);
+                        assertEquals(0, GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, 0));
+
+                        fastTracker.bindSsboBases(0, new int[]{scratchSsboA.id(), scratchSsboB.id()}, 2);
+                        fastTracker.bindTextureUnits(0, new int[]{transientTex.id()}, 1);
+                        fastTracker.bindSamplers(0, new int[]{samplerB.id()}, 1);
+                        assertEquals(scratchSsboA.id(), GL30C.glGetIntegeri(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING, 0));
+                        assertEquals(scratchSsboB.id(), GL30C.glGetIntegeri(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING, 1));
+                        assertEquals(samplerB.id(), GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, 0));
+
+                        fastGuard.restore(fastTracker);
+                        assertEquals(samplerA.id(), GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, 0));
+
+                        fastGuard.enterKnownVanillaState(fastTracker, 0, 64, 64);
+                        assertEquals(0, GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, 0));
+                        fastGuard.restore(fastTracker);
+                    } finally {
+                        GlDebugLabels.popGroup();
+                    }
+                }
+                assertEquals(errorsBeforeModern, syncMessenger.highOrMediumCount());
             }
         } finally {
             if (window != 0L) {

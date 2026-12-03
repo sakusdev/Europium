@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL45C;
@@ -19,6 +20,7 @@ public final class GlFramebuffer implements AutoCloseable {
     private final FloatBuffer clearFloatScratch;
     private final IntBuffer clearIntScratch;
     private final IntBuffer drawBuffersScratch;
+    private final IntBuffer invalidateScratch;
     private boolean closed;
 
     public GlFramebuffer() {
@@ -29,6 +31,7 @@ public final class GlFramebuffer implements AutoCloseable {
         this.clearFloatScratch = MemoryUtil.memAllocFloat(4);
         this.clearIntScratch = MemoryUtil.memAllocInt(4);
         this.drawBuffersScratch = MemoryUtil.memAllocInt(MAX_DRAW_BUFFERS);
+        this.invalidateScratch = MemoryUtil.memAllocInt(MAX_DRAW_BUFFERS + 2);
     }
 
     public void attachTexture(int attachment, int textureId, int level) {
@@ -86,6 +89,38 @@ public final class GlFramebuffer implements AutoCloseable {
         GL45C.glClearNamedFramebufferfv(id, GL11C.GL_DEPTH, 0, clearFloatScratch);
     }
 
+    public void invalidateAttachment(int attachment) {
+        ensureOpen();
+        invalidateScratch.put(0, attachment);
+        invalidateScratch.position(0).limit(1);
+        GL45C.glInvalidateNamedFramebufferData(id, invalidateScratch);
+    }
+
+    public void invalidateAttachments(int... attachments) {
+        if (attachments == null) {
+            throw new IllegalArgumentException("attachments must not be null");
+        }
+        invalidateAttachments(attachments, attachments.length);
+    }
+
+    public void invalidateAttachments(int[] attachments, int count) {
+        ensureOpen();
+        if (attachments == null || count <= 0 || count > attachments.length || count > invalidateScratch.capacity()) {
+            throw new IllegalArgumentException(
+                "attachments count must be in [1, " + invalidateScratch.capacity() + "], got " + count
+            );
+        }
+        invalidateScratch.clear();
+        invalidateScratch.put(attachments, 0, count);
+        invalidateScratch.flip();
+        GL45C.glInvalidateNamedFramebufferData(id, invalidateScratch);
+    }
+
+    public void setLabel(String label) {
+        ensureOpen();
+        GlDebugLabels.labelFramebuffer(id, label);
+    }
+
     public int checkStatus() {
         ensureOpen();
         return GL45C.glCheckNamedFramebufferStatus(id, GL30C.GL_FRAMEBUFFER);
@@ -126,6 +161,7 @@ public final class GlFramebuffer implements AutoCloseable {
             MemoryUtil.memFree(clearFloatScratch);
             MemoryUtil.memFree(clearIntScratch);
             MemoryUtil.memFree(drawBuffersScratch);
+            MemoryUtil.memFree(invalidateScratch);
         }
     }
 }

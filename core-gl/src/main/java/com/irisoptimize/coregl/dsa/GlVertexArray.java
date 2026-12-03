@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.dsa;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL45C;
 
@@ -15,6 +16,13 @@ public final class GlVertexArray implements AutoCloseable {
         if (this.id == 0) {
             throw new IllegalStateException("glCreateVertexArrays returned 0");
         }
+    }
+
+    public void setLabel(String label) {
+        if (closed) {
+            throw new IllegalStateException("GlVertexArray(" + id + ") is already closed");
+        }
+        GlDebugLabels.labelVertexArray(id, label);
     }
 
     public int id() {

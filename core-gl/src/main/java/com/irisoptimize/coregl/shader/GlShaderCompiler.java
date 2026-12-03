@@ -1,5 +1,6 @@
 package com.irisoptimize.coregl.shader;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL20C;
@@ -138,6 +139,7 @@ public final class GlShaderCompiler {
 
         int cached = cache.tryLoad(key);
         if (cached != 0) {
+            GlDebugLabels.labelProgram(cached, rootPath);
             return cached;
         }
         int program = linkComputeProgram(rootPath, finalSource);
@@ -194,6 +196,7 @@ public final class GlShaderCompiler {
 
         int cached = cache.tryLoad(key);
         if (cached != 0) {
+            GlDebugLabels.labelProgram(cached, vertPath + "+" + fragPath);
             return cached;
         }
         int program = linkGraphicsProgram(vertPath, vertFinal, fragPath, fragFinal);
@@ -297,6 +300,7 @@ public final class GlShaderCompiler {
             }
             GL20C.glDetachShader(program, compShader);
             GL20C.glDeleteShader(compShader);
+            GlDebugLabels.labelProgram(program, compPath);
             int result = program;
             program = 0;
             return result;
@@ -345,6 +349,7 @@ public final class GlShaderCompiler {
             GL20C.glDetachShader(program, fragShader);
             GL20C.glDeleteShader(vertShader);
             GL20C.glDeleteShader(fragShader);
+            GlDebugLabels.labelProgram(program, vertPath + "+" + fragPath);
             int result = program;
             program = 0;
             return result;
