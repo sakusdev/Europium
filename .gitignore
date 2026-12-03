@@ -38,3 +38,5 @@ AGENTS.md
 .lwjgl/
 **/.lwjgl/
 docs/SPIKE_PHASE0.md
+
+local-shaderpacks/

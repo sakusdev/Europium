@@ -35,6 +35,7 @@ import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.lwjgl.opengl.GL11C;
@@ -179,7 +180,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         Path shaderCacheDir,
         boolean enableFp16,
         long workerStagingSlotBytes,
-        int maxLightPages
+        int maxLightPages,
+        LoadedShaderPack shaderPack
     ) {
         public Config(
             int maxSections,
@@ -201,7 +203,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 shaderCacheDir,
                 enableFp16,
                 WorkerStagingPool.DEFAULT_SLOT_BYTES,
-                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES,
+                null
             );
         }
 
@@ -226,7 +229,51 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 shaderCacheDir,
                 enableFp16,
                 workerStagingSlotBytes,
-                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES,
+                null
+            );
+        }
+
+        public Config(
+            int maxSections,
+            int maxMaterials,
+            int maxAxisQuads,
+            int maxSubVoxelQuads,
+            int maxClusters,
+            long stagingSlotBytes,
+            Path shaderCacheDir,
+            boolean enableFp16,
+            long workerStagingSlotBytes,
+            int maxLightPages
+        ) {
+            this(
+                maxSections,
+                maxMaterials,
+                maxAxisQuads,
+                maxSubVoxelQuads,
+                maxClusters,
+                stagingSlotBytes,
+                shaderCacheDir,
+                enableFp16,
+                workerStagingSlotBytes,
+                maxLightPages,
+                null
+            );
+        }
+
+        public Config withShaderPack(LoadedShaderPack pack) {
+            return new Config(
+                maxSections,
+                maxMaterials,
+                maxAxisQuads,
+                maxSubVoxelQuads,
+                maxClusters,
+                stagingSlotBytes,
+                shaderCacheDir,
+                enableFp16,
+                workerStagingSlotBytes,
+                maxLightPages,
+                pack
             );
         }
 
@@ -241,7 +288,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 null,
                 false,
                 WorkerStagingPool.DEFAULT_SLOT_BYTES,
-                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES
+                SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES,
+                null
             );
         }
     }
@@ -614,7 +662,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
 
-            GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
+            LoadedShaderPack activePack = config.shaderPack();
+            GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(activePack));
             this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
 
             this.spdHiZProgram = compileComputeShader(
@@ -681,10 +730,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 false,
                 false
             );
+            Map<String, String> resolveBaseDefines = activePack != null
+                ? activePack.buildResolveDefines(Collections.emptyMap())
+                : Collections.emptyMap();
+            Map<String, String> resolveTileMultiDefines = activePack != null
+                ? activePack.buildResolveDefines(Map.of("USE_TILE_LIST", "1"))
+                : Map.of("USE_TILE_LIST", "1");
+            Map<String, String> compositeDefines = activePack != null
+                ? activePack.buildCompositeDefines()
+                : Collections.emptyMap();
+
             this.resolveMvpProgram = compileComputeShader(
                 compiler,
                 cache,
                 "shaders/resolve/resolve_mvp.comp",
+                resolveBaseDefines,
                 config.enableFp16(),
                 false
             );
@@ -692,16 +752,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 compiler,
                 cache,
                 "shaders/resolve/resolve_mvp.comp",
-                Map.of("USE_TILE_LIST", "1"),
+                resolveTileMultiDefines,
                 config.enableFp16(),
                 false
             );
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                Map<String, String> singleTileDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1");
+                Map<String, String> singleDirectDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b));
                 this.resolveSingleBucketPrograms[b] = compileComputeShader(
                     compiler,
                     cache,
                     "shaders/resolve/resolve_mvp.comp",
-                    Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1"),
+                    activePack != null ? activePack.buildResolveDefines(singleTileDefines) : singleTileDefines,
                     config.enableFp16(),
                     false
                 );
@@ -709,7 +771,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     compiler,
                     cache,
                     "shaders/resolve/resolve_mvp.comp",
-                    Map.of("SINGLE_BUCKET_ID", String.valueOf(b)),
+                    activePack != null ? activePack.buildResolveDefines(singleDirectDefines) : singleDirectDefines,
                     config.enableFp16(),
                     false
                 );
@@ -719,6 +781,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 cache,
                 "shaders/composite/composite_to_vanilla.vert",
                 "shaders/composite/composite_to_vanilla.frag",
+                compositeDefines,
                 false
             );
 
@@ -738,6 +801,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public void setDebugGroupsEnabled(boolean enabled) {
         graphExecutor.setDebugGroupsEnabled(enabled);
+    }
+
+    public LoadedShaderPack activeShaderPack() {
+        return config.shaderPack();
     }
 
     public void setHiZCullingEnabled(boolean enabled) {
@@ -3641,10 +3708,25 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
     }
 
-    private static GlslPreprocessor createClasspathPreprocessor() {
+    private static GlslPreprocessor createClasspathPreprocessor(LoadedShaderPack pack) {
         ClassLoader cl = MvpRenderPipeline.class.getClassLoader();
         return new GlslPreprocessor((currentFile, includePath) -> {
             String normalized = includePath.replace('\\', '/');
+            if (pack != null) {
+                if (normalized.startsWith("shaderpack/")) {
+                    String sub = normalized.substring("shaderpack/".length());
+                    String packContent = pack.resolveShaderpackInclude(sub);
+                    if (packContent != null) {
+                        return new GlslPreprocessor.ResolvedInclude("shaderpack/" + sub, packContent);
+                    }
+                } else if (currentFile != null && currentFile.startsWith("shaderpack/")) {
+                    String trimmed = normalized.startsWith("/") ? normalized.substring(1) : normalized;
+                    String packContent = pack.resolveShaderpackInclude(trimmed);
+                    if (packContent != null) {
+                        return new GlslPreprocessor.ResolvedInclude("shaderpack/" + trimmed, packContent);
+                    }
+                }
+            }
             String resourcePath = normalized.startsWith("shaders/") ? normalized : "shaders/" + normalized;
             String content = readClasspathResource(cl, resourcePath);
             if (content == null && currentFile != null) {
@@ -3677,9 +3759,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
         String fragPath,
         boolean requestFp16
     ) throws IOException {
+        return compileGraphicsShader(compiler, cache, vertPath, fragPath, Collections.emptyMap(), requestFp16);
+    }
+
+    private static int compileGraphicsShader(
+        GlShaderCompiler compiler,
+        ProgramBinaryCache cache,
+        String vertPath,
+        String fragPath,
+        Map<String, String> defines,
+        boolean requestFp16
+    ) throws IOException {
         ClassLoader cl = MvpRenderPipeline.class.getClassLoader();
         String vertSrc = readRequiredResource(cl, vertPath);
         String fragSrc = readRequiredResource(cl, fragPath);
+        Map<String, String> effectiveDefines = defines != null ? defines : Collections.emptyMap();
         if (cache != null) {
             return compiler.compileGraphicsCached(
                 cache,
@@ -3687,11 +3781,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 vertSrc,
                 fragPath,
                 fragSrc,
-                Collections.emptyMap(),
+                effectiveDefines,
                 requestFp16
             );
         }
-        return compiler.compileGraphics(vertPath, vertSrc, fragPath, fragSrc, Collections.emptyMap(), requestFp16);
+        return compiler.compileGraphics(vertPath, vertSrc, fragPath, fragSrc, effectiveDefines, requestFp16);
     }
 
     private static int compileComputeShader(

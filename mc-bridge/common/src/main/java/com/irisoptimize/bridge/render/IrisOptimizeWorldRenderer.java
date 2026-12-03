@@ -12,6 +12,8 @@ import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
+import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
@@ -33,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -1062,6 +1065,7 @@ public final class IrisOptimizeWorldRenderer {
             Path shaderCacheDir = IrisOptimizeBootstrap.isShaderCacheEnabled() && mc.gameDirectory != null
                 ? mc.gameDirectory.toPath().resolve("config").resolve("irisoptimize").resolve("shader-cache")
                 : null;
+            LoadedShaderPack activePack = loadConfiguredShaderPack(mc);
 
             MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
                 SectionTableManager.DEFAULT_MAX_SECTIONS,
@@ -1072,7 +1076,7 @@ public final class IrisOptimizeWorldRenderer {
                 32L * 1024L * 1024L,
                 shaderCacheDir,
                 true
-            );
+            ).withShaderPack(activePack);
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
             this.pipeline.setFastStateGuard(true);
             this.pipeline.setDebugGroupsEnabled(IrisOptimizeBootstrap.isGlDebugEnabled());
@@ -1092,17 +1096,50 @@ public final class IrisOptimizeWorldRenderer {
             this.activeWorkerStaging = this.pipeline.workerStagingPool();
             resetFrameTracking();
             LOGGER.info(
-                "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={}, shaderCache={})",
+                "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={}, shaderCache={}, shaderPack={})",
                 width,
                 height,
                 cfg.maxMaterials(),
-                shaderCacheDir != null ? shaderCacheDir : "disabled"
+                shaderCacheDir != null ? shaderCacheDir : "disabled",
+                activePack != null
+                    ? activePack.manifest().id() + " (" + activePack.sourceDescription() + ")"
+                    : "default"
             );
             return this.pipeline;
         } catch (Throwable t) {
             LOGGER.error("Failed to initialize MvpRenderPipeline; locking FALLBACK_SODIUM", t);
             IrisOptimizeBootstrap.forceFallbackSodium("MvpRenderPipeline initialization failed: " + t.getMessage());
             destroyPipeline();
+            return null;
+        }
+    }
+
+    private static LoadedShaderPack loadConfiguredShaderPack(Minecraft mc) {
+        String requestedPack = IrisOptimizeBootstrap.getShaderPackName();
+        if (requestedPack == null) {
+            return null;
+        }
+        List<Path> searchDirs = new ArrayList<>();
+        String customDir = IrisOptimizeBootstrap.getCustomShaderPacksDir();
+        if (customDir != null) {
+            searchDirs.add(Path.of(customDir));
+        }
+        if (mc.gameDirectory != null) {
+            searchDirs.add(mc.gameDirectory.toPath().resolve("shaderpacks"));
+        }
+        searchDirs.add(Path.of("local-shaderpacks"));
+        try {
+            return ShaderPackLoader.resolvePack(
+                requestedPack,
+                searchDirs,
+                IrisOptimizeWorldRenderer.class.getClassLoader()
+            );
+        } catch (Exception ex) {
+            LOGGER.warn(
+                "Failed to load shaderpack '{}' (falling back to built-in default shading): {}",
+                requestedPack,
+                ex.getMessage()
+            );
             return null;
         }
     }

@@ -47,6 +47,10 @@ public final class IrisOptimizeBootstrap {
     public static final String SUPPRESS_SODIUM_OPAQUE_UPLOAD_ENV = "IRISOPTIMIZE_SUPPRESS_SODIUM_OPAQUE_UPLOAD";
     public static final String SHADER_CACHE_PROPERTY = "irisoptimize.shaderCache";
     public static final String SHADER_CACHE_ENV = "IRISOPTIMIZE_SHADER_CACHE";
+    public static final String SHADER_PACK_PROPERTY = "irisoptimize.shaderPack";
+    public static final String SHADER_PACK_ENV = "IRISOPTIMIZE_SHADER_PACK";
+    public static final String SHADER_PACKS_DIR_PROPERTY = "irisoptimize.shaderPacksDir";
+    public static final String SHADER_PACKS_DIR_ENV = "IRISOPTIMIZE_SHADER_PACKS_DIR";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -230,6 +234,41 @@ public final class IrisOptimizeBootstrap {
 
     public static boolean isShaderCacheEnabled(String propertyValue, String envValue) {
         return isDefaultTrueFlagConfigured(propertyValue, envValue);
+    }
+
+    public static String getShaderPackName() {
+        return parseShaderPackName(
+            System.getProperty(SHADER_PACK_PROPERTY),
+            System.getenv(SHADER_PACK_ENV)
+        );
+    }
+
+    public static String parseShaderPackName(String propertyValue, String envValue) {
+        String candidate = (propertyValue != null && !propertyValue.isBlank()) ? propertyValue : envValue;
+        if (candidate == null || candidate.isBlank()) {
+            return null;
+        }
+        String trimmed = candidate.trim();
+        String lower = trimmed.toLowerCase();
+        if ("default".equals(lower) || "none".equals(lower) || "vanilla".equals(lower)) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    public static String getCustomShaderPacksDir() {
+        return parseCustomShaderPacksDir(
+            System.getProperty(SHADER_PACKS_DIR_PROPERTY),
+            System.getenv(SHADER_PACKS_DIR_ENV)
+        );
+    }
+
+    public static String parseCustomShaderPacksDir(String propertyValue, String envValue) {
+        String candidate = (propertyValue != null && !propertyValue.isBlank()) ? propertyValue : envValue;
+        if (candidate == null || candidate.isBlank()) {
+            return null;
+        }
+        return candidate.trim();
     }
 
     private static boolean isDefaultTrueFlagConfigured(String propertyValue, String envValue) {

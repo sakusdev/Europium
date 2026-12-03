@@ -102,6 +102,17 @@ class FallbackBypassContractTest {
         assertFalse(IrisOptimizeBootstrap.isShaderCacheEnabled());
     }
 
+    @Test
+    void shaderPackSelectionTreatsDefaultNoneVanillaAsNullAndPreservesPackNames() {
+        assertNull(IrisOptimizeBootstrap.parseShaderPackName(null, null));
+        assertNull(IrisOptimizeBootstrap.parseShaderPackName("default", null));
+        assertNull(IrisOptimizeBootstrap.parseShaderPackName("NONE", null));
+        assertNull(IrisOptimizeBootstrap.parseShaderPackName("  ", "vanilla"));
+        assertEquals("makeup-ultra-fast", IrisOptimizeBootstrap.parseShaderPackName("makeup-ultra-fast", null));
+        assertEquals("complementary-reimagined", IrisOptimizeBootstrap.parseShaderPackName(null, " complementary-reimagined "));
+        assertEquals("/custom/packs", IrisOptimizeBootstrap.parseCustomShaderPacksDir("/custom/packs", null));
+    }
+
     private static GlCapabilityLimits passingGl46Limits() {
         return new GlCapabilityLimits(
             4, 6,
