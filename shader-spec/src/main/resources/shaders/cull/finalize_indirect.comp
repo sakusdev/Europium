@@ -15,7 +15,7 @@ layout(std430, binding = 1) buffer IndirectCountBuffer {
 };
 
 layout(location = 0) uniform uvec4 u_Params;        // x=passIndex (0=Pass2a, 1=Pass2b), y=width, z=height, w=endHiZSpdSteps
-layout(location = 1) uniform uvec4 u_SpdStepLevels; // srcLevel for up to 4 End-Hi-Z SPD dispatches
+layout(location = 1) uniform uvec4 u_SpdStepGroups; // packed (gx | (gy << 16)) for up to 4 End-Hi-Z SPD dispatches
 layout(location = 2) uniform uint u_StaticHiZValid; // 1 when staticFrameStreak >= 2 && hasPrevHiZ
 
 void main() {
@@ -54,31 +54,20 @@ void main() {
         b_IndirectCounts[CNT_OPAQUE_2B_DRAWS] = opaqueDraws;
         b_IndirectCounts[CNT_CUTOUT_2B_DRAWS] = cutoutDraws;
 
-        bool pass2bHiZBuilt = (b_IndirectCounts[CNT_DISOCCLUDED_CANDS] > 0u);
-        bool skipEndHiZ = pass2bHiZBuilt
-            ? (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u)
-            : (u_StaticHiZValid != 0u);
+        bool staticHiZValid = (u_StaticHiZValid != 0u);
+        bool pass2bHiZBuilt = (b_IndirectCounts[CNT_DISOCCLUDED_CANDS] > 0u) && !staticHiZValid;
+        bool skipEndHiZ = staticHiZValid
+            || (pass2bHiZBuilt && (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u));
         b_IndirectCounts[CNT_END_HIZ_SKIPPED] = skipEndHiZ ? 1u : 0u;
 
-        if (skipEndHiZ) {
-            b_IndirectCmds[74] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
-            for (uint s = 0u; s < 4u; s++) {
+        b_IndirectCmds[74] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
+        uint stepCount = skipEndHiZ ? 0u : min(u_Params.w, 4u);
+        for (uint s = 0u; s < 4u; s++) {
+            if (s < stepCount) {
+                uint packed = u_SpdStepGroups[s];
+                b_IndirectCmds[75u + s] = DrawArraysIndirectCommand(packed & 0xFFFFu, packed >> 16u, 1u, 0u);
+            } else {
                 b_IndirectCmds[75u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
-            }
-        } else {
-            uint w = u_Params.y;
-            uint h = u_Params.z;
-            b_IndirectCmds[74] = DrawArraysIndirectCommand((w + 7u) >> 3u, (h + 7u) >> 3u, 1u, 0u);
-            uint stepCount = min(u_Params.w, 4u);
-            for (uint s = 0u; s < 4u; s++) {
-                if (s < stepCount) {
-                    uint srcLvl = u_SpdStepLevels[s];
-                    uint srcW = max(1u, w >> srcLvl);
-                    uint srcH = max(1u, h >> srcLvl);
-                    b_IndirectCmds[75u + s] = DrawArraysIndirectCommand((srcW + 63u) >> 6u, (srcH + 63u) >> 6u, 1u, 0u);
-                } else {
-                    b_IndirectCmds[75u + s] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);
-                }
             }
         }
     }

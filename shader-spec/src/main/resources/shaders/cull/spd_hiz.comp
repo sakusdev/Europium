@@ -1,14 +1,10 @@
 #version 460 core
 
-// Pass 2b / End-of-Frame Shared-Memory SPD Hi-Z Downsampler (SPEC §6 + §7.2 Pass 2b-1)
-// Pass-local bindings: 1 SSBO (binding=0 <= 8), 1 sampler2D + up to 6 image2D (7 <= 16 tex/img units).
-// Generates up to 6 Reversed-Z conservative min() mips (GL_R32F) per dispatch, supporting NPOT / odd sizes.
+// Pass 2b / End-of-Frame Fused SPD Hi-Z Downsampler (SPEC §6 + §7.2 Pass 2b-1)
+// Pass-local bindings: 0 SSBOs (<= 8), 1 sampler2D + up to 6 image2D (7 <= 16 tex/img units).
+// Generates up to 6 Reversed-Z conservative min() mips (GL_R32F) per dispatch using textureGather + SMEM.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-
-layout(std430, binding = 0) buffer SpdCounterBuffer {
-    uint b_SpdCounter;
-};
 
 layout(binding = 0) uniform sampler2D u_SrcTex;
 layout(r32f, binding = 1) writeonly uniform image2D u_OutMip0;
@@ -24,15 +20,19 @@ layout(location = 2) uniform uvec2 u_SrcSize;
 
 shared float s_Tile[32][32];
 
-float fetchSrcMinBox(ivec2 dstCoord, ivec2 dstSize, ivec2 srcSize) {
+float fetchSrcMinBox(ivec2 dstCoord, ivec2 dstSize, ivec2 srcSize, vec2 invSrcSize) {
     int sx = dstCoord.x * 2;
     int sy = dstCoord.y * 2;
-    int endX = (srcSize.x == 1)
-        ? 0
-        : (((srcSize.x & 1) != 0 && dstCoord.x == dstSize.x - 1) ? (sx + 2) : (sx + 1));
-    int endY = (srcSize.y == 1)
-        ? 0
-        : (((srcSize.y & 1) != 0 && dstCoord.y == dstSize.y - 1) ? (sy + 2) : (sy + 1));
+    bool oddEdgeX = (srcSize.x & 1) != 0 && dstCoord.x == dstSize.x - 1;
+    bool oddEdgeY = (srcSize.y & 1) != 0 && dstCoord.y == dstSize.y - 1;
+    if (srcSize.x > 1 && srcSize.y > 1 && !oddEdgeX && !oddEdgeY) {
+        vec2 uv = (vec2(float(sx), float(sy)) + 1.0) * invSrcSize;
+        vec4 g = textureGather(u_SrcTex, uv, 0);
+        return min(min(g.x, g.y), min(g.z, g.w));
+    }
+
+    int endX = (srcSize.x == 1) ? 0 : (oddEdgeX ? (sx + 2) : (sx + 1));
+    int endY = (srcSize.y == 1) ? 0 : (oddEdgeY ? (sy + 2) : (sy + 1));
     endX = min(endX, srcSize.x - 1);
     endY = min(endY, srcSize.y - 1);
 
@@ -108,13 +108,11 @@ void main() {
     if (u_NumOutMips == 0u || u_SrcSize.x == 0u || u_SrcSize.y == 0u) {
         return;
     }
-    if (gl_LocalInvocationIndex == 0u) {
-        atomicAdd(b_SpdCounter, 1u);
-    }
 
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     ivec2 srcSize = ivec2(u_SrcSize);
+    vec2 invSrcSize = 1.0 / vec2(srcSize);
 
     // OutMip 0: 32x32 per workgroup (each thread reduces 2x2 texels -> 4x4 of u_SrcLevel)
     ivec2 dstSize0 = max(ivec2(1), srcSize >> 1);
@@ -126,7 +124,7 @@ void main() {
             ivec2 g = wgBase0 + ivec2(int(sx), int(sy));
             float d = 1.0;
             if (g.x < dstSize0.x && g.y < dstSize0.y) {
-                d = fetchSrcMinBox(g, dstSize0, srcSize);
+                d = fetchSrcMinBox(g, dstSize0, srcSize, invSrcSize);
                 imageStore(u_OutMip0, g, vec4(d, 0.0, 0.0, 0.0));
             }
             s_Tile[sy][sx] = d;

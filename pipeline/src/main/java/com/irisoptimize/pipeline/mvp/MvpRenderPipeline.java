@@ -101,6 +101,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String PASS_2A_COMPACT = "pass2a_compact";
     public static final String PASS_2_CULL = PASS_2A_CULL;
     public static final String PASS_3A_OPAQUE = "pass3a_vbuffer_opaque";
+    public static final String SUB_P3A_2 = "sub_p3a_2";
+    public static final String PASS_3A_OPAQUE_2B = SUB_P3A_2;
     public static final String PASS_2B_HIZ = "pass2b_hiz";
     public static final String PASS_2B_CULL = "pass2b_cull";
     public static final String PASS_2B_COMPACT = "pass2b_compact";
@@ -117,7 +119,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String SUB_PREP_2 = "sub_prep_2";
     public static final String SUB_COMPACT_2 = "sub_compact_2";
     public static final String SUB_FIN_2 = "sub_fin_2";
-    public static final String SUB_P3A_2 = "sub_p3a_2";
     public static final String SUB_P3B_1 = "sub_p3b_1";
     public static final String SUB_P3B_2 = "sub_p3b_2";
     public static final String SUB_RES_CLEAR = "sub_res_clear";
@@ -131,9 +132,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final int LAYER_1A_AXIS = 0;
     public static final int LAYER_1B_SUBVOXEL = 1;
     public static final float DEFAULT_LEAF_SOLIDIFY_DISTANCE = 16.0f;
-    private static final long INDIRECT_COMMAND_BUFFER_BYTES = 88L * 16L;
+    static final int INDIRECT_COMMAND_COUNT = 88;
+    static final int CMD_INDEX_END_HIZ_SPD_BASE = 75;
+    static final int CMD_INDEX_PASS2B_HIZ_COPY = 79;
+    static final int CMD_INDEX_PASS2B_HIZ_SPD_BASE = 80;
+    private static final long INDIRECT_COMMAND_BUFFER_BYTES = (long) INDIRECT_COMMAND_COUNT * 16L;
     private static final long INDIRECT_COUNT_BUFFER_BYTES = 128L * 4L;
-    private static final long SPD_COUNTER_BUFFER_BYTES = 16L;
     private static final long TILE_DISPATCH_INDIRECT_BYTES = 6L * 16L;
     private static final long CMD_OFFSET_OPAQUE_2A = 36L * 16L;
     private static final long CMD_OFFSET_CUTOUT_2A = 52L * 16L;
@@ -141,10 +145,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private static final long CMD_OFFSET_CUTOUT_2B = 70L * 16L;
     private static final long CMD_OFFSET_COMPACT_DISPATCH = 72L * 16L;
     private static final long CMD_OFFSET_PASS2B_CULL_DISPATCH = 73L * 16L;
-    private static final long CMD_OFFSET_END_HIZ_COPY_DISPATCH = 74L * 16L;
-    private static final long CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE = 75L * 16L;
-    private static final long CMD_OFFSET_PASS2B_HIZ_COPY_DISPATCH = 79L * 16L;
-    private static final long CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE = 80L * 16L;
+    private static final long CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE = (long) CMD_INDEX_END_HIZ_SPD_BASE * 16L;
+    private static final long CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE = (long) CMD_INDEX_PASS2B_HIZ_SPD_BASE * 16L;
     private static final long CNT_OFFSET_OPAQUE_2A = 0L;
     private static final long CNT_OFFSET_CUTOUT_2A = 4L;
     private static final long CNT_OFFSET_OPAQUE_2B = 8L;
@@ -264,7 +266,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private GlBuffer materialTableBuffer = new GlBuffer();
     private GlBuffer drawIndirectBuffer = new GlBuffer();
     private GlBuffer indirectCountBuffer = new GlBuffer();
-    private GlBuffer spdCounterBuffer = new GlBuffer();
     private GlBuffer sectionVisBitsetBuffer = new GlBuffer();
     private GlBuffer tileListBuffer = new GlBuffer();
     private final GlBuffer tileDispatchIndirectBuffer = new GlBuffer();
@@ -273,15 +274,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private GlTexture2D prevHiZTex;
     private GlTexture2D currHiZTex;
+    private int[] prevHiZLevelViews = new int[0];
+    private int[] currHiZLevelViews = new int[0];
     private final GlTexture2D dummyHiZImageTex;
+    private int hiZWidth;
+    private int hiZHeight;
     private int hiZMipLevels;
     private boolean hasPrevHiZ;
     private boolean hiZCullingEnabled = true;
 
-    private final int[] spdStepSrcLevels = new int[4];
+    private final int[] spdStepSrcViewMips = new int[4];
+    private final int[] spdStepDstBaseMips = new int[4];
     private final int[] spdStepNumOutMips = new int[4];
     private final int[] spdStepSrcWidths = new int[4];
     private final int[] spdStepSrcHeights = new int[4];
+    private final int[] spdStepPackedGroups = new int[4];
     private int spdStepCount;
 
     private long axisQuadMirrorPtr;
@@ -360,6 +367,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private boolean stochasticAlphaEnabled;
     private boolean gpuCounterReadbackEnabled;
     private final GlBuffer[] counterReadbackRing = new GlBuffer[COUNTER_READBACK_SLOTS];
+    private final long[] counterReadbackMappedPtrs = new long[COUNTER_READBACK_SLOTS];
     private final long[] counterReadbackFences = new long[COUNTER_READBACK_SLOTS];
     private final boolean[] counterReadbackPending = new boolean[COUNTER_READBACK_SLOTS];
     private int counterReadbackWriteSlot;
@@ -388,7 +396,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int lastFrameResizes;
 
     private final boolean subgroupCompactionActive;
-    private final int depthCopyHiZProgram;
     private final int spdHiZProgram;
     private final int pass2aCullProgram;
     private final int pass2bCullProgram;
@@ -416,7 +423,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
-    private final IntBuffer counterReadbackScratch = MemoryUtil.memAllocInt(COUNTER_READBACK_UINTS);
     private final GlPixelUnpackState.Snapshot prologueUnpackSnapshot = new GlPixelUnpackState.Snapshot();
     private boolean closed;
 
@@ -502,11 +508,19 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
             this.drawIndirectBuffer.allocateImmutable(INDIRECT_COMMAND_BUFFER_BYTES, 0);
             this.indirectCountBuffer.allocateImmutable(INDIRECT_COUNT_BUFFER_BYTES, 0);
+            int counterStorageFlags = GL44C.GL_MAP_PERSISTENT_BIT | GL30C.GL_MAP_READ_BIT | GL44C.GL_CLIENT_STORAGE_BIT;
+            int counterMapFlags = GL44C.GL_MAP_PERSISTENT_BIT | GL30C.GL_MAP_READ_BIT;
             for (int i = 0; i < COUNTER_READBACK_SLOTS; i++) {
-                this.counterReadbackRing[i] = new GlBuffer();
-                this.counterReadbackRing[i].allocateImmutable(COUNTER_READBACK_BYTES, GL44C.GL_CLIENT_STORAGE_BIT);
+                GlBuffer rb = new GlBuffer();
+                rb.allocateImmutable(COUNTER_READBACK_BYTES, counterStorageFlags);
+                java.nio.ByteBuffer mapped = GL45C.glMapNamedBufferRange(rb.id(), 0L, COUNTER_READBACK_BYTES, counterMapFlags);
+                if (mapped == null) {
+                    rb.close();
+                    throw new IllegalStateException("glMapNamedBufferRange failed for counterReadbackRing[" + i + "]");
+                }
+                this.counterReadbackRing[i] = rb;
+                this.counterReadbackMappedPtrs[i] = MemoryUtil.memAddress(mapped);
             }
-            this.spdCounterBuffer.allocateImmutable(SPD_COUNTER_BUFFER_BYTES, 0);
             this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
             this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
             this.tileDispatchIndirectBuffer.allocateImmutable(TILE_DISPATCH_INDIRECT_BYTES, 0);
@@ -540,13 +554,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
             this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
 
-            this.depthCopyHiZProgram = compileComputeShader(
-                compiler,
-                cache,
-                "shaders/cull/depth_copy_hiz.comp",
-                false,
-                false
-            );
             this.spdHiZProgram = compileComputeShader(
                 compiler,
                 cache,
@@ -1329,11 +1336,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 prologueUnpackSnapshot.capture();
             }
             try {
-                // Pass 1 (Frame Prologue): Reset pixel unpack state, clear Indirect/Count/SpdCounter, and run dirty DMA uploads
+                // Pass 1 (Frame Prologue): Reset pixel unpack state, clear Indirect/Count, and run dirty DMA uploads
                 GlPixelUnpackState.restoreDefaultUnpackState();
                 drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
-                spdCounterBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 biomeColorMap.flushDirtyUploads();
 
@@ -1462,6 +1468,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
         GlTexture2D tmpHiZ = prevHiZTex;
         prevHiZTex = currHiZTex;
         currHiZTex = tmpHiZ;
+        int[] tmpHiZViews = prevHiZLevelViews;
+        prevHiZLevelViews = currHiZLevelViews;
+        currHiZLevelViews = tmpHiZViews;
         hasPrevHiZ = hiZCullingEnabled;
 
         if (gpuCounterReadbackEnabled) {
@@ -1507,26 +1516,25 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 counterReadbackFences[slot] = 0L;
                 counterReadbackPending[slot] = false;
 
-                counterReadbackScratch.clear();
-                GL45C.glGetNamedBufferSubData(counterReadbackRing[slot].id(), 0L, counterReadbackScratch);
-                lastOpaque2aDraws = counterReadbackScratch.get(0);
-                lastCutout2aDraws = counterReadbackScratch.get(1);
-                lastOpaque2bDraws = counterReadbackScratch.get(2);
-                lastCutout2bDraws = counterReadbackScratch.get(3);
-                lastTotalVisClusterCount = counterReadbackScratch.get(4);
-                lastPass2aVisCount = counterReadbackScratch.get(5);
-                lastPass2bVisCount = counterReadbackScratch.get(6);
-                lastDisoccludedCandCount = counterReadbackScratch.get(7);
-                lastVisibleOverflowCount = counterReadbackScratch.get(8);
-                lastCulledBackfaceCount = counterReadbackScratch.get(9);
-                lastPromotedLeafQuadCount = counterReadbackScratch.get(10);
-                lastTotalLeafQuadCount = counterReadbackScratch.get(11);
-                lastPass2aTotalPrims = counterReadbackScratch.get(12);
-                lastPass2bTotalPrims = counterReadbackScratch.get(13);
-                lastPass2aCutoutPrims = counterReadbackScratch.get(14);
-                lastPass2bCutoutPrims = counterReadbackScratch.get(15);
-                lastPass2bOpaquePrims = counterReadbackScratch.get(16);
-                lastEndHiZSkipped = counterReadbackScratch.get(17) != 0;
+                long mappedPtr = counterReadbackMappedPtrs[slot];
+                lastOpaque2aDraws = MemoryUtil.memGetInt(mappedPtr);
+                lastCutout2aDraws = MemoryUtil.memGetInt(mappedPtr + 4L);
+                lastOpaque2bDraws = MemoryUtil.memGetInt(mappedPtr + 8L);
+                lastCutout2bDraws = MemoryUtil.memGetInt(mappedPtr + 12L);
+                lastTotalVisClusterCount = MemoryUtil.memGetInt(mappedPtr + 16L);
+                lastPass2aVisCount = MemoryUtil.memGetInt(mappedPtr + 20L);
+                lastPass2bVisCount = MemoryUtil.memGetInt(mappedPtr + 24L);
+                lastDisoccludedCandCount = MemoryUtil.memGetInt(mappedPtr + 28L);
+                lastVisibleOverflowCount = MemoryUtil.memGetInt(mappedPtr + 32L);
+                lastCulledBackfaceCount = MemoryUtil.memGetInt(mappedPtr + 36L);
+                lastPromotedLeafQuadCount = MemoryUtil.memGetInt(mappedPtr + 40L);
+                lastTotalLeafQuadCount = MemoryUtil.memGetInt(mappedPtr + 44L);
+                lastPass2aTotalPrims = MemoryUtil.memGetInt(mappedPtr + 48L);
+                lastPass2bTotalPrims = MemoryUtil.memGetInt(mappedPtr + 52L);
+                lastPass2aCutoutPrims = MemoryUtil.memGetInt(mappedPtr + 56L);
+                lastPass2bCutoutPrims = MemoryUtil.memGetInt(mappedPtr + 60L);
+                lastPass2bOpaquePrims = MemoryUtil.memGetInt(mappedPtr + 64L);
+                lastEndHiZSkipped = MemoryUtil.memGetInt(mappedPtr + 68L) != 0;
                 harvested++;
 
                 if (lastVisibleOverflowCount > 0) {
@@ -1561,6 +1569,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             0L,
             COUNTER_READBACK_BYTES
         );
+        GL42C.glMemoryBarrier(GL44C.GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
         if (counterReadbackFences[slot] != 0L) {
             GL32C.glDeleteSync(counterReadbackFences[slot]);
         }
@@ -1661,16 +1670,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass2bHiZ(RenderGraphExecutor.PassContext ctx) {
-        if (!hiZCullingEnabled || clusterHighWaterMark <= 0) {
+        if (!hiZCullingEnabled || clusterHighWaterMark <= 0 || currentFrameStaticHiZValid) {
             return;
         }
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         buildHiZPyramid(
             depthTex,
             currHiZTex,
-            true,
-            CMD_OFFSET_PASS2B_HIZ_COPY_DISPATCH,
+            currHiZLevelViews,
             CMD_OFFSET_PASS2B_HIZ_SPD_DISPATCH_BASE
+        );
+        GL42C.glMemoryBarrier(
+            GL42C.GL_TEXTURE_FETCH_BARRIER_BIT
+                | GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
+                | GL42C.GL_FRAMEBUFFER_BARRIER_BIT
         );
     }
 
@@ -1703,8 +1716,62 @@ public final class MvpRenderPipeline implements AutoCloseable {
         runCompactionSequence(1);
     }
 
+    private void executePass3aOpaque2b(RenderGraphExecutor.PassContext ctx) {
+        if (clusterHighWaterMark <= 0 || currentFrameStaticHiZValid) {
+            return;
+        }
+        if (opaqueAxisCount == 0 && leafCutoutAxisCount == 0 && opaqueSubVoxelCount == 0) {
+            return;
+        }
+        int vbufFbo = ctx.resourceHandle(RES_VBUFFER_FBO);
+        tracker.bindFramebuffer(vbufFbo);
+        GL11C.glViewport(0, 0, activeWidth, activeHeight);
+        GL11C.glColorMask(true, true, true, true);
+        tracker.setBlend(false);
+        tracker.setDepthTest(true);
+        tracker.setDepthMask(true);
+        tracker.setDepthFunc(GL11C.GL_GEQUAL);
+        tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+        tracker.setCullFace(true);
+        GL11C.glCullFace(GL11C.GL_BACK);
+        GL11C.glFrontFace(GL11C.GL_CCW);
+
+        tracker.bindVertexArray(emptyVao.id());
+        tracker.useProgram(vbufferOpaqueProgram);
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, visibleClusterBuffer.id());
+        tracker.bindSsboBase(2, compactedPrimBuffer.id());
+        tracker.bindSsboBase(3, axisQuadBuffer.id());
+        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
+        tracker.bindSsboBase(5, clusterMetaBuffer.id());
+        GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
+
+        validateIndirectMultiDraw(
+            drawIndirectBuffer,
+            CMD_OFFSET_OPAQUE_2B,
+            indirectCountBuffer,
+            CNT_OFFSET_OPAQUE_2B,
+            16,
+            DRAW_INDIRECT_COMMAND_STRIDE
+        );
+        GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
+        GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, indirectCountBuffer.id());
+        try {
+            GL46C.glMultiDrawArraysIndirectCount(
+                GL11C.GL_TRIANGLES,
+                CMD_OFFSET_OPAQUE_2B,
+                CNT_OFFSET_OPAQUE_2B,
+                16,
+                DRAW_INDIRECT_COMMAND_STRIDE
+            );
+        } finally {
+            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+        }
+    }
+
     private void executePass3bCutout(RenderGraphExecutor.PassContext ctx) {
-        if (clusterHighWaterMark <= 0) {
+        if (clusterHighWaterMark <= 0 || (cutoutAxisCount == 0 && cutoutSubVoxelCount == 0)) {
             return;
         }
 
@@ -1717,85 +1784,49 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.setDepthMask(true);
         tracker.setDepthFunc(GL11C.GL_GEQUAL);
         tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+        tracker.setCullFace(false);
 
         tracker.bindVertexArray(emptyVao.id());
+        tracker.useProgram(vbufferCutoutProgram);
+        tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+            tracker.bindTextureUnit(1 + b, textureArrayManager.bucketTextureId(b));
+        }
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, visibleClusterBuffer.id());
+        tracker.bindSsboBase(2, compactedPrimBuffer.id());
+        tracker.bindSsboBase(3, axisQuadBuffer.id());
+        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
+        tracker.bindSsboBase(5, clusterMetaBuffer.id());
+        tracker.bindSsboBase(6, materialTableBuffer.id());
+        GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, 0);
+        GL41C.glProgramUniform1ui(vbufferCutoutProgram, 2, stochasticAlphaEnabled ? 1 : 0);
+
         GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
         GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, indirectCountBuffer.id());
         try {
-            // 1. Disoccluded opaque geometry from Pass 2b (zero pop-in / zero missing pixels)
-            if (opaqueAxisCount > 0 || leafCutoutAxisCount > 0 || opaqueSubVoxelCount > 0) {
-                int p3a2Handle = profiler.beginPass(SUB_P3A_2);
-                try {
-                    tracker.setCullFace(true);
-                    GL11C.glCullFace(GL11C.GL_BACK);
-                    GL11C.glFrontFace(GL11C.GL_CCW);
-                    tracker.useProgram(vbufferOpaqueProgram);
-                    tracker.bindSsboBase(0, sectionTableBuffer.id());
-                    tracker.bindSsboBase(1, visibleClusterBuffer.id());
-                    tracker.bindSsboBase(2, compactedPrimBuffer.id());
-                    tracker.bindSsboBase(3, axisQuadBuffer.id());
-                    tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-                    tracker.bindSsboBase(5, clusterMetaBuffer.id());
-                    GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
-                    validateIndirectMultiDraw(
-                        drawIndirectBuffer,
-                        CMD_OFFSET_OPAQUE_2B,
-                        indirectCountBuffer,
-                        CNT_OFFSET_OPAQUE_2B,
-                        16,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
-                    GL46C.glMultiDrawArraysIndirectCount(
-                        GL11C.GL_TRIANGLES,
-                        CMD_OFFSET_OPAQUE_2B,
-                        CNT_OFFSET_OPAQUE_2B,
-                        16,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
-                } finally {
-                    profiler.endPass(p3a2Handle);
-                }
+            int p3b1Handle = profiler.beginPass(SUB_P3B_1);
+            try {
+                validateIndirectMultiDraw(
+                    drawIndirectBuffer,
+                    CMD_OFFSET_CUTOUT_2A,
+                    indirectCountBuffer,
+                    CNT_OFFSET_CUTOUT_2A,
+                    2,
+                    DRAW_INDIRECT_COMMAND_STRIDE
+                );
+                GL46C.glMultiDrawArraysIndirectCount(
+                    GL11C.GL_TRIANGLES,
+                    CMD_OFFSET_CUTOUT_2A,
+                    CNT_OFFSET_CUTOUT_2A,
+                    2,
+                    DRAW_INDIRECT_COMMAND_STRIDE
+                );
+            } finally {
+                profiler.endPass(p3b1Handle);
             }
 
-            // 2. Cutout geometry from Pass 2a + Pass 2b
-            if (cutoutAxisCount > 0 || cutoutSubVoxelCount > 0) {
-                tracker.setCullFace(false);
-                tracker.useProgram(vbufferCutoutProgram);
-                tracker.bindTextureUnit(0, activeBlockAtlasTexId);
-                for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-                    tracker.bindTextureUnit(1 + b, textureArrayManager.bucketTextureId(b));
-                }
-                tracker.bindSsboBase(0, sectionTableBuffer.id());
-                tracker.bindSsboBase(1, visibleClusterBuffer.id());
-                tracker.bindSsboBase(2, compactedPrimBuffer.id());
-                tracker.bindSsboBase(3, axisQuadBuffer.id());
-                tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-                tracker.bindSsboBase(5, clusterMetaBuffer.id());
-                tracker.bindSsboBase(6, materialTableBuffer.id());
-                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, 0);
-                GL41C.glProgramUniform1ui(vbufferCutoutProgram, 2, stochasticAlphaEnabled ? 1 : 0);
-
-                int p3b1Handle = profiler.beginPass(SUB_P3B_1);
-                try {
-                    validateIndirectMultiDraw(
-                        drawIndirectBuffer,
-                        CMD_OFFSET_CUTOUT_2A,
-                        indirectCountBuffer,
-                        CNT_OFFSET_CUTOUT_2A,
-                        2,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
-                    GL46C.glMultiDrawArraysIndirectCount(
-                        GL11C.GL_TRIANGLES,
-                        CMD_OFFSET_CUTOUT_2A,
-                        CNT_OFFSET_CUTOUT_2A,
-                        2,
-                        DRAW_INDIRECT_COMMAND_STRIDE
-                    );
-                } finally {
-                    profiler.endPass(p3b1Handle);
-                }
-
+            if (!currentFrameStaticHiZValid) {
                 int p3b2Handle = profiler.beginPass(SUB_P3B_2);
                 try {
                     validateIndirectMultiDraw(
@@ -1824,18 +1855,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePassEndHiZ(RenderGraphExecutor.PassContext ctx) {
-        if (!hiZCullingEnabled || clusterHighWaterMark <= 0) {
+        if (!hiZCullingEnabled || clusterHighWaterMark <= 0 || currentFrameStaticHiZValid) {
             return;
         }
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         buildHiZPyramid(
             depthTex,
             currHiZTex,
-            true,
-            CMD_OFFSET_END_HIZ_COPY_DISPATCH,
+            currHiZLevelViews,
             CMD_OFFSET_END_HIZ_SPD_DISPATCH_BASE
         );
-        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        GL42C.glMemoryBarrier(
+            GL42C.GL_TEXTURE_FETCH_BARRIER_BIT
+                | GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
+                | GL42C.GL_FRAMEBUFFER_BARRIER_BIT
+        );
     }
 
     private void runCompactionSequence(int passIdx) {
@@ -1854,10 +1888,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     GL41C.glProgramUniform4ui(
                         finalizeIndirectProgram,
                         1,
-                        spdStepSrcLevels[0],
-                        spdStepSrcLevels[1],
-                        spdStepSrcLevels[2],
-                        spdStepSrcLevels[3]
+                        spdStepPackedGroups[0],
+                        spdStepPackedGroups[1],
+                        spdStepPackedGroups[2],
+                        spdStepPackedGroups[3]
                     );
                     GL41C.glProgramUniform1ui(finalizeIndirectProgram, 2, currentFrameStaticHiZValid ? 1 : 0);
                     GL43C.glDispatchCompute(1, 1, 1);
@@ -1874,14 +1908,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindSsboBase(0, drawIndirectBuffer.id());
             tracker.bindSsboBase(1, indirectCountBuffer.id());
             GL41C.glProgramUniform4ui(prepareCompactProgram, 0, passIdx, compactedPrimCapacity, activeWidth, activeHeight);
-            GL41C.glProgramUniform4ui(prepareCompactProgram, 1, hiZCullingEnabled ? 1 : 0, spdStepCount, 0, 0);
+            GL41C.glProgramUniform4ui(
+                prepareCompactProgram,
+                1,
+                hiZCullingEnabled ? 1 : 0,
+                spdStepCount,
+                currentFrameStaticHiZValid ? 1 : 0,
+                0
+            );
             GL41C.glProgramUniform4ui(
                 prepareCompactProgram,
                 2,
-                spdStepSrcLevels[0],
-                spdStepSrcLevels[1],
-                spdStepSrcLevels[2],
-                spdStepSrcLevels[3]
+                spdStepPackedGroups[0],
+                spdStepPackedGroups[1],
+                spdStepPackedGroups[2],
+                spdStepPackedGroups[3]
             );
             GL43C.glDispatchCompute(1, 1, 1);
             GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
@@ -1921,10 +1962,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             GL41C.glProgramUniform4ui(
                 finalizeIndirectProgram,
                 1,
-                spdStepSrcLevels[0],
-                spdStepSrcLevels[1],
-                spdStepSrcLevels[2],
-                spdStepSrcLevels[3]
+                spdStepPackedGroups[0],
+                spdStepPackedGroups[1],
+                spdStepPackedGroups[2],
+                spdStepPackedGroups[3]
             );
             GL41C.glProgramUniform1ui(finalizeIndirectProgram, 2, currentFrameStaticHiZValid ? 1 : 0);
             GL43C.glDispatchCompute(1, 1, 1);
@@ -1936,45 +1977,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private void buildHiZPyramid(
         int depthTex,
         GlTexture2D hiZTex,
-        boolean indirect,
-        long copyCmdOffset,
+        int[] hiZViews,
         long spdCmdBaseOffset
     ) {
-        tracker.useProgram(depthCopyHiZProgram);
-        tracker.bindTextureUnit(0, depthTex);
-        tracker.bindImageTexture(1, hiZTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F);
-        if (indirect) {
-            validateIndirectDispatch(drawIndirectBuffer, copyCmdOffset);
-            GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
-            try {
-                GL43C.glDispatchComputeIndirect(copyCmdOffset);
-            } finally {
-                GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
-            }
-        } else {
-            GL43C.glDispatchCompute((activeWidth + 7) >>> 3, (activeHeight + 7) >>> 3, 1);
-        }
         if (spdStepCount <= 0) {
             return;
         }
-        GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
-
+        tracker.useProgram(spdHiZProgram);
+        GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
         try {
             for (int s = 0; s < spdStepCount; s++) {
-                int srcLvl = spdStepSrcLevels[s];
+                int srcViewMip = spdStepSrcViewMips[s];
+                int dstBaseMip = spdStepDstBaseMips[s];
                 int numOut = spdStepNumOutMips[s];
                 int srcW = spdStepSrcWidths[s];
                 int srcH = spdStepSrcHeights[s];
 
-                GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_BASE_LEVEL, srcLvl);
-                GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_MAX_LEVEL, srcLvl);
-
-                tracker.useProgram(spdHiZProgram);
-                tracker.bindSsboBase(0, spdCounterBuffer.id());
-                tracker.bindTextureUnit(0, hiZTex.id());
+                int srcTexId = srcViewMip < 0 ? depthTex : hiZViews[srcViewMip];
+                tracker.bindTextureUnit(0, srcTexId);
                 for (int m = 0; m < 6; m++) {
                     if (m < numOut) {
-                        int targetMip = srcLvl + 1 + m;
+                        int targetMip = dstBaseMip + m;
                         tracker.bindImageTexture(
                             1 + m, hiZTex.id(), targetMip, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F
                         );
@@ -1988,25 +2011,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 GL41C.glProgramUniform1ui(spdHiZProgram, 1, numOut);
                 GL41C.glProgramUniform2ui(spdHiZProgram, 2, srcW, srcH);
 
-                if (indirect) {
-                    long dispatchOffset = spdCmdBaseOffset + (long) s * 16L;
-                    validateIndirectDispatch(drawIndirectBuffer, dispatchOffset);
-                    GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, drawIndirectBuffer.id());
-                    try {
-                        GL43C.glDispatchComputeIndirect(dispatchOffset);
-                    } finally {
-                        GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
-                    }
-                } else {
-                    GL43C.glDispatchCompute((srcW + 63) >>> 6, (srcH + 63) >>> 6, 1);
-                }
+                long dispatchOffset = spdCmdBaseOffset + (long) s * 16L;
+                validateIndirectDispatch(drawIndirectBuffer, dispatchOffset);
+                GL43C.glDispatchComputeIndirect(dispatchOffset);
                 if (s + 1 < spdStepCount) {
                     GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
                 }
             }
         } finally {
-            GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_BASE_LEVEL, 0);
-            GL45C.glTextureParameteri(hiZTex.id(), GL12C.GL_TEXTURE_MAX_LEVEL, hiZMipLevels - 1);
+            GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, 0);
         }
     }
 
@@ -2638,7 +2651,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 Set.of(RES_DEPTH, RES_DRAW_INDIRECT),
                 Set.of(RES_CURR_HIZ),
                 false,
-                1,
+                0,
                 7
             ))
             .addPass(new RenderGraphPass(
@@ -2658,11 +2671,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 0
             ))
             .addPass(new RenderGraphPass(
-                PASS_3B_CUTOUT,
+                PASS_3A_OPAQUE_2B,
                 Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT, RES_INDIRECT_COUNT),
                 Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO),
                 false,
-                7,
+                6,
                 0
             ))
             .addPass(new RenderGraphPass(
@@ -2670,8 +2683,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 Set.of(RES_DEPTH, RES_DRAW_INDIRECT, RES_INDIRECT_COUNT),
                 Set.of(RES_CURR_HIZ),
                 true,
-                1,
+                0,
                 7
+            ))
+            .addPass(new RenderGraphPass(
+                PASS_3B_CUTOUT,
+                Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT, RES_INDIRECT_COUNT, RES_CURR_HIZ),
+                Set.of(RES_VBUFFER, RES_DEPTH, RES_VBUFFER_FBO),
+                false,
+                7,
+                0
             ))
             .addPass(new RenderGraphPass(
                 PASS_4_TILE_CLASSIFY,
@@ -2766,6 +2787,28 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this::executePass2bCompact
         );
         graphExecutor.registerPass(
+            PASS_3A_OPAQUE_2B,
+            List.of(
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_COMPACTED_PRIMS, ResourceAccess.ResourceStage.SSBO),
+                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
+                ResourceAccess.read(RES_INDIRECT_COUNT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
+                ResourceAccess.write(RES_VBUFFER, ResourceAccess.ResourceStage.COLOR_ATTACHMENT),
+                ResourceAccess.write(RES_DEPTH, ResourceAccess.ResourceStage.DEPTH_ATTACHMENT),
+                ResourceAccess.write(RES_VBUFFER_FBO, ResourceAccess.ResourceStage.COLOR_ATTACHMENT)
+            ),
+            this::executePass3aOpaque2b
+        );
+        graphExecutor.registerPass(
+            PASS_END_HIZ,
+            List.of(
+                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
+                ResourceAccess.write(RES_CURR_HIZ, ResourceAccess.ResourceStage.IMAGE)
+            ),
+            this::executePassEndHiZ
+        );
+        graphExecutor.registerPass(
             PASS_3B_CUTOUT,
             List.of(
                 ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
@@ -2777,15 +2820,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 ResourceAccess.write(RES_VBUFFER_FBO, ResourceAccess.ResourceStage.COLOR_ATTACHMENT)
             ),
             this::executePass3bCutout
-        );
-        graphExecutor.registerPass(
-            PASS_END_HIZ,
-            List.of(
-                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
-                ResourceAccess.write(RES_CURR_HIZ, ResourceAccess.ResourceStage.IMAGE)
-            ),
-            this::executePassEndHiZ
         );
         graphExecutor.registerPass(
             PASS_4_TILE_CLASSIFY,
@@ -2822,18 +2856,51 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void reallocateHiZTextures(int width, int height) {
+        deleteTextureViews(prevHiZLevelViews);
+        deleteTextureViews(currHiZLevelViews);
+        prevHiZLevelViews = new int[0];
+        currHiZLevelViews = new int[0];
         if (prevHiZTex != null) {
             prevHiZTex.close();
         }
         if (currHiZTex != null) {
             currHiZTex.close();
         }
-        this.hiZMipLevels = 1 + (31 - Integer.numberOfLeadingZeros(Math.max(width, height)));
-        this.prevHiZTex = createHiZTexture(width, height, hiZMipLevels);
-        this.currHiZTex = createHiZTexture(width, height, hiZMipLevels);
+        this.hiZWidth = Math.max(1, width >>> 1);
+        this.hiZHeight = Math.max(1, height >>> 1);
+        this.hiZMipLevels = 1 + (31 - Integer.numberOfLeadingZeros(Math.max(this.hiZWidth, this.hiZHeight)));
+        this.prevHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels);
+        this.currHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels);
+        this.prevHiZLevelViews = createSingleLevelViews(this.prevHiZTex.id(), hiZMipLevels);
+        this.currHiZLevelViews = createSingleLevelViews(this.currHiZTex.id(), hiZMipLevels);
         this.hasPrevHiZ = false;
         this.staticFrameStreak = 0;
         this.hasPrevCameraSnapshot = false;
+    }
+
+    private static int[] createSingleLevelViews(int parentTexId, int levels) {
+        int[] views = new int[levels];
+        for (int lvl = 0; lvl < levels; lvl++) {
+            int viewId = GL11C.glGenTextures();
+            GL43C.glTextureView(viewId, GL11C.GL_TEXTURE_2D, parentTexId, GL30C.GL_R32F, lvl, 1, 0, 1);
+            GL45C.glTextureParameteri(viewId, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_NEAREST);
+            GL45C.glTextureParameteri(viewId, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_NEAREST);
+            GL45C.glTextureParameteri(viewId, GL12C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
+            GL45C.glTextureParameteri(viewId, GL12C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
+            views[lvl] = viewId;
+        }
+        return views;
+    }
+
+    private static void deleteTextureViews(int[] views) {
+        if (views == null) {
+            return;
+        }
+        for (int viewId : views) {
+            if (viewId != 0) {
+                GL11C.glDeleteTextures(viewId);
+            }
+        }
     }
 
     private boolean isCameraChanged(CameraRelativeFrameState state) {
@@ -2885,17 +2952,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void computeSpdSchedule(int width, int height) {
-        Arrays.fill(spdStepSrcLevels, 0);
+        Arrays.fill(spdStepSrcViewMips, 0);
+        Arrays.fill(spdStepDstBaseMips, 0);
         Arrays.fill(spdStepNumOutMips, 0);
         Arrays.fill(spdStepSrcWidths, 0);
         Arrays.fill(spdStepSrcHeights, 0);
+        Arrays.fill(spdStepPackedGroups, 0);
         spdStepCount = 0;
 
-        int srcLevel = 0;
-        while (srcLevel < hiZMipLevels - 1 && spdStepCount < 4) {
-            int srcW = Math.max(1, width >> srcLevel);
-            int srcH = Math.max(1, height >> srcLevel);
-            int remaining = (hiZMipLevels - 1) - srcLevel;
+        int dstMip = 0;
+        while (dstMip < hiZMipLevels && spdStepCount < 4) {
+            int srcMip = dstMip - 1;
+            int srcW = dstMip == 0 ? width : Math.max(1, hiZWidth >> srcMip);
+            int srcH = dstMip == 0 ? height : Math.max(1, hiZHeight >> srcMip);
+            int remaining = hiZMipLevels - dstMip;
             int stepMips = Math.min(6, remaining);
 
             if (srcW > 64 || srcH > 64) {
@@ -2914,12 +2984,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 }
             }
 
-            spdStepSrcLevels[spdStepCount] = srcLevel;
+            spdStepSrcViewMips[spdStepCount] = srcMip;
+            spdStepDstBaseMips[spdStepCount] = dstMip;
             spdStepNumOutMips[spdStepCount] = stepMips;
             spdStepSrcWidths[spdStepCount] = srcW;
             spdStepSrcHeights[spdStepCount] = srcH;
+            int gx = (srcW + 63) >>> 6;
+            int gy = (srcH + 63) >>> 6;
+            spdStepPackedGroups[spdStepCount] = (gx & 0xFFFF) | ((gy & 0xFFFF) << 16);
             spdStepCount++;
-            srcLevel += stepMips;
+            dstMip += stepMips;
         }
     }
 
@@ -3499,7 +3573,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
-            GL20C.glDeleteProgram(depthCopyHiZProgram);
             GL20C.glDeleteProgram(spdHiZProgram);
             GL20C.glDeleteProgram(pass2aCullProgram);
             GL20C.glDeleteProgram(pass2bCullProgram);
@@ -3516,6 +3589,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             }
             GL20C.glDeleteProgram(compositeProgram);
 
+            deleteTextureViews(prevHiZLevelViews);
+            deleteTextureViews(currHiZLevelViews);
+            prevHiZLevelViews = new int[0];
+            currHiZLevelViews = new int[0];
             if (prevHiZTex != null) {
                 prevHiZTex.close();
             }
@@ -3555,11 +3632,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     counterReadbackFences[i] = 0L;
                 }
                 if (counterReadbackRing[i] != null) {
+                    if (counterReadbackMappedPtrs[i] != 0L) {
+                        GL45C.glUnmapNamedBuffer(counterReadbackRing[i].id());
+                        counterReadbackMappedPtrs[i] = 0L;
+                    }
                     counterReadbackRing[i].close();
                     counterReadbackRing[i] = null;
                 }
             }
-            spdCounterBuffer.close();
             sectionVisBitsetBuffer.close();
             tileListBuffer.close();
             tileDispatchIndirectBuffer.close();
@@ -3577,7 +3657,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
             MemoryUtil.nmemFree(sectionVisScratchPtr);
             MemoryUtil.memFree(clearUIntScratch);
             MemoryUtil.memFree(clearFloatScratch);
-            MemoryUtil.memFree(counterReadbackScratch);
         }
     }
 }

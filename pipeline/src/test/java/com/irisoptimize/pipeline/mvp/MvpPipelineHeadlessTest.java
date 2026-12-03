@@ -4442,7 +4442,7 @@ class MvpPipelineHeadlessTest {
                     FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
                     FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
                     IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
-                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(88 * 4);
+                    IntBuffer cmdBuf = MemoryUtil.memAllocInt(MvpRenderPipeline.INDIRECT_COMMAND_COUNT * 4);
                     clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
                     clearDepthBuf.put(0, 1.0f);
                     try {
@@ -4459,10 +4459,18 @@ class MvpPipelineHeadlessTest {
                             cmdBuf.clear();
                             GL45C.glGetNamedBufferSubData(pipeline.drawIndirectBuffer().id(), 0L, cmdBuf);
 
-                            // No disoccluded candidates -> Pass 2b Hi-Z indirect dispatch [79..83] must be zeroed
+                            // No disoccluded candidates -> Pass 2b Hi-Z indirect dispatches must be zeroed
                             assertEquals(0, cntBuf.get(7), "Expected 0 disoccluded candidates");
-                            assertEquals(0, cmdBuf.get(79 * 4), "Pass 2b Hi-Z copy dispatch must be 0 when candCount == 0");
-                            assertEquals(0, cmdBuf.get(80 * 4), "Pass 2b Hi-Z SPD dispatch must be 0 when candCount == 0");
+                            assertEquals(
+                                0,
+                                cmdBuf.get(MvpRenderPipeline.CMD_INDEX_PASS2B_HIZ_COPY * 4),
+                                "Pass 2b Hi-Z copy dispatch must be 0 when candCount == 0"
+                            );
+                            assertEquals(
+                                0,
+                                cmdBuf.get(MvpRenderPipeline.CMD_INDEX_PASS2B_HIZ_SPD_BASE * 4),
+                                "Pass 2b Hi-Z SPD dispatch must be 0 when candCount == 0"
+                            );
 
                             if (frame < 2) {
                                 assertEquals(0, cntBuf.get(17), "Frame " + frame + " seeds Hi-Z ping-pong pair");
@@ -4501,6 +4509,153 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(cntBuf);
                         MemoryUtil.memFree(cmdBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void opaqueClusterBehindCutoutDoesNotPingPongHiZWhenStationary() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-opaque-behind-cutout-hiz-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setProfilingEnabled(true);
+
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red_back", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matCutout = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:cutout_cyan_front", 0.0f, 0.5f, 0.5f, 0.5f, 0.5f
+                    );
+
+                    int secFront = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    int secBack = pipeline.sectionTable().loadSection(
+                        0, 4, -1, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        // Front cutout quad at world z=8 in secFront (0, 64, 0)
+                        int cutFlags = PackedAxisQuadLayout.packFlags(true, 0, false);
+                        PackedAxisQuadLayout.write(qPtr, 4, 2, 7, 8, 8, 3, false, cutFlags, matCutout, 0, secFront, 0);
+                        pipeline.uploadAxisQuads(secFront, qPtr, 1, true, 3, false, 4f, 2f, 8f, 12f, 10f, 8f);
+
+                        // Opaque red quad strictly behind cutout at world z=12 in secBack (0, 64, -16) -> world z = -4
+                        PackedAxisQuadLayout.write(qPtr, 4, 2, 11, 8, 8, 3, false, 0, matRed, 0, secBack, 0);
+                        pipeline.uploadAxisQuads(secBack, qPtr, 1, false, 3, false, 4f, 2f, 12f, 12f, 10f, 12f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    IntBuffer cntBuf = MemoryUtil.memAllocInt(18);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        MvpRenderPipeline.SectionVisibilityPredicate allVisible = (sx, sy, sz) -> true;
+                        for (int frame = 0; frame < 4; frame++) {
+                            pipeline.updateVisibleSections(allVisible);
+                            renderAndReadCenter(
+                                pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, frame, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                            );
+                            pipeline.pollCounterReadback();
+                            cntBuf.clear();
+                            GL45C.glGetNamedBufferSubData(pipeline.indirectCountBuffer().id(), 0L, cntBuf);
+
+                            assertEquals(0, cntBuf.get(7), "Cutout must not occlude opaque cluster in End-Hi-Z (frame " + frame + ")");
+                            assertEquals(0, cntBuf.get(16), "Pass 2b opaque prims must stay 0 (frame " + frame + ")");
+                        }
+                        assertTrue(pipeline.lastEndHiZSkipped());
+
+                        // Center sees opaque cyan cutout texel (fractional tile UV 0.5, 0.5)
+                        int[] centerPx = projectWorldPointToPixel(pipeline, 8.5, 70.5, 8.0);
+                        int centerIdx = (centerPx[1] * WIDTH + centerPx[0]) * 4;
+                        assertTrue(
+                            (colorReadback.get(centerIdx) & 0xFF) < 60
+                                && (colorReadback.get(centerIdx + 1) & 0xFF) >= 150
+                                && (colorReadback.get(centerIdx + 2) & 0xFF) >= 180,
+                            "Expected cyan cutout center pixel, got RGB=("
+                                + (colorReadback.get(centerIdx) & 0xFF) + ","
+                                + (colorReadback.get(centerIdx + 1) & 0xFF) + ","
+                                + (colorReadback.get(centerIdx + 2) & 0xFF) + ")"
+                        );
+
+                        // Ray through (7.1, 69.1, 8.0) hits cutout alpha=0 hole (fract 0.1,0.1) and continues to red quad at z=-4
+                        int[] borderBehindPx = projectWorldPointToPixel(pipeline, 7.1, 69.1, 8.0);
+                        int borderIdx = (borderBehindPx[1] * WIDTH + borderBehindPx[0]) * 4;
+                        assertTrue(
+                            (colorReadback.get(borderIdx) & 0xFF) >= 160
+                                && (colorReadback.get(borderIdx + 1) & 0xFF) < 60
+                                && (colorReadback.get(borderIdx + 2) & 0xFF) < 60,
+                            "Expected red opaque quad visible through cutout border hole, got RGB=("
+                                + (colorReadback.get(borderIdx) & 0xFF) + ","
+                                + (colorReadback.get(borderIdx + 1) & 0xFF) + ","
+                                + (colorReadback.get(borderIdx + 2) & 0xFF) + ")"
+                        );
+
+                        // Pan camera -> re-enables End-Hi-Z rebuild cleanly
+                        pipeline.updateVisibleSections(allVisible);
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX + 1.0, camY, camZ, view, proj, 4, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        pipeline.pollCounterReadback();
+                        assertFalse(pipeline.lastEndHiZSkipped());
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(cntBuf);
                     }
                 }
                 assertEquals(0, debugMessenger.highOrMediumCount(),
