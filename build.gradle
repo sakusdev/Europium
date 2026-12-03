@@ -65,6 +65,7 @@ subprojects {
 }
 
 def shaderSourceDir = file("${project(':shader-spec').projectDir}/src/main/resources/shaders")
+def shaderPacksSourceDir = file("${project(':shader-spec').projectDir}/src/main/resources/shaderpacks")
 def validatedShaderDir = layout.buildDirectory.dir('validated-shaders')
 def glslangVersion = property('glslang_version').toString()
 def glslangCacheDir = file("${rootDir}/.gradle/tools/glslang-${glslangVersion}")
@@ -76,6 +77,7 @@ tasks.register('preprocessShaders', JavaExec) {
     classpath = project(':tools').sourceSets.main.runtimeClasspath
     mainClass = 'com.irisoptimize.tools.ShaderPreprocessCli'
     inputs.dir(shaderSourceDir)
+    inputs.dir(shaderPacksSourceDir)
     outputs.dir(validatedShaderDir)
     doFirst {
         args(shaderSourceDir.absolutePath, validatedShaderDir.get().asFile.absolutePath)
@@ -193,9 +195,10 @@ tasks.register('lintShaders', JavaExec) {
     classpath = project(':tools').sourceSets.main.runtimeClasspath
     mainClass = 'com.irisoptimize.tools.GlslSamplerArrayLinterCli'
     inputs.dir(shaderSourceDir)
+    inputs.dir(shaderPacksSourceDir)
     inputs.dir(validatedShaderDir)
     doFirst {
-        args(shaderSourceDir.absolutePath, validatedShaderDir.get().asFile.absolutePath)
+        args(shaderSourceDir.absolutePath, shaderPacksSourceDir.absolutePath, validatedShaderDir.get().asFile.absolutePath)
     }
 }
 

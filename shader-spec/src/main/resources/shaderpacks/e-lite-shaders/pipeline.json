@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "e-lite-shaders",
+  "name": "E-LITE Shaders (Port)",
+  "version": "ELT515-gl46",
+  "author": "EntokitoDezonze (upstream E-LITE-shaders, MakeUp edit)",
+  "license": "LGPL-3.0-or-later",
+  "upstreamUrl": "https://github.com/EntokitoDezonze/E-LITE-shaders",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "ELITE_BLOOM_STRENGTH": 1.15,
+    "ELITE_SHARP_FORCE": 0.45
+  }
+}

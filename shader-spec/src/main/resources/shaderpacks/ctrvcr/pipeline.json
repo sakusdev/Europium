@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "ctrvcr",
+  "name": "CTR VCR (Port)",
+  "version": "1.4.5-gl46",
+  "author": "millennIumAMbiguity (upstream ctrvcr)",
+  "license": "Apache-2.0",
+  "upstreamUrl": "https://github.com/millennIumAMbiguity/ctrvcr",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": false,
+  "defines": {
+    "CRT_DISTORTION": 0.14,
+    "CRT_SCANLINES": 1
+  }
+}

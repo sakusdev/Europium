@@ -22,6 +22,8 @@ import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
+import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -5096,6 +5098,233 @@ class MvpPipelineHeadlessTest {
                             secondRgb[1] = colorReadback.get(cx + 1);
                             secondRgb[2] = colorReadback.get(cx + 2);
                             assertArrayEquals(firstRgb, secondRgb, "Warm cached pipeline must render identical pixels");
+                        }
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void allTenBuiltinOssShaderPacksCompileAndRenderCleanlyOnGl46(@TempDir Path tempDir) throws Exception {
+        assertEquals(10, ShaderPackLoader.BUILTIN_OSS_PACK_IDS.size());
+
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-oss10-shaderpacks-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                Path cacheDir = tempDir.resolve("pack-shader-cache");
+                double camX = 8.0, camY = 70.0, camZ = 18.0;
+                float[] view = new float[16];
+                float[] proj = new float[16];
+                CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                    (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                );
+
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer()
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        byte[] vanillaaRgb = null;
+                        byte[] ctrvcrRgb = null;
+                        for (String packId : ShaderPackLoader.BUILTIN_OSS_PACK_IDS) {
+                            LoadedShaderPack pack = ShaderPackLoader.loadFromClasspath(
+                                packId,
+                                MvpPipelineHeadlessTest.class.getClassLoader()
+                            );
+                            assertNotNull(pack, "Missing classpath shaderpack: " + packId);
+                            MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults()
+                                .withShaderPack(pack);
+                            MvpRenderPipeline.Config cachedCfg = new MvpRenderPipeline.Config(
+                                cfg.maxSections(),
+                                cfg.maxMaterials(),
+                                cfg.maxAxisQuads(),
+                                cfg.maxSubVoxelQuads(),
+                                cfg.maxClusters(),
+                                cfg.stagingSlotBytes(),
+                                cacheDir,
+                                true
+                            ).withShaderPack(pack);
+
+                            try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cachedCfg)) {
+                                assertEquals(packId, pipeline.activeShaderPack().manifest().id());
+                                int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                                    "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                                );
+                                int secId = pipeline.sectionTable().loadSection(
+                                    0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 4)
+                                );
+                                long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                                try {
+                                    PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                                    pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                                } finally {
+                                    MemoryUtil.nmemFree(qPtr);
+                                }
+
+                                renderAndReadCenter(
+                                    pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                    camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                                );
+                                GL11C.glFinish();
+
+                                int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                                int r = colorReadback.get(cx) & 0xFF;
+                                int g = colorReadback.get(cx + 1) & 0xFF;
+                                int b = colorReadback.get(cx + 2) & 0xFF;
+                                assertTrue(r > 80 && r > b, "Pack " + packId + " should render shaded red quad, got rgb=(" + r + "," + g + "," + b + ")");
+                                if ("vanillaa".equals(packId)) {
+                                    vanillaaRgb = new byte[]{(byte) r, (byte) g, (byte) b};
+                                } else if ("ctrvcr".equals(packId)) {
+                                    ctrvcrRgb = new byte[]{(byte) r, (byte) g, (byte) b};
+                                }
+                            }
+                        }
+                        assertNotNull(vanillaaRgb);
+                        assertNotNull(ctrvcrRgb);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void localComplementaryShaderPacksRenderCleanlyWhenPresent() throws Exception {
+        Path reimDir = Path.of("../mc-bridge/fabric/run/shaderpacks/complementary-reimagined");
+        if (!Files.isDirectory(reimDir)) {
+            reimDir = Path.of("mc-bridge/fabric/run/shaderpacks/complementary-reimagined");
+        }
+        Path unbDir = reimDir.getParent().resolve("complementary-unbound");
+        Assumptions.assumeTrue(
+            Files.isDirectory(reimDir) && Files.isDirectory(unbDir),
+            "Local-only Complementary ports not present on this machine"
+        );
+
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-local-complementary-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                double camX = 8.0, camY = 70.0, camZ = 18.0;
+                float[] view = new float[16];
+                float[] proj = new float[16];
+                CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                    (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                );
+
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer()
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        for (Path packDir : List.of(reimDir, unbDir)) {
+                            LoadedShaderPack pack = ShaderPackLoader.loadFromDirectory(packDir);
+                            MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults().withShaderPack(pack);
+                            try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)) {
+                                int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                                    "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                                );
+                                int secId = pipeline.sectionTable().loadSection(
+                                    0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 4)
+                                );
+                                long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                                try {
+                                    PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                                    pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                                } finally {
+                                    MemoryUtil.nmemFree(qPtr);
+                                }
+                                renderAndReadCenter(
+                                    pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                    camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                                );
+                                GL11C.glFinish();
+
+                                int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                                int r = colorReadback.get(cx) & 0xFF;
+                                int b = colorReadback.get(cx + 2) & 0xFF;
+                                assertTrue(r > 80 && r > b, "Complementary pack " + pack.manifest().id() + " must render shaded red quad");
+                            }
                         }
                     } finally {
                         MemoryUtil.memFree(colorReadback);

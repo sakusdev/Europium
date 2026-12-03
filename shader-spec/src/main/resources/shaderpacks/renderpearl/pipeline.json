@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "renderpearl",
+  "name": "RenderPearl (Port)",
+  "version": "2.8.0-gl46",
+  "author": "Luracasmus (upstream renderpearl)",
+  "license": "MIT",
+  "upstreamUrl": "https://github.com/Luracasmus/renderpearl",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "RENDERPEARL_SPECULAR": 1
+  }
+}

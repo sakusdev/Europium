@@ -1,17 +1,21 @@
 package com.irisoptimize.tools;
 
+import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
+import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
+import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Stream;
 
 /**
  * CLI entrypoint invoked by Gradle {@code validateShaders} to expand {@code #include}s via
- * {@link GlslPreprocessor} into {@code build/validated-shaders/}.
+ * {@link GlslPreprocessor} into {@code build/validated-shaders/}, including all bundled shaderpacks.
  */
 public final class ShaderPreprocessCli {
     private ShaderPreprocessCli() {
@@ -48,7 +52,118 @@ public final class ShaderPreprocessCli {
             String expanded = preprocessor.preprocessFile(src);
             Files.writeString(dst, expanded, StandardCharsets.UTF_8);
         }
-        System.out.println("Preprocessed " + stageShaders.size() + " stage shader(s) into " + outputDir);
+
+        int packStages = preprocessShaderPacks(sourceDir, includeDir, outputDir);
+        System.out.println(
+            "Preprocessed " + stageShaders.size() + " stage shader(s) and "
+                + packStages + " shaderpack stage variant(s) into " + outputDir
+        );
+    }
+
+    private static int preprocessShaderPacks(
+        Path sourceDir,
+        Path includeDir,
+        Path outputDir
+    ) throws IOException {
+        Path packsRoot = sourceDir.getParent().resolve("shaderpacks");
+        if (!Files.isDirectory(packsRoot)) {
+            return 0;
+        }
+        List<Path> packDirs;
+        try (Stream<Path> children = Files.list(packsRoot)) {
+            packDirs = children
+                .filter(Files::isDirectory)
+                .filter(p -> Files.isRegularFile(p.resolve(ShaderPackLoader.MANIFEST_FILE)))
+                .sorted()
+                .toList();
+        }
+        if (packDirs.isEmpty()) {
+            return 0;
+        }
+
+        Path resolveTemplate = sourceDir.resolve("resolve/resolve_mvp.comp");
+        Path compositeTemplate = sourceDir.resolve("composite/composite_to_vanilla.frag");
+        String resolveSrc = Files.readString(resolveTemplate, StandardCharsets.UTF_8);
+        String compositeSrc = Files.readString(compositeTemplate, StandardCharsets.UTF_8);
+
+        int count = 0;
+        for (Path packDir : packDirs) {
+            LoadedShaderPack pack = ShaderPackLoader.loadFromDirectory(packDir);
+            String packId = pack.manifest().id();
+            GlslPreprocessor packPreproc = createPackPreprocessor(sourceDir, includeDir, pack);
+
+            if (pack.hasSurfaceShader()) {
+                String expandedResolve = packPreproc.preprocess(resolveTemplate.toString(), resolveSrc);
+                String finalResolve = GlShaderCompiler.injectDefinesAfterVersion(
+                    expandedResolve,
+                    pack.buildResolveDefines(Collections.emptyMap())
+                );
+                Path dstResolve = outputDir.resolve("shaderpacks").resolve(packId).resolve("resolve_mvp.comp");
+                Files.createDirectories(dstResolve.getParent());
+                Files.writeString(dstResolve, finalResolve, StandardCharsets.UTF_8);
+                count++;
+            }
+
+            if (pack.hasPostShader()) {
+                String expandedComposite = packPreproc.preprocess(compositeTemplate.toString(), compositeSrc);
+                String finalComposite = GlShaderCompiler.injectDefinesAfterVersion(
+                    expandedComposite,
+                    pack.buildCompositeDefines()
+                );
+                Path dstComposite = outputDir.resolve("shaderpacks").resolve(packId).resolve("composite_to_vanilla.frag");
+                Files.createDirectories(dstComposite.getParent());
+                Files.writeString(dstComposite, finalComposite, StandardCharsets.UTF_8);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static GlslPreprocessor createPackPreprocessor(
+        Path sourceDir,
+        Path includeDir,
+        LoadedShaderPack pack
+    ) {
+        return new GlslPreprocessor((currentFile, includePath) -> {
+            String normalized = includePath.replace('\\', '/');
+            if (normalized.startsWith("shaderpack/")) {
+                String sub = normalized.substring("shaderpack/".length());
+                String content = pack.resolveShaderpackInclude(sub);
+                if (content != null) {
+                    return new GlslPreprocessor.ResolvedInclude("shaderpack/" + sub, content);
+                }
+            } else if (currentFile != null && currentFile.startsWith("shaderpack/")) {
+                String trimmed = normalized.startsWith("/") ? normalized.substring(1) : normalized;
+                String content = pack.resolveShaderpackInclude(trimmed);
+                if (content != null) {
+                    return new GlslPreprocessor.ResolvedInclude("shaderpack/" + trimmed, content);
+                }
+            }
+            if (currentFile != null && !currentFile.isEmpty() && !currentFile.startsWith("shaderpack/")) {
+                Path parent = Path.of(currentFile).toAbsolutePath().normalize().getParent();
+                if (parent != null) {
+                    Path rel = parent.resolve(normalized).normalize();
+                    if (Files.isRegularFile(rel)) {
+                        return new GlslPreprocessor.ResolvedInclude(
+                            rel.toString().replace('\\', '/'),
+                            Files.readString(rel, StandardCharsets.UTF_8)
+                        );
+                    }
+                }
+            }
+            for (Path root : new Path[]{sourceDir, includeDir}) {
+                if (root != null && Files.isDirectory(root)) {
+                    Path candidate = root.resolve(normalized).normalize();
+                    if (Files.isRegularFile(candidate)) {
+                        return new GlslPreprocessor.ResolvedInclude(
+                            candidate.toString().replace('\\', '/'),
+                            Files.readString(candidate, StandardCharsets.UTF_8)
+                        );
+                    }
+                }
+            }
+            return null;
+        });
     }
 
     private static boolean isStageShader(Path path) {

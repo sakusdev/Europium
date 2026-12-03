@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "miniature-shader",
+  "name": "Miniature Shader (Port)",
+  "version": "2.19-gl46",
+  "author": "mateuskreuch (upstream minecraft-miniature-shader)",
+  "license": "MIT",
+  "upstreamUrl": "https://github.com/mateuskreuch/minecraft-miniature-shader",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "MINIATURE_REFLECTION_TINT": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "makeup-ultra-fast",
+  "name": "MakeUp - Ultra Fast (Port)",
+  "version": "9.6b-gl46",
+  "author": "Javier Garduño (upstream MakeUpUltraFast)",
+  "license": "LGPL-3.0-or-later",
+  "upstreamUrl": "https://github.com/javiergcim/MakeUpUltraFast",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "MAKEUP_SHARPEN": 1
+  }
+}

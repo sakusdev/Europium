@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "pixel-perfect",
+  "name": "Pixel Perfect (Port)",
+  "version": "1.5.2-gl46",
+  "author": "kolgushev (upstream Pixel-Perfect-B)",
+  "license": "LGPL-3.0-or-later",
+  "upstreamUrl": "https://github.com/kolgushev/Pixel-Perfect-B",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "PP_SPECULAR": 1
+  }
+}

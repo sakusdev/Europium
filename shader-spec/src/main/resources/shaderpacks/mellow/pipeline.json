@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "mellow",
+  "name": "Mellow Shader (Port)",
+  "version": "3.5-gl46",
+  "author": "TheCMK (upstream mellow-shader)",
+  "license": "MIT",
+  "upstreamUrl": "https://codeberg.org/TheCMK/mellow-shader",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "MELLOW_PURKINJE": 1
+  }
+}

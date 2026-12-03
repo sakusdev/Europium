@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "noble",
+  "name": "Noble Shaders (Port)",
+  "version": "1.9.9-gl46",
+  "author": "Belmu (upstream NobleRT)",
+  "license": "GPL-3.0-only",
+  "upstreamUrl": "https://github.com/BelmuTM/NobleRT",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": true,
+  "defines": {
+    "NOBLE_PURKINJE": 1
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "vanillaa",
+  "name": "VanillAA (Port)",
+  "version": "1.3-gl46",
+  "author": "leo60228 (upstream VanillAA-Shaders)",
+  "license": "MPL-2.0",
+  "upstreamUrl": "https://github.com/leo60228/VanillAA-Shaders",
+  "surfaceShader": "shaders/surface_shade.glsl",
+  "postShader": "shaders/post_composite.glsl",
+  "hdrOutput": false,
+  "defines": {
+    "CAS_AMOUNT": 0.75
+  }
+}
