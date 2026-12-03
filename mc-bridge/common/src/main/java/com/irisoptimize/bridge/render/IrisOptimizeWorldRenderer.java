@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -1058,6 +1059,10 @@ public final class IrisOptimizeWorldRenderer {
             int width = mainTarget != null && mainTarget.viewWidth > 0 ? mainTarget.viewWidth : 1280;
             int height = mainTarget != null && mainTarget.viewHeight > 0 ? mainTarget.viewHeight : 720;
 
+            Path shaderCacheDir = IrisOptimizeBootstrap.isShaderCacheEnabled() && mc.gameDirectory != null
+                ? mc.gameDirectory.toPath().resolve("config").resolve("irisoptimize").resolve("shader-cache")
+                : null;
+
             MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
                 SectionTableManager.DEFAULT_MAX_SECTIONS,
                 SpriteMaterialMapper.DEFAULT_CAPACITY,
@@ -1065,11 +1070,12 @@ public final class IrisOptimizeWorldRenderer {
                 2_097_152,
                 131_072,
                 32L * 1024L * 1024L,
-                null,
+                shaderCacheDir,
                 true
             );
             this.pipeline = new MvpRenderPipeline(width, height, cfg);
             this.pipeline.setFastStateGuard(true);
+            this.pipeline.setDebugGroupsEnabled(IrisOptimizeBootstrap.isGlDebugEnabled());
             this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled());
             this.pipeline.setLeafSolidifyDistance(IrisOptimizeBootstrap.getLeafSolidifyDistance());
             this.pipeline.setStochasticAlphaEnabled(IrisOptimizeBootstrap.isStochasticAlphaEnabled());
@@ -1086,10 +1092,11 @@ public final class IrisOptimizeWorldRenderer {
             this.activeWorkerStaging = this.pipeline.workerStagingPool();
             resetFrameTracking();
             LOGGER.info(
-                "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={})",
+                "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={}, shaderCache={})",
                 width,
                 height,
-                cfg.maxMaterials()
+                cfg.maxMaterials(),
+                shaderCacheDir != null ? shaderCacheDir : "disabled"
             );
             return this.pipeline;
         } catch (Throwable t) {

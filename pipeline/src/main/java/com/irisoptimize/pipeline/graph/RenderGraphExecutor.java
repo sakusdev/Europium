@@ -1,5 +1,6 @@
 package com.irisoptimize.pipeline.graph;
 
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import org.lwjgl.opengl.GL42C;
 
@@ -91,6 +92,7 @@ public final class RenderGraphExecutor {
 
     private CompiledPassStep[] compiledSteps = new CompiledPassStep[0];
     private int[] compiledBarriers = new int[0];
+    private boolean debugGroupsEnabled;
 
     public RenderGraphExecutor(TransientResourcePool pool) {
         this(pool, GL42C::glMemoryBarrier);
@@ -242,9 +244,16 @@ public final class RenderGraphExecutor {
             }
 
             int timerHandle = profilerOrNull != null ? profilerOrNull.beginPass(step.passId) : -1;
+            boolean pushedGroup = debugGroupsEnabled;
+            if (pushedGroup) {
+                GlDebugLabels.pushGroup(i + 1, step.passId);
+            }
             try {
                 step.action.execute(passContext);
             } finally {
+                if (pushedGroup) {
+                    GlDebugLabels.popGroup();
+                }
                 if (profilerOrNull != null && timerHandle >= 0) {
                     profilerOrNull.endPass(timerHandle);
                 }
@@ -256,6 +265,14 @@ public final class RenderGraphExecutor {
                 }
             }
         }
+    }
+
+    public void setDebugGroupsEnabled(boolean debugGroupsEnabled) {
+        this.debugGroupsEnabled = debugGroupsEnabled;
+    }
+
+    public boolean isDebugGroupsEnabled() {
+        return debugGroupsEnabled;
     }
 
     public int compiledPassCount() {

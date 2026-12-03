@@ -15,6 +15,7 @@ class FallbackBypassContractTest {
     void setUp() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
         System.clearProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SHADER_CACHE_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
@@ -22,6 +23,7 @@ class FallbackBypassContractTest {
     void tearDown() {
         System.clearProperty(IrisOptimizeBootstrap.FORCE_FALLBACK_PROPERTY);
         System.clearProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY);
+        System.clearProperty(IrisOptimizeBootstrap.SHADER_CACHE_PROPERTY);
         IrisOptimizeBootstrap.resetForTesting();
     }
 
@@ -85,6 +87,19 @@ class FallbackBypassContractTest {
         System.setProperty(IrisOptimizeBootstrap.SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY, "false");
         assertFalse(IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled());
         assertFalse(RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload());
+    }
+
+    @Test
+    void shaderCacheDefaultsTrueAndRespectsPropertyAndEnvOverrides() {
+        assertTrue(IrisOptimizeBootstrap.isShaderCacheEnabled(null, null));
+        assertTrue(IrisOptimizeBootstrap.isShaderCacheEnabled());
+        assertFalse(IrisOptimizeBootstrap.isShaderCacheEnabled("false", null));
+        assertFalse(IrisOptimizeBootstrap.isShaderCacheEnabled(null, "0"));
+        assertTrue(IrisOptimizeBootstrap.isShaderCacheEnabled("true", "0"));
+        assertTrue(IrisOptimizeBootstrap.isShaderCacheEnabled(null, "1"));
+
+        System.setProperty(IrisOptimizeBootstrap.SHADER_CACHE_PROPERTY, "false");
+        assertFalse(IrisOptimizeBootstrap.isShaderCacheEnabled());
     }
 
     private static GlCapabilityLimits passingGl46Limits() {

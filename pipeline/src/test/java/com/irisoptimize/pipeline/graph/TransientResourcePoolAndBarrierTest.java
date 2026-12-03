@@ -19,6 +19,7 @@ class TransientResourcePoolAndBarrierTest {
         int nextFboId = 500;
         int createdTextures;
         int destroyedTextures;
+        int invalidatedTextures;
         int createdFbos;
         int configuredFbos;
         int destroyedFbos;
@@ -32,6 +33,11 @@ class TransientResourcePoolAndBarrierTest {
         @Override
         public void destroyTexture2D(int textureHandle) {
             destroyedTextures++;
+        }
+
+        @Override
+        public void invalidateTexture2D(int textureHandle, int levels) {
+            invalidatedTextures++;
         }
 
         @Override
@@ -240,5 +246,24 @@ class TransientResourcePoolAndBarrierTest {
         );
         assertEquals(0, barriers[0]);
         assertEquals(GL43C.GL_SHADER_STORAGE_BARRIER_BIT, barriers[1]);
+    }
+
+    @Test
+    void invalidatesTransientTexturesOnReleaseAndRespectsDisableFlag() {
+        CountingResourceBackend backend = new CountingResourceBackend();
+        try (TransientResourcePool pool = new TransientResourcePool(backend)) {
+            TransientResourceSpec texSpec = TransientResourceSpec.texture2D("vbuf", 320, 180, GL30C.GL_R32UI);
+            pool.acquireTexture(texSpec);
+            pool.releaseTexture(texSpec);
+            assertEquals(1, backend.invalidatedTextures);
+            assertEquals(1L, pool.invalidatedTextureCount());
+
+            pool.setInvalidateOnRelease(false);
+            assertFalse(pool.isInvalidateOnRelease());
+            pool.acquireTexture(texSpec);
+            pool.releaseTexture(texSpec);
+            assertEquals(1, backend.invalidatedTextures);
+            assertEquals(1L, pool.invalidatedTextureCount());
+        }
     }
 }

@@ -5,11 +5,11 @@ import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlTexture2DArray;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
+import com.irisoptimize.coregl.shader.ProgramBinaryCache;
 import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
-import org.lwjgl.opengl.GL13C;
 import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL20C;
 import org.lwjgl.opengl.GL21C;
@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 /**
  * Pure Java 21 + LWJGL manager for resolution-bucketed {@code GL_TEXTURE_2D_ARRAY} storage,
@@ -62,10 +63,18 @@ public final class TextureArrayBucketManager implements AutoCloseable {
     private boolean closed;
 
     public TextureArrayBucketManager() throws IOException {
-        this(MAX_LAYERS_PER_BUCKET, DEFAULT_INITIAL_LAYERS);
+        this(MAX_LAYERS_PER_BUCKET, DEFAULT_INITIAL_LAYERS, null);
     }
 
     public TextureArrayBucketManager(int requestedMaxLayers, int initialLayers) throws IOException {
+        this(requestedMaxLayers, initialLayers, null);
+    }
+
+    public TextureArrayBucketManager(
+        int requestedMaxLayers,
+        int initialLayers,
+        ProgramBinaryCache cacheOrNull
+    ) throws IOException {
         int glMaxLayers = GL11C.glGetInteger(GL30C.GL_MAX_ARRAY_TEXTURE_LAYERS);
         int effectiveMax = Math.max(1, Math.min(requestedMaxLayers, glMaxLayers));
         this.maxLayersPerBucket = effectiveMax;
@@ -81,6 +90,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         this.dummyArrayTexture.allocateImmutable(1, GL11C.GL_RGBA8, 1, 1, 1);
         this.dummyArrayTexture.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
         this.dummyArrayTexture.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        this.dummyArrayTexture.setLabel("dummy_array_texture");
         ByteBuffer whitePixel = MemoryUtil.memAlloc(4);
         try {
             whitePixel.put((byte) 0xFF).put((byte) 0xFF).put((byte) 0xFF).put((byte) 0xFF).flip();
@@ -93,13 +103,24 @@ public final class TextureArrayBucketManager implements AutoCloseable {
 
         GlShaderCompiler compiler = new GlShaderCompiler(createPreprocessor());
         String src = readShaderResource(BC_COMPRESS_SHADER);
-        this.bcCompressProgram = compiler.compileCompute(BC_COMPRESS_SHADER, src);
+        if (cacheOrNull != null) {
+            this.bcCompressProgram = compiler.compileComputeCached(
+                cacheOrNull,
+                BC_COMPRESS_SHADER,
+                src,
+                Collections.emptyMap(),
+                false
+            );
+        } else {
+            this.bcCompressProgram = compiler.compileCompute(BC_COMPRESS_SHADER, src);
+        }
 
         // Max 256x256 mip 0 = 64x64 = 4096 blocks * 16 bytes = 65536 bytes
         long maxBlockBytes = (long) (BUCKET_SIZES[BUCKET_COUNT - 1] / 4)
             * (BUCKET_SIZES[BUCKET_COUNT - 1] / 4) * 16L;
         this.bcScratchSsbo = new GlBuffer();
         this.bcScratchSsbo.allocateImmutable(maxBlockBytes, 0);
+        this.bcScratchSsbo.setLabel("bc_compress_scratch_ssbo");
     }
 
     /**
@@ -325,9 +346,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         int blocksY = (mipH + 3) >>> 2;
 
         int prevProgram = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
-        int prevActiveTex = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
-        GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
-        int prevTex2D = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
+        int prevTex2D = GL30C.glGetIntegeri(GL11C.GL_TEXTURE_BINDING_2D, 0);
         int prevSsbo0 = GL30C.glGetIntegeri(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING, 0);
         try {
             GL20C.glUseProgram(bcCompressProgram);
@@ -347,7 +366,6 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         } finally {
             GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 0, prevSsbo0);
             GL45C.glBindTextureUnit(0, prevTex2D);
-            GL13C.glActiveTexture(prevActiveTex);
             GL20C.glUseProgram(prevProgram);
         }
     }
@@ -410,6 +428,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         tex.allocateImmutable(levels, internalFormat, size, size, layers);
         tex.setFilter(GL11C.GL_NEAREST_MIPMAP_LINEAR, GL11C.GL_NEAREST);
         tex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        tex.setLabel("texture_array_bucket_" + size);
         return tex;
     }
 
@@ -422,6 +441,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
             staging.allocateImmutable(levels, GL11C.GL_RGBA8, size, size);
             staging.setFilter(GL11C.GL_LINEAR_MIPMAP_LINEAR, GL11C.GL_NEAREST);
             staging.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            staging.setLabel("bc_staging_" + size);
             stagingTextures[bucket] = staging;
         }
         return staging;
@@ -438,9 +458,7 @@ public final class TextureArrayBucketManager implements AutoCloseable {
         GL45C.glGenerateTextureMipmap(staging.id());
 
         int prevProgram = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
-        int prevActiveTex = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
-        GL13C.glActiveTexture(GL13C.GL_TEXTURE0);
-        int prevTex2D = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
+        int prevTex2D = GL30C.glGetIntegeri(GL11C.GL_TEXTURE_BINDING_2D, 0);
         int prevSsbo0 = GL30C.glGetIntegeri(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING, 0);
         unpackSnapshot.capture();
         try {
@@ -488,7 +506,6 @@ public final class TextureArrayBucketManager implements AutoCloseable {
             unpackSnapshot.restore();
             GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 0, prevSsbo0);
             GL45C.glBindTextureUnit(0, prevTex2D);
-            GL13C.glActiveTexture(prevActiveTex);
             GL20C.glUseProgram(prevProgram);
         }
     }

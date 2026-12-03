@@ -19,6 +19,7 @@ import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
 import com.irisoptimize.pipeline.light.SparseLightPoolManager;
+import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
@@ -4951,6 +4952,156 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearColorBuf);
                         MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(cntBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void debugGroupsTransientInvalidationAndShaderCacheColdWarmReloadWorkEndToEnd(@TempDir Path tempDir) throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-modern-gl-cache-and-invalidation-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                Path cacheDir = tempDir.resolve("shader-cache");
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    SectionTableManager.DEFAULT_MAX_SECTIONS,
+                    MaterialAtlasRegistry.DEFAULT_CAPACITY,
+                    65_536,
+                    65_536,
+                    16_384,
+                    8L * 1024L * 1024L,
+                    cacheDir,
+                    true
+                );
+
+                byte[] firstRgb = new byte[3];
+                byte[] secondRgb = new byte[3];
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer()
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        // Cold run: populates disk cache + exercises debug groups + transient invalidation
+                        try (MvpRenderPipeline coldPipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)) {
+                            coldPipeline.setDebugGroupsEnabled(true);
+                            int matRed = coldPipeline.materialRegistry().registerAtlasSprite(
+                                "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                            );
+                            int secId = coldPipeline.sectionTable().loadSection(
+                                0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                            );
+                            long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                            try {
+                                PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                                coldPipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                            } finally {
+                                MemoryUtil.nmemFree(qPtr);
+                            }
+
+                            renderAndReadCenter(
+                                coldPipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                            );
+                            GL11C.glFinish();
+
+                            assertTrue(
+                                coldPipeline.resourcePool().invalidatedTextureCount() >= 3L,
+                                "Expected >= 3 transient texture invalidations per frame"
+                            );
+                            int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                            firstRgb[0] = colorReadback.get(cx);
+                            firstRgb[1] = colorReadback.get(cx + 1);
+                            firstRgb[2] = colorReadback.get(cx + 2);
+                            assertTrue((firstRgb[0] & 0xFF) > 150, "Expected opaque red pixel on cold pipeline");
+                        }
+
+                        int numFormats = GL11C.glGetInteger(GL41C.GL_NUM_PROGRAM_BINARY_FORMATS);
+                        if (numFormats > 0) {
+                            try (var stream = Files.list(cacheDir)) {
+                                long glbinCount = stream.filter(p -> p.getFileName().toString().endsWith(".glbin")).count();
+                                assertTrue(glbinCount >= 10, "Expected >= 10 cached .glbin program binaries, got " + glbinCount);
+                            }
+                        }
+
+                        // Warm run: reloads programs from ProgramBinaryCache and produces identical pixels
+                        try (MvpRenderPipeline warmPipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)) {
+                            warmPipeline.setDebugGroupsEnabled(true);
+                            int matRed = warmPipeline.materialRegistry().registerAtlasSprite(
+                                "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                            );
+                            int secId = warmPipeline.sectionTable().loadSection(
+                                0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                            );
+                            long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                            try {
+                                PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                                warmPipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                            } finally {
+                                MemoryUtil.nmemFree(qPtr);
+                            }
+
+                            renderAndReadCenter(
+                                warmPipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                                camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                            );
+                            GL11C.glFinish();
+
+                            int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                            secondRgb[0] = colorReadback.get(cx);
+                            secondRgb[1] = colorReadback.get(cx + 1);
+                            secondRgb[2] = colorReadback.get(cx + 2);
+                            assertArrayEquals(firstRgb, secondRgb, "Warm cached pipeline must render identical pixels");
+                        }
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
                     }
                 }
                 assertEquals(0, debugMessenger.highOrMediumCount(),

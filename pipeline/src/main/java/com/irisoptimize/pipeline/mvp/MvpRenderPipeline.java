@@ -5,8 +5,10 @@ import com.irisoptimize.coregl.alloc.RangeFreeListAllocator;
 import com.irisoptimize.coregl.buffer.ExplicitFlushRingBuffer;
 import com.irisoptimize.coregl.buffer.StagingDmaTransfer;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
+import com.irisoptimize.coregl.debug.GlDebugLabels;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import com.irisoptimize.coregl.dsa.GlBuffer;
+import com.irisoptimize.coregl.dsa.GlSampler;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlTexture3D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
@@ -433,6 +435,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int activeBlockAtlasTexId;
     private int activeDirectSingleBucket = -1;
 
+    private final GlSampler nearestClampSampler = new GlSampler();
+    private final GlSampler linearRepeatSampler = new GlSampler();
+    private final GlSampler nearestMipmapNearestClampSampler = new GlSampler();
+    private final GlSampler nearestMipmapLinearClampSampler = new GlSampler();
+    private final int[] ssboBindScratch = new int[GlStateTracker.MAX_SSBO_BINDINGS];
+    private final int[] texBindScratch = new int[8];
+    private final int[] samplerBindScratch = new int[8];
+
     private final IntBuffer clearUIntScratch = MemoryUtil.memAllocInt(4);
     private final FloatBuffer clearFloatScratch = MemoryUtil.memAllocFloat(4);
     private final GlPixelUnpackState.Snapshot prologueUnpackSnapshot = new GlPixelUnpackState.Snapshot();
@@ -474,8 +484,31 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
             this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
             this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
-            this.textureArrayManager = new TextureArrayBucketManager();
+            ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
+            this.textureArrayManager = new TextureArrayBucketManager(
+                TextureArrayBucketManager.MAX_LAYERS_PER_BUCKET,
+                TextureArrayBucketManager.DEFAULT_INITIAL_LAYERS,
+                cache
+            );
             this.biomeColorMap = new BiomeColorMapManager();
+
+            this.nearestClampSampler.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+            this.nearestClampSampler.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.nearestClampSampler.setLabel("sampler_nearest_clamp");
+
+            this.linearRepeatSampler.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+            this.linearRepeatSampler.setWrap(GL11C.GL_REPEAT, GL11C.GL_REPEAT);
+            this.linearRepeatSampler.setLabel("sampler_linear_repeat");
+
+            this.nearestMipmapNearestClampSampler.setFilter(GL11C.GL_NEAREST_MIPMAP_NEAREST, GL11C.GL_NEAREST);
+            this.nearestMipmapNearestClampSampler.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.nearestMipmapNearestClampSampler.setLabel("sampler_nearest_mip_nearest_clamp");
+
+            this.nearestMipmapLinearClampSampler.setFilter(GL11C.GL_NEAREST_MIPMAP_LINEAR, GL11C.GL_NEAREST);
+            this.nearestMipmapLinearClampSampler.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.nearestMipmapLinearClampSampler.setLabel("sampler_nearest_mip_linear_clamp");
+
+            this.emptyVao.setLabel("empty_vao");
 
             this.axisQuadCapacity = config.maxAxisQuads();
             this.subVoxelQuadCapacity = config.maxSubVoxelQuads();
@@ -490,8 +523,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.clusterSlotAllocator = new GpuFreeListAllocator(this.clusterCapacity);
 
             this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
+            this.frameUboBuffer.setLabel("frameUboBuffer");
             this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
+            this.sectionTableBuffer.setLabel("sectionTableBuffer");
             this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
+            this.sparseLightPoolBuffer.setLabel("sparseLightPoolBuffer");
             this.sectionGridTex.allocateImmutable(
                 1,
                 GL30C.GL_R32UI,
@@ -501,6 +537,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             );
             this.sectionGridTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
             this.sectionGridTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.sectionGridTex.setLabel("sectionGridTex");
             clearUIntScratch.put(0, 0).position(0).limit(1);
             GL45C.glClearTexImage(sectionGridTex.id(), 0, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch);
             clearUIntScratch.limit(4);
@@ -509,22 +546,34 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.dummyHiZImageTex.allocateImmutable(1, GL30C.GL_R32F, 1, 1);
             this.dummyHiZImageTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
             this.dummyHiZImageTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.dummyHiZImageTex.setLabel("dummyHiZImageTex");
 
             this.axisQuadBuffer.allocateImmutable((long) axisQuadCapacity * PackedAxisQuadLayout.SIZE_BYTES, 0);
+            this.axisQuadBuffer.setLabel("axisQuadBuffer");
             this.subVoxelQuadBuffer.allocateImmutable((long) subVoxelQuadCapacity * SubVoxelQuadLayout.SIZE_BYTES, 0);
+            this.subVoxelQuadBuffer.setLabel("subVoxelQuadBuffer");
             this.clusterMetaBuffer.allocateImmutable((long) clusterCapacity * ClusterMetaLayout.SIZE_BYTES, 0);
+            this.clusterMetaBuffer.setLabel("clusterMetaBuffer");
             this.visibleClusterBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.visibleClusterBuffer.setLabel("visibleClusterBuffer");
             this.disoccludedCandidatesBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.disoccludedCandidatesBuffer.setLabel("disoccludedCandidatesBuffer");
             this.workQueueBuffer.allocateImmutable((long) clusterCapacity * 4L, 0);
+            this.workQueueBuffer.setLabel("workQueueBuffer");
             this.compactedPrimBuffer.allocateImmutable((long) compactedPrimCapacity * 4L, 0);
+            this.compactedPrimBuffer.setLabel("compactedPrimBuffer");
             this.materialTableBuffer.allocateImmutable(materialRegistry.bufferBytes(), 0);
+            this.materialTableBuffer.setLabel("materialTableBuffer");
             this.drawIndirectBuffer.allocateImmutable(INDIRECT_COMMAND_BUFFER_BYTES, 0);
+            this.drawIndirectBuffer.setLabel("drawIndirectBuffer");
             this.indirectCountBuffer.allocateImmutable(INDIRECT_COUNT_BUFFER_BYTES, 0);
+            this.indirectCountBuffer.setLabel("indirectCountBuffer");
             int counterStorageFlags = GL44C.GL_MAP_PERSISTENT_BIT | GL30C.GL_MAP_READ_BIT | GL44C.GL_CLIENT_STORAGE_BIT;
             int counterMapFlags = GL44C.GL_MAP_PERSISTENT_BIT | GL30C.GL_MAP_READ_BIT;
             for (int i = 0; i < COUNTER_READBACK_SLOTS; i++) {
                 GlBuffer rb = new GlBuffer();
                 rb.allocateImmutable(COUNTER_READBACK_BYTES, counterStorageFlags);
+                rb.setLabel("counterReadbackRing_" + i);
                 java.nio.ByteBuffer mapped = GL45C.glMapNamedBufferRange(rb.id(), 0L, COUNTER_READBACK_BYTES, counterMapFlags);
                 if (mapped == null) {
                     rb.close();
@@ -534,12 +583,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 this.counterReadbackMappedPtrs[i] = MemoryUtil.memAddress(mapped);
             }
             this.sectionVisBitsetBuffer.allocateImmutable((long) sectionVisWordCapacity * 4L, 0);
+            this.sectionVisBitsetBuffer.setLabel("sectionVisBitsetBuffer");
             this.sectionVisBitsetBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
             this.tileDispatchIndirectBuffer.allocateImmutable(TILE_DISPATCH_INDIRECT_BYTES, 0);
+            this.tileDispatchIndirectBuffer.setLabel("tileDispatchIndirectBuffer");
             int initTilesX = Math.max(1, (initialWidth + 7) >>> 3);
             int initTilesY = Math.max(1, (initialHeight + 7) >>> 3);
             this.tileListCapacityUints = Math.max(1024, initTilesX * initTilesY * 6);
             this.tileListBuffer.allocateImmutable((long) this.tileListCapacityUints * 4L, 0);
+            this.tileListBuffer.setLabel("tileListBuffer");
 
             this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
             this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
@@ -563,7 +615,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
 
             GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor());
-            ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
             this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
 
             this.spdHiZProgram = compileComputeShader(
@@ -683,6 +734,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public void setFastStateGuard(boolean fastStateGuard) {
         this.fastStateGuard = fastStateGuard;
+    }
+
+    public void setDebugGroupsEnabled(boolean enabled) {
+        graphExecutor.setDebugGroupsEnabled(enabled);
     }
 
     public void setHiZCullingEnabled(boolean enabled) {
@@ -1356,12 +1411,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 prologueUnpackSnapshot.capture();
             }
             try {
-                // Pass 1 (Frame Prologue): Reset pixel unpack state, clear Indirect/Count, and run dirty DMA uploads
+                // Pass 1 (Frame Prologue): Reset pixel unpack state, invalidate transient scratch SSBOs, clear Indirect/Count, and run dirty DMA uploads
                 GlPixelUnpackState.restoreDefaultUnpackState();
+                visibleClusterBuffer.invalidateData();
+                disoccludedCandidatesBuffer.invalidateData();
+                workQueueBuffer.invalidateData();
+                compactedPrimBuffer.invalidateData();
                 drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 this.activeDirectSingleBucket = resolveDirectSingleBucket();
                 if (this.activeDirectSingleBucket < 0) {
+                    tileListBuffer.invalidateData();
                     tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 }
                 biomeColorMap.flushDirtyUploads();
@@ -1607,13 +1667,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
         tracker.useProgram(pass2aCullProgram);
         tracker.bindTextureUnit(0, prevHiZTex.id());
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, clusterMetaBuffer.id());
-        tracker.bindSsboBase(2, visibleClusterBuffer.id());
-        tracker.bindSsboBase(3, disoccludedCandidatesBuffer.id());
-        tracker.bindSsboBase(4, sectionVisBitsetBuffer.id());
-        tracker.bindSsboBase(5, workQueueBuffer.id());
-        tracker.bindSsboBase(6, indirectCountBuffer.id());
+        tracker.bindSampler(0, nearestMipmapNearestClampSampler.id());
+        bindSsboRange7(
+            sectionTableBuffer.id(),
+            clusterMetaBuffer.id(),
+            visibleClusterBuffer.id(),
+            disoccludedCandidatesBuffer.id(),
+            sectionVisBitsetBuffer.id(),
+            workQueueBuffer.id(),
+            indirectCountBuffer.id()
+        );
 
         int hiZFlags = (hiZCullingEnabled ? 1 : 0) | (hasPrevHiZ ? 2 : 0);
         GL41C.glProgramUniform4ui(
@@ -1660,12 +1723,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         tracker.bindVertexArray(emptyVao.id());
         tracker.useProgram(vbufferOpaqueProgram);
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, visibleClusterBuffer.id());
-        tracker.bindSsboBase(2, compactedPrimBuffer.id());
-        tracker.bindSsboBase(3, axisQuadBuffer.id());
-        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-        tracker.bindSsboBase(5, clusterMetaBuffer.id());
+        bindSsboRange6(
+            sectionTableBuffer.id(),
+            visibleClusterBuffer.id(),
+            compactedPrimBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            clusterMetaBuffer.id()
+        );
         GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
 
         validateIndirectMultiDraw(
@@ -1716,12 +1781,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
         tracker.useProgram(pass2bCullProgram);
         tracker.bindTextureUnit(0, currHiZTex.id());
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, clusterMetaBuffer.id());
-        tracker.bindSsboBase(2, disoccludedCandidatesBuffer.id());
-        tracker.bindSsboBase(3, visibleClusterBuffer.id());
-        tracker.bindSsboBase(4, workQueueBuffer.id());
-        tracker.bindSsboBase(5, indirectCountBuffer.id());
+        tracker.bindSampler(0, nearestMipmapNearestClampSampler.id());
+        bindSsboRange6(
+            sectionTableBuffer.id(),
+            clusterMetaBuffer.id(),
+            disoccludedCandidatesBuffer.id(),
+            visibleClusterBuffer.id(),
+            workQueueBuffer.id(),
+            indirectCountBuffer.id()
+        );
 
         GL41C.glProgramUniform2ui(pass2bCullProgram, 0, clusterCapacity, hiZCullingEnabled ? 1 : 0);
         GL41C.glProgramUniform1f(pass2bCullProgram, 1, leafSolidifyDistance);
@@ -1761,12 +1829,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         tracker.bindVertexArray(emptyVao.id());
         tracker.useProgram(vbufferOpaqueProgram);
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, visibleClusterBuffer.id());
-        tracker.bindSsboBase(2, compactedPrimBuffer.id());
-        tracker.bindSsboBase(3, axisQuadBuffer.id());
-        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-        tracker.bindSsboBase(5, clusterMetaBuffer.id());
+        bindSsboRange6(
+            sectionTableBuffer.id(),
+            visibleClusterBuffer.id(),
+            compactedPrimBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            clusterMetaBuffer.id()
+        );
         GL41C.glProgramUniform1ui(vbufferOpaqueProgram, 0, 0);
 
         validateIndirectMultiDraw(
@@ -1812,16 +1882,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindVertexArray(emptyVao.id());
         tracker.useProgram(vbufferCutoutProgram);
         tracker.bindTextureUnit(0, activeBlockAtlasTexId);
-        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-            tracker.bindTextureUnit(1 + b, textureArrayManager.bucketTextureId(b));
+        tracker.bindSampler(0, 0);
+        int bucketTexCount = TextureArrayBucketManager.BUCKET_COUNT;
+        int bucketSamplerId = nearestMipmapLinearClampSampler.id();
+        for (int b = 0; b < bucketTexCount; b++) {
+            texBindScratch[b] = textureArrayManager.bucketTextureId(b);
+            samplerBindScratch[b] = bucketSamplerId;
         }
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, visibleClusterBuffer.id());
-        tracker.bindSsboBase(2, compactedPrimBuffer.id());
-        tracker.bindSsboBase(3, axisQuadBuffer.id());
-        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-        tracker.bindSsboBase(5, clusterMetaBuffer.id());
-        tracker.bindSsboBase(6, materialTableBuffer.id());
+        tracker.bindTextureUnits(1, texBindScratch, bucketTexCount);
+        tracker.bindSamplers(1, samplerBindScratch, bucketTexCount);
+        bindSsboRange7(
+            sectionTableBuffer.id(),
+            visibleClusterBuffer.id(),
+            compactedPrimBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            clusterMetaBuffer.id(),
+            materialTableBuffer.id()
+        );
         GL41C.glProgramUniform1ui(vbufferCutoutProgram, 0, 0);
         GL41C.glProgramUniform1ui(vbufferCutoutProgram, 2, stochasticAlphaEnabled ? 1 : 0);
 
@@ -1951,8 +2029,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 int finHandle = profiler.beginPass(finSubName);
                 try {
                     tracker.useProgram(finalizeIndirectProgram);
-                    tracker.bindSsboBase(0, drawIndirectBuffer.id());
-                    tracker.bindSsboBase(1, indirectCountBuffer.id());
+                    bindSsboRange2(drawIndirectBuffer.id(), indirectCountBuffer.id());
                     GL41C.glProgramUniform4ui(finalizeIndirectProgram, 0, passIdx, activeWidth, activeHeight, spdStepCount);
                     GL41C.glProgramUniform4ui(
                         finalizeIndirectProgram,
@@ -1974,8 +2051,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int prepHandle = profiler.beginPass(prepSubName);
         try {
             tracker.useProgram(prepareCompactProgram);
-            tracker.bindSsboBase(0, drawIndirectBuffer.id());
-            tracker.bindSsboBase(1, indirectCountBuffer.id());
+            bindSsboRange2(drawIndirectBuffer.id(), indirectCountBuffer.id());
             GL41C.glProgramUniform4ui(prepareCompactProgram, 0, passIdx, compactedPrimCapacity, activeWidth, activeHeight);
             GL41C.glProgramUniform4ui(
                 prepareCompactProgram,
@@ -2002,12 +2078,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int compactHandle = profiler.beginPass(compactSubName);
         try {
             tracker.useProgram(compactPrimsProgram);
-            tracker.bindSsboBase(0, clusterMetaBuffer.id());
-            tracker.bindSsboBase(1, visibleClusterBuffer.id());
-            tracker.bindSsboBase(2, workQueueBuffer.id());
-            tracker.bindSsboBase(3, compactedPrimBuffer.id());
-            tracker.bindSsboBase(4, drawIndirectBuffer.id());
-            tracker.bindSsboBase(5, indirectCountBuffer.id());
+            bindSsboRange6(
+                clusterMetaBuffer.id(),
+                visibleClusterBuffer.id(),
+                workQueueBuffer.id(),
+                compactedPrimBuffer.id(),
+                drawIndirectBuffer.id(),
+                indirectCountBuffer.id()
+            );
             GL41C.glProgramUniform1ui(compactPrimsProgram, 0, passIdx == 0 ? 0 : 24);
 
             validateIndirectDispatch(drawIndirectBuffer, CMD_OFFSET_COMPACT_DISPATCH);
@@ -2064,6 +2142,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
                 int srcTexId = srcViewMip < 0 ? depthTex : hiZViews[srcViewMip];
                 tracker.bindTextureUnit(0, srcTexId);
+                tracker.bindSampler(0, nearestMipmapNearestClampSampler.id());
                 for (int m = 0; m < 6; m++) {
                     if (m < numOut) {
                         int targetMip = dstBaseMip + m;
@@ -2105,16 +2184,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int maxTilesPerList = tilesX * tilesY;
 
         tracker.useProgram(tileClassifyProgram);
-        tracker.bindTextureUnit(0, vbufTex);
-        tracker.bindTextureUnit(1, depthTex);
+        texBindScratch[0] = vbufTex;
+        texBindScratch[1] = depthTex;
+        int nearestSamplerId = nearestClampSampler.id();
+        samplerBindScratch[0] = nearestSamplerId;
+        samplerBindScratch[1] = nearestSamplerId;
+        tracker.bindTextureUnits(0, texBindScratch, 2);
+        tracker.bindSamplers(0, samplerBindScratch, 2);
         tracker.bindImageTexture(2, hdrTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
-        tracker.bindSsboBase(0, visibleClusterBuffer.id());
-        tracker.bindSsboBase(1, clusterMetaBuffer.id());
-        tracker.bindSsboBase(2, axisQuadBuffer.id());
-        tracker.bindSsboBase(3, subVoxelQuadBuffer.id());
-        tracker.bindSsboBase(4, materialTableBuffer.id());
-        tracker.bindSsboBase(5, tileListBuffer.id());
-        tracker.bindSsboBase(6, tileDispatchIndirectBuffer.id());
+        bindSsboRange7(
+            visibleClusterBuffer.id(),
+            clusterMetaBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            materialTableBuffer.id(),
+            tileListBuffer.id(),
+            tileDispatchIndirectBuffer.id()
+        );
         GL41C.glProgramUniform1ui(tileClassifyProgram, 0, maxTilesPerList);
 
         GL43C.glDispatchCompute(tilesX, tilesY, 1);
@@ -2128,19 +2214,28 @@ public final class MvpRenderPipeline implements AutoCloseable {
         float biomeGridParam = biomeColorMap.isEnabled() ? (float) biomeColorMap.gridBlocksXZ() : 0.0f;
 
         tracker.bindTextureUnit(0, activeBlockAtlasTexId);
-        tracker.bindTextureUnit(1, vbufTex);
-        tracker.bindTextureUnit(2, depthTex);
+        tracker.bindSampler(0, 0);
+        texBindScratch[0] = vbufTex;
+        texBindScratch[1] = depthTex;
+        int nearestSamplerId = nearestClampSampler.id();
+        samplerBindScratch[0] = nearestSamplerId;
+        samplerBindScratch[1] = nearestSamplerId;
+        tracker.bindTextureUnits(1, texBindScratch, 2);
+        tracker.bindSamplers(1, samplerBindScratch, 2);
         tracker.bindImageTexture(3, hdrTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
         tracker.bindTextureUnit(4, biomeColorMap.textureId());
+        tracker.bindSampler(4, linearRepeatSampler.id());
         tracker.bindTextureUnit(10, sectionGridTex.id());
+        tracker.bindSampler(10, nearestSamplerId);
 
-        tracker.bindSsboBase(0, sectionTableBuffer.id());
-        tracker.bindSsboBase(1, visibleClusterBuffer.id());
-        tracker.bindSsboBase(2, clusterMetaBuffer.id());
-        tracker.bindSsboBase(3, axisQuadBuffer.id());
-        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
-        tracker.bindSsboBase(5, materialTableBuffer.id());
-        tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
+        bindSsboRange6(
+            sectionTableBuffer.id(),
+            visibleClusterBuffer.id(),
+            clusterMetaBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            materialTableBuffer.id()
+        );
 
         int gridMaskX = sectionTable.maskX();
         int gridMaskY = sectionTable.maskY();
@@ -2151,7 +2246,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
             try {
                 int prog = resolveDirectSingleBucketPrograms[activeDirectSingleBucket];
                 tracker.useProgram(prog);
+                tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
                 tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(activeDirectSingleBucket));
+                tracker.bindSampler(5, nearestMipmapLinearClampSampler.id());
                 GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                 GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
 
@@ -2169,12 +2266,13 @@ public final class MvpRenderPipeline implements AutoCloseable {
             int tilesY = Math.max(1, (activeHeight + 7) >>> 3);
             int maxTilesPerList = tilesX * tilesY;
 
-            tracker.bindSsboBase(6, tileListBuffer.id());
+            bindSsboRangeAt2(6, tileListBuffer.id(), sparseLightPoolBuffer.id());
             GL15C.glBindBuffer(GL43C.GL_DISPATCH_INDIRECT_BUFFER, tileDispatchIndirectBuffer.id());
             try {
                 // Pass 6a: single-bucket tile dispatches (7 tex/img units <= 16, zero switch)
                 int res6aHandle = profiler.beginPass(SUB_RES_6A);
                 try {
+                    int bucketSamplerId = nearestMipmapLinearClampSampler.id();
                     for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                         if (!textureArrayManager.isBucketActive(b)) {
                             continue;
@@ -2182,6 +2280,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                         int prog = resolveSingleBucketPrograms[b];
                         tracker.useProgram(prog);
                         tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(b));
+                        tracker.bindSampler(5, bucketSamplerId);
                         GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                         GL41C.glProgramUniform1ui(prog, 1, b * maxTilesPerList);
                         GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
@@ -2197,9 +2296,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 int res6bHandle = profiler.beginPass(SUB_RES_6B);
                 try {
                     tracker.useProgram(resolveTileMultiBucketProgram);
-                    for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-                        tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
+                    int bucketCount = TextureArrayBucketManager.BUCKET_COUNT;
+                    int bucketSamplerId = nearestMipmapLinearClampSampler.id();
+                    for (int b = 0; b < bucketCount; b++) {
+                        texBindScratch[b] = textureArrayManager.bucketTextureId(b);
+                        samplerBindScratch[b] = bucketSamplerId;
                     }
+                    tracker.bindTextureUnits(5, texBindScratch, bucketCount);
+                    tracker.bindSamplers(5, samplerBindScratch, bucketCount);
                     GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
                     GL41C.glProgramUniform1ui(resolveTileMultiBucketProgram, 1, 5 * maxTilesPerList);
                     GL41C.glProgramUniform4i(resolveTileMultiBucketProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
@@ -2217,9 +2321,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int res6bHandle = profiler.beginPass(SUB_RES_6B);
         try {
             tracker.useProgram(resolveMvpProgram);
-            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-                tracker.bindTextureUnit(5 + b, textureArrayManager.bucketTextureId(b));
+            tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
+            int bucketCount = TextureArrayBucketManager.BUCKET_COUNT;
+            int bucketSamplerId = nearestMipmapLinearClampSampler.id();
+            for (int b = 0; b < bucketCount; b++) {
+                texBindScratch[b] = textureArrayManager.bucketTextureId(b);
+                samplerBindScratch[b] = bucketSamplerId;
             }
+            tracker.bindTextureUnits(5, texBindScratch, bucketCount);
+            tracker.bindSamplers(5, samplerBindScratch, bucketCount);
             GL41C.glProgramUniform4f(resolveMvpProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
             GL41C.glProgramUniform4i(resolveMvpProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
 
@@ -2266,10 +2376,46 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         tracker.bindVertexArray(emptyVao.id());
         tracker.useProgram(compositeProgram);
-        tracker.bindTextureUnit(0, hdrTex);
-        tracker.bindTextureUnit(1, depthTex);
+        texBindScratch[0] = hdrTex;
+        texBindScratch[1] = depthTex;
+        int nearestSamplerId = nearestClampSampler.id();
+        samplerBindScratch[0] = nearestSamplerId;
+        samplerBindScratch[1] = nearestSamplerId;
+        tracker.bindTextureUnits(0, texBindScratch, 2);
+        tracker.bindSamplers(0, samplerBindScratch, 2);
 
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+    }
+
+    private void bindSsboRange2(int b0, int b1) {
+        bindSsboRangeAt2(0, b0, b1);
+    }
+
+    private void bindSsboRangeAt2(int first, int b0, int b1) {
+        ssboBindScratch[0] = b0;
+        ssboBindScratch[1] = b1;
+        tracker.bindSsboBases(first, ssboBindScratch, 2);
+    }
+
+    private void bindSsboRange6(int b0, int b1, int b2, int b3, int b4, int b5) {
+        ssboBindScratch[0] = b0;
+        ssboBindScratch[1] = b1;
+        ssboBindScratch[2] = b2;
+        ssboBindScratch[3] = b3;
+        ssboBindScratch[4] = b4;
+        ssboBindScratch[5] = b5;
+        tracker.bindSsboBases(0, ssboBindScratch, 6);
+    }
+
+    private void bindSsboRange7(int b0, int b1, int b2, int b3, int b4, int b5, int b6) {
+        ssboBindScratch[0] = b0;
+        ssboBindScratch[1] = b1;
+        ssboBindScratch[2] = b2;
+        ssboBindScratch[3] = b3;
+        ssboBindScratch[4] = b4;
+        ssboBindScratch[5] = b5;
+        ssboBindScratch[6] = b6;
+        tracker.bindSsboBases(0, ssboBindScratch, 7);
     }
 
     private void allocateClusters(
@@ -2642,6 +2788,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tileListBuffer.close();
         tileListBuffer = new GlBuffer();
         tileListBuffer.allocateImmutable((long) newCap * 4L, 0);
+        tileListBuffer.setLabel("tileListBuffer");
         tileListCapacityUints = newCap;
         tracker.invalidateAll();
     }
@@ -2657,6 +2804,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         boolean ok = false;
         try {
             newBuf.allocateImmutable(newBytes, 0);
+            newBuf.setLabel(bufferName);
             newBuf.copyFrom(oldBuf, 0L, 0L, oldBytes);
             GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
             ok = true;
@@ -2971,16 +3119,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
         this.hiZWidth = Math.max(1, width >>> 1);
         this.hiZHeight = Math.max(1, height >>> 1);
         this.hiZMipLevels = 1 + (31 - Integer.numberOfLeadingZeros(Math.max(this.hiZWidth, this.hiZHeight)));
-        this.prevHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels);
-        this.currHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels);
-        this.prevHiZLevelViews = createSingleLevelViews(this.prevHiZTex.id(), hiZMipLevels);
-        this.currHiZLevelViews = createSingleLevelViews(this.currHiZTex.id(), hiZMipLevels);
+        this.prevHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels, "prevHiZTex");
+        this.currHiZTex = createHiZTexture(this.hiZWidth, this.hiZHeight, hiZMipLevels, "currHiZTex");
+        this.prevHiZLevelViews = createSingleLevelViews(this.prevHiZTex.id(), hiZMipLevels, "prevHiZTex_mip");
+        this.currHiZLevelViews = createSingleLevelViews(this.currHiZTex.id(), hiZMipLevels, "currHiZTex_mip");
         this.hasPrevHiZ = false;
         this.staticFrameStreak = 0;
         this.hasPrevCameraSnapshot = false;
     }
 
-    private static int[] createSingleLevelViews(int parentTexId, int levels) {
+    private static int[] createSingleLevelViews(int parentTexId, int levels, String labelPrefix) {
         int[] views = new int[levels];
         for (int lvl = 0; lvl < levels; lvl++) {
             int viewId = GL11C.glGenTextures();
@@ -2989,6 +3137,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             GL45C.glTextureParameteri(viewId, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_NEAREST);
             GL45C.glTextureParameteri(viewId, GL12C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
             GL45C.glTextureParameteri(viewId, GL12C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
+            GlDebugLabels.labelTexture(viewId, labelPrefix + lvl);
             views[lvl] = viewId;
         }
         return views;
@@ -3041,11 +3190,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return staticFrameStreak;
     }
 
-    private GlTexture2D createHiZTexture(int width, int height, int levels) {
+    private GlTexture2D createHiZTexture(int width, int height, int levels, String label) {
         GlTexture2D tex = new GlTexture2D();
         tex.allocateImmutable(levels, GL30C.GL_R32F, width, height);
         tex.setFilter(GL11C.GL_NEAREST_MIPMAP_NEAREST, GL11C.GL_NEAREST);
         tex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        tex.setLabel(label);
         clearFloatScratch.position(0).limit(1);
         for (int m = 0; m < levels; m++) {
             GL45C.glClearTexImage(tex.id(), m, GL11C.GL_RED, GL11C.GL_FLOAT, clearFloatScratch);
@@ -3706,6 +3856,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             resourcePool.close();
             profiler.close();
+            nearestClampSampler.close();
+            linearRepeatSampler.close();
+            nearestMipmapNearestClampSampler.close();
+            nearestMipmapLinearClampSampler.close();
             emptyVao.close();
             stagingRing.close();
             for (int i = retiredStagingRings.size() - 1; i >= 0; i--) {

@@ -25,6 +25,9 @@ public final class TransientResourcePool implements AutoCloseable {
 
         void destroyTexture2D(int textureHandle);
 
+        default void invalidateTexture2D(int textureHandle, int levels) {
+        }
+
         int createFramebuffer();
 
         void configureFramebuffer(
@@ -59,6 +62,16 @@ public final class TransientResourcePool implements AutoCloseable {
             GlTexture2D tex = texturesById.remove(textureHandle);
             if (tex != null) {
                 tex.close();
+            }
+        }
+
+        @Override
+        public void invalidateTexture2D(int textureHandle, int levels) {
+            GlTexture2D tex = texturesById.get(textureHandle);
+            if (tex != null) {
+                for (int level = 0; level < levels; level++) {
+                    tex.invalidateImage(level);
+                }
             }
         }
 
@@ -249,6 +262,8 @@ public final class TransientResourcePool implements AutoCloseable {
     private int activeTextures;
     private int activeFramebuffers;
     private int reuseHits;
+    private boolean invalidateOnRelease = true;
+    private long invalidatedTextureCount;
     private boolean closed;
 
     public TransientResourcePool() {
@@ -333,6 +348,10 @@ public final class TransientResourcePool implements AutoCloseable {
         PooledTextureEntry entry = slot.activeTexture;
         if (entry == null) {
             throw new IllegalStateException("Texture slot '" + slot.spec.name() + "' is not active");
+        }
+        if (invalidateOnRelease) {
+            backend.invalidateTexture2D(entry.handle, slot.textureBucket.levels);
+            invalidatedTextureCount++;
         }
         slot.activeTexture = null;
         entry.inUse = false;
@@ -455,6 +474,18 @@ public final class TransientResourcePool implements AutoCloseable {
 
     public int reuseHitCount() {
         return reuseHits;
+    }
+
+    public void setInvalidateOnRelease(boolean invalidateOnRelease) {
+        this.invalidateOnRelease = invalidateOnRelease;
+    }
+
+    public boolean isInvalidateOnRelease() {
+        return invalidateOnRelease;
+    }
+
+    public long invalidatedTextureCount() {
+        return invalidatedTextureCount;
     }
 
     private void ensureOpen() {

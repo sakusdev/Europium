@@ -3,6 +3,7 @@ package com.irisoptimize.bridge;
 import com.irisoptimize.bridge.compat.DistantHorizonsCompat;
 import com.irisoptimize.bridge.glfw.GlfwContextNegotiator;
 import com.irisoptimize.coregl.GlCapabilityLimits;
+import com.irisoptimize.coregl.GlOptionalCapabilities;
 import com.irisoptimize.coregl.RendererFallbackState;
 import com.irisoptimize.coregl.debug.GlDebugMessenger;
 import org.lwjgl.opengl.GL11C;
@@ -44,6 +45,8 @@ public final class IrisOptimizeBootstrap {
     public static final String BC7_ALL_RES_ENV = "IRISOPTIMIZE_BC7_ALL_RES";
     public static final String SUPPRESS_SODIUM_OPAQUE_UPLOAD_PROPERTY = "irisoptimize.suppressSodiumOpaqueUpload";
     public static final String SUPPRESS_SODIUM_OPAQUE_UPLOAD_ENV = "IRISOPTIMIZE_SUPPRESS_SODIUM_OPAQUE_UPLOAD";
+    public static final String SHADER_CACHE_PROPERTY = "irisoptimize.shaderCache";
+    public static final String SHADER_CACHE_ENV = "IRISOPTIMIZE_SHADER_CACHE";
 
     private static final Logger LOGGER = LoggerFactory.getLogger(IrisOptimizeConstants.MOD_NAME);
 
@@ -211,6 +214,25 @@ public final class IrisOptimizeBootstrap {
     }
 
     public static boolean isSuppressSodiumOpaqueUploadEnabled(String propertyValue, String envValue) {
+        return isDefaultTrueFlagConfigured(propertyValue, envValue);
+    }
+
+    /**
+     * Returns {@code true} when disk-backed {@code glGetProgramBinary} shader caching is enabled
+     * (defaults to {@code true}; disable via {@code -Dirisoptimize.shaderCache=false}).
+     */
+    public static boolean isShaderCacheEnabled() {
+        return isShaderCacheEnabled(
+            System.getProperty(SHADER_CACHE_PROPERTY),
+            System.getenv(SHADER_CACHE_ENV)
+        );
+    }
+
+    public static boolean isShaderCacheEnabled(String propertyValue, String envValue) {
+        return isDefaultTrueFlagConfigured(propertyValue, envValue);
+    }
+
+    private static boolean isDefaultTrueFlagConfigured(String propertyValue, String envValue) {
         if (propertyValue != null && !propertyValue.isBlank()) {
             return Boolean.parseBoolean(propertyValue.trim());
         }
@@ -248,7 +270,12 @@ public final class IrisOptimizeBootstrap {
      * while preserving any previously locked {@code FALLBACK_SODIUM} state.
      */
     public static RendererFallbackState evaluateCurrentGlContext() {
-        return evaluateGlLimits(GlCapabilityLimits::queryFromCurrentContext);
+        RendererFallbackState state = evaluateGlLimits(GlCapabilityLimits::queryFromCurrentContext);
+        if (state == RendererFallbackState.ACTIVE_GL46) {
+            GlOptionalCapabilities optCaps = GlOptionalCapabilities.queryFromCurrentContext();
+            LOGGER.info("{} Modern GL 4.6 capabilities: {}", IrisOptimizeConstants.MOD_NAME, optCaps.summary());
+        }
+        return state;
     }
 
     public static RendererFallbackState evaluateGlLimits(Supplier<GlCapabilityLimits> limitsSupplier) {
