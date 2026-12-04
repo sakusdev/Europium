@@ -37,6 +37,8 @@ public abstract class DefaultChunkRendererMixin {
         }
         if (pass == DefaultTerrainRenderPasses.SOLID || pass == DefaultTerrainRenderPasses.CUTOUT) {
             ci.cancel();
+        } else if (pass == DefaultTerrainRenderPasses.TRANSLUCENT && RendererFallbackHooks.shouldCancelSodiumTranslucent()) {
+            ci.cancel();
         }
     }
 }

@@ -1,11 +1,13 @@
 package com.irisoptimize.bridge.meshing;
 
 import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
+import com.irisoptimize.bridge.render.RendererFallbackHooks;
 import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.TranslucentQuadLayout;
 import com.irisoptimize.coregl.layout.VoxelSectionMaskLayout;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
@@ -79,6 +81,16 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private long subCutoutBuf;
     private int subCutoutCap;
     private int subCutoutCount;
+
+    private long translucentWaterBuf;
+    private int translucentWaterCap;
+    private int translucentWaterCount;
+    private long translucentOitBuf;
+    private int translucentOitCap;
+    private int translucentOitCount;
+    private long translucentAdditiveBuf;
+    private int translucentAdditiveCap;
+    private int translucentAdditiveCount;
 
     private long clusterScratchBuf;
     private int clusterScratchCap;
@@ -315,7 +327,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             return;
         }
         boolean cutout = resolvedPass == DefaultTerrainRenderPasses.CUTOUT;
-        if (!cutout && resolvedPass != DefaultTerrainRenderPasses.SOLID) {
+        boolean translucent = resolvedPass == DefaultTerrainRenderPasses.TRANSLUCENT;
+        if (!cutout && resolvedPass != DefaultTerrainRenderPasses.SOLID
+            && !(translucent && RendererFallbackHooks.shouldCaptureTranslucent())) {
             return;
         }
 
@@ -359,6 +373,12 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
         boolean emissive = state != null && state.getLightEmission() > 0;
         boolean leaf = state != null && state.getBlock() instanceof LeavesBlock;
+        if (translucent) {
+            TranslucentCaptureHelper.captureTranslucent(
+                this, vertices, state, materialId, nu0, nv0, nu1, nv1, nu2, nv2, emissive
+            );
+            return;
+        }
         SectionQuadClassifier.classifyAndEmit(
             vtx0.x, vtx0.y, vtx0.z, nu0, nv0,
             vtx1.x, vtx1.y, vtx1.z, nu1, nv1,
@@ -595,6 +615,12 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
         long maskPairPtr = this.capturedVoxelMaskPairPtr;
         this.capturedVoxelMaskPairPtr = 0L;
+        long trWaterPtr = translucentWaterCount > 0 ? copyExact(translucentWaterBuf, (long) translucentWaterCount * TranslucentQuadLayout.SIZE_BYTES) : 0L;
+        int trWaterCnt = trWaterPtr != 0L ? translucentWaterCount : 0;
+        long trOitPtr = translucentOitCount > 0 ? copyExact(translucentOitBuf, (long) translucentOitCount * TranslucentQuadLayout.SIZE_BYTES) : 0L;
+        int trOitCnt = trOitPtr != 0L ? translucentOitCount : 0;
+        long trAddPtr = translucentAdditiveCount > 0 ? copyExact(translucentAdditiveBuf, (long) translucentAdditiveCount * TranslucentQuadLayout.SIZE_BYTES) : 0L;
+        int trAddCnt = trAddPtr != 0L ? translucentAdditiveCount : 0;
 
         resetCursors();
 
@@ -616,7 +642,50 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         if (maskPairPtr != 0L) {
             payload.attachVoxelMaskPairPtr(maskPairPtr);
         }
+        if (trWaterCnt > 0 || trOitCnt > 0 || trAddCnt > 0) {
+            payload.attachTranslucentBuckets(trWaterPtr, trWaterCnt, trOitPtr, trOitCnt, trAddPtr, trAddCnt);
+        }
         return payload;
+    }
+
+    void appendTranslucentQuad(
+        int bucket,
+        float p0x, float p0y, float p0z,
+        float e1x, float e1y, float e1z,
+        float e2x, float e2y, float e2z,
+        int materialId,
+        float h00, float h10, float h01, float h11,
+        float flowX, float flowY,
+        float u0, float v0, float du, float dv,
+        int flags
+    ) {
+        long addr;
+        if (bucket == 0) {
+            int idx = translucentWaterCount++;
+            if (translucentWaterCount > translucentWaterCap) {
+                translucentWaterCap = Math.max(translucentWaterCount, Math.max(64, translucentWaterCap * 2));
+                translucentWaterBuf = MemoryUtil.nmemRealloc(translucentWaterBuf, (long) translucentWaterCap * TranslucentQuadLayout.SIZE_BYTES);
+            }
+            addr = translucentWaterBuf + (long) idx * TranslucentQuadLayout.SIZE_BYTES;
+        } else if (bucket == 2) {
+            int idx = translucentAdditiveCount++;
+            if (translucentAdditiveCount > translucentAdditiveCap) {
+                translucentAdditiveCap = Math.max(translucentAdditiveCount, Math.max(64, translucentAdditiveCap * 2));
+                translucentAdditiveBuf = MemoryUtil.nmemRealloc(translucentAdditiveBuf, (long) translucentAdditiveCap * TranslucentQuadLayout.SIZE_BYTES);
+            }
+            addr = translucentAdditiveBuf + (long) idx * TranslucentQuadLayout.SIZE_BYTES;
+        } else {
+            int idx = translucentOitCount++;
+            if (translucentOitCount > translucentOitCap) {
+                translucentOitCap = Math.max(translucentOitCount, Math.max(64, translucentOitCap * 2));
+                translucentOitBuf = MemoryUtil.nmemRealloc(translucentOitBuf, (long) translucentOitCap * TranslucentQuadLayout.SIZE_BYTES);
+            }
+            addr = translucentOitBuf + (long) idx * TranslucentQuadLayout.SIZE_BYTES;
+        }
+        TranslucentQuadLayout.write(
+            addr, p0x, p0y, p0z, e1x, e1y, e1z, e2x, e2y, e2z,
+            materialId, h00, h10, h01, h11, flowX, flowY, u0, v0, du, dv, 0, flags
+        );
     }
 
     /**
@@ -844,6 +913,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         axisLeafCutoutCount = 0;
         subOpaqueCount = 0;
         subCutoutCount = 0;
+        translucentWaterCount = 0;
+        translucentOitCount = 0;
+        translucentAdditiveCount = 0;
         clusterScratchCount = 0;
         sectionSkySum = 0;
         sectionBlockSum = 0;
@@ -1060,6 +1132,21 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             MemoryUtil.nmemFree(clusterScratchBuf);
             clusterScratchBuf = 0L;
         }
+        if (translucentWaterBuf != 0L) {
+            MemoryUtil.nmemFree(translucentWaterBuf);
+            translucentWaterBuf = 0L;
+        }
+        if (translucentOitBuf != 0L) {
+            MemoryUtil.nmemFree(translucentOitBuf);
+            translucentOitBuf = 0L;
+        }
+        if (translucentAdditiveBuf != 0L) {
+            MemoryUtil.nmemFree(translucentAdditiveBuf);
+            translucentAdditiveBuf = 0L;
+        }
+        translucentWaterCap = 0;
+        translucentOitCap = 0;
+        translucentAdditiveCap = 0;
         axisOpaqueCap = 0;
         axisCutoutCap = 0;
         axisLeafCutoutCap = 0;

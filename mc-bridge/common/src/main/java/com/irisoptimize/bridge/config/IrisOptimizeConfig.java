@@ -28,6 +28,9 @@ public final class IrisOptimizeConfig {
     public static final String KEY_SPIKE_LOG = "spikeLog";
     public static final String KEY_HYBRID_SHADOWS = "hybridShadows";
     public static final String KEY_CLUSTERED_LIGHTS = "clusteredLights";
+    public static final String KEY_TRANSLUCENT_PASS = "translucentPass";
+    public static final String KEY_LAYER2_ENTITIES = "layer2Entities";
+    public static final String KEY_GPU_PARTICLES = "gpuParticles";
 
     private final Path configFile;
     private volatile String shaderPack = "default";
@@ -39,6 +42,9 @@ public final class IrisOptimizeConfig {
     private volatile boolean spikeLog = false;
     private volatile boolean hybridShadows = false;
     private volatile boolean clusteredLights = false;
+    private volatile boolean translucentPass = false;
+    private volatile boolean layer2Entities = false;
+    private volatile boolean gpuParticles = false;
 
     public IrisOptimizeConfig(Path configFile) {
         this.configFile = configFile;
@@ -90,6 +96,9 @@ public final class IrisOptimizeConfig {
         this.spikeLog = parseBoolean(props.getProperty(KEY_SPIKE_LOG), this.spikeLog);
         this.hybridShadows = parseBoolean(props.getProperty(KEY_HYBRID_SHADOWS), this.hybridShadows);
         this.clusteredLights = parseBoolean(props.getProperty(KEY_CLUSTERED_LIGHTS), this.clusteredLights);
+        this.translucentPass = parseBoolean(props.getProperty(KEY_TRANSLUCENT_PASS), this.translucentPass);
+        this.layer2Entities = parseBoolean(props.getProperty(KEY_LAYER2_ENTITIES), this.layer2Entities);
+        this.gpuParticles = parseBoolean(props.getProperty(KEY_GPU_PARTICLES), this.gpuParticles);
     }
 
     public void applyExplicitOverrides(
@@ -202,6 +211,9 @@ public final class IrisOptimizeConfig {
         props.setProperty(KEY_SPIKE_LOG, Boolean.toString(spikeLog));
         props.setProperty(KEY_HYBRID_SHADOWS, Boolean.toString(hybridShadows));
         props.setProperty(KEY_CLUSTERED_LIGHTS, Boolean.toString(clusteredLights));
+        props.setProperty(KEY_TRANSLUCENT_PASS, Boolean.toString(translucentPass));
+        props.setProperty(KEY_LAYER2_ENTITIES, Boolean.toString(layer2Entities));
+        props.setProperty(KEY_GPU_PARTICLES, Boolean.toString(gpuParticles));
         try {
             Path parent = configFile.getParent();
             if (parent != null) {
@@ -304,6 +316,30 @@ public final class IrisOptimizeConfig {
 
     public void setClusteredLights(boolean clusteredLights) {
         this.clusteredLights = clusteredLights;
+    }
+
+    public boolean isTranslucentPass() {
+        return translucentPass;
+    }
+
+    public void setTranslucentPass(boolean translucentPass) {
+        this.translucentPass = translucentPass;
+    }
+
+    public boolean isLayer2Entities() {
+        return layer2Entities;
+    }
+
+    public void setLayer2Entities(boolean layer2Entities) {
+        this.layer2Entities = layer2Entities;
+    }
+
+    public boolean isGpuParticles() {
+        return gpuParticles;
+    }
+
+    public void setGpuParticles(boolean gpuParticles) {
+        this.gpuParticles = gpuParticles;
     }
 
     public static String normalizePackId(String packSpec) {

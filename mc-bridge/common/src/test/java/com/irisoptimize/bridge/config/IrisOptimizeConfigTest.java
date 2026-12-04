@@ -24,6 +24,9 @@ class IrisOptimizeConfigTest {
         assertFalse(initial.isSpikeLog());
         assertFalse(initial.isHybridShadows());
         assertFalse(initial.isClusteredLights());
+        assertFalse(initial.isTranslucentPass());
+        assertFalse(initial.isLayer2Entities());
+        assertFalse(initial.isGpuParticles());
 
         initial.setShaderPack("makeup-ultra-fast");
         initial.setFusedResolve(false);
@@ -34,6 +37,9 @@ class IrisOptimizeConfigTest {
         initial.setSpikeLog(true);
         initial.setHybridShadows(true);
         initial.setClusteredLights(true);
+        initial.setTranslucentPass(true);
+        initial.setLayer2Entities(true);
+        initial.setGpuParticles(true);
         initial.save();
 
         assertTrue(Files.isRegularFile(cfgPath));
@@ -47,6 +53,9 @@ class IrisOptimizeConfigTest {
         assertTrue(reloaded.isSpikeLog());
         assertTrue(reloaded.isHybridShadows());
         assertTrue(reloaded.isClusteredLights());
+        assertTrue(reloaded.isTranslucentPass());
+        assertTrue(reloaded.isLayer2Entities());
+        assertTrue(reloaded.isGpuParticles());
     }
 
     @Test

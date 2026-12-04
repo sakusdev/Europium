@@ -17,6 +17,7 @@ import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
 import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
 import com.irisoptimize.pipeline.shaderpack.ShaderPackManifest;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
+import com.irisoptimize.pipeline.translucent.TranslucentPassManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
@@ -469,6 +470,7 @@ public final class IrisOptimizeWorldRenderer {
             int existingId = active.sectionTable().getSectionId(secX, secY, secZ);
             if (existingId != SectionTableManager.UNLOADED_SECTION_ID) {
                 active.removeSectionGeometry(existingId);
+                active.translucentManager().removeSection(existingId);
                 if (payload != null) {
                     applyPayloadLight(active, existingId, payload);
                     if (payload.solidMaskPtr() != 0L && payload.approxMaskPtr() != 0L) {
@@ -505,6 +507,7 @@ public final class IrisOptimizeWorldRenderer {
         preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
 
         active.removeSectionGeometry(sectionId);
+        active.translucentManager().removeSection(sectionId);
         payload.patchSectionId(sectionId);
         queueBiomeDirtyColumn(secX, secY, secZ);
         profileRawAxisQuadsSum += payload.rawAxisQuadCount();
@@ -585,6 +588,21 @@ public final class IrisOptimizeWorldRenderer {
             payload.subVoxelCutoutPtr(),
             payload.subVoxelCutoutCount()
         );
+        if (payload.translucentWaterCount() > 0) {
+            active.translucentManager().addSectionQuads(
+                sectionId, TranslucentPassManager.BUCKET_WATER_SSR, payload.translucentWaterPtr(), payload.translucentWaterCount()
+            );
+        }
+        if (payload.translucentOitCount() > 0) {
+            active.translucentManager().addSectionQuads(
+                sectionId, TranslucentPassManager.BUCKET_OIT_TRANSLUCENT, payload.translucentOitPtr(), payload.translucentOitCount()
+            );
+        }
+        if (payload.translucentAdditiveCount() > 0) {
+            active.translucentManager().addSectionQuads(
+                sectionId, TranslucentPassManager.BUCKET_ADDITIVE_SPECIAL, payload.translucentAdditivePtr(), payload.translucentAdditiveCount()
+            );
+        }
     }
 
     private static void applyPayloadLight(MvpRenderPipeline active, int sectionId, SectionMeshPayload payload) {
@@ -1114,6 +1132,10 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setHybridShadowsEnabled(cfg.isHybridShadows());
             this.pipeline.setClusteredLightsEnabled(cfg.isClusteredLights());
             this.pipeline.setMotionVrsEnabled(cfg.isHybridShadows() || cfg.isClusteredLights());
+            IrisOptimizeBootstrap.setTranslucentPassEnabled(cfg.isTranslucentPass());
+            this.pipeline.setTranslucentPassEnabled(cfg.isTranslucentPass());
+            this.pipeline.setLayer2Enabled(cfg.isLayer2Entities());
+            this.pipeline.setGpuParticlesEnabled(cfg.isGpuParticles());
             this.pipeline.setTextureArraysEnabled(IrisOptimizeBootstrap.isTextureArraysEnabled());
             this.pipeline.setBc7AllRes(IrisOptimizeBootstrap.isBc7AllResEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
@@ -1354,6 +1376,37 @@ public final class IrisOptimizeWorldRenderer {
         if (active != null) {
             active.setClusteredLightsEnabled(enabled);
             active.setMotionVrsEnabled(enabled || cfg.isHybridShadows());
+        }
+    }
+
+    public void setTranslucentPassEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setTranslucentPass(enabled);
+        cfg.save();
+        IrisOptimizeBootstrap.setTranslucentPassEnabled(enabled);
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setTranslucentPassEnabled(enabled);
+        }
+    }
+
+    public void setLayer2EntitiesEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setLayer2Entities(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setLayer2Enabled(enabled);
+        }
+    }
+
+    public void setGpuParticlesEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setGpuParticles(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setGpuParticlesEnabled(enabled);
         }
     }
 

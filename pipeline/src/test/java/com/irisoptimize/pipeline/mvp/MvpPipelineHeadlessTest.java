@@ -11,6 +11,7 @@ import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.TranslucentQuadLayout;
 import com.irisoptimize.coregl.layout.VoxelSectionMaskLayout;
 import com.irisoptimize.coregl.math.ReversedZMath;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
@@ -19,13 +20,16 @@ import com.irisoptimize.coregl.shader.ProgramBinaryCache;
 import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.cull.GpuCompactionReference;
+import com.irisoptimize.pipeline.layer2.Layer2InstanceManager;
 import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
+import com.irisoptimize.pipeline.particles.GpuParticleSystem;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
 import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
+import com.irisoptimize.pipeline.translucent.TranslucentPassManager;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -6052,6 +6056,250 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(clearColorBuf);
                         MemoryUtil.memFree(clearDepthBuf);
                         MemoryUtil.memFree(shadowAoReadback);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void phase4WaterSsrAndWeightedBlendedOitRenderCleanlyWithZeroGlErrors() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase4-translucent-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setTranslucentPassEnabled(true);
+
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int matGlass = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:semi_glass", 0.5f, 0.5f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long tPtr = MemoryUtil.nmemAlloc(TranslucentQuadLayout.SIZE_BYTES * 2L);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+
+                        // Water quad in front at z=8 + OIT semi-transparent white quad at z=9
+                        TranslucentQuadLayout.write(
+                            tPtr,
+                            4f, 5f, 8f, 8f, 0f, 0f, 0f, 6f, 0f,
+                            matGlass, 1f, 1f, 1f, 1f, 0f, 0f,
+                            0f, 0f, 1f, 1f, secId,
+                            TranslucentQuadLayout.FLAG_IS_FLUID | TranslucentQuadLayout.FLAG_IS_WATER
+                        );
+                        TranslucentQuadLayout.write(
+                            tPtr + TranslucentQuadLayout.SIZE_BYTES,
+                            4f, 5f, 9f, 8f, 0f, 0f, 0f, 6f, 0f,
+                            matGlass, 1f, 1f, 1f, 1f, 0f, 0f,
+                            0f, 0f, 1f, 1f, secId,
+                            TranslucentQuadLayout.FLAG_DOUBLE_SIDED
+                        );
+                        pipeline.translucentManager().addSectionQuads(
+                            secId, TranslucentPassManager.BUCKET_WATER_SSR, tPtr, 1
+                        );
+                        pipeline.translucentManager().addSectionQuads(
+                            secId, TranslucentPassManager.BUCKET_OIT_TRANSLUCENT, tPtr + TranslucentQuadLayout.SIZE_BYTES, 1
+                        );
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                        MemoryUtil.nmemFree(tPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] blended = unpackRgb(colorReadback, cx);
+                        assertTrue(blended[0] > 40 && blended[2] > 20,
+                            "Expected blended translucent water/OIT + red backdrop, got " + java.util.Arrays.toString(blended));
+                        assertSkyPixel(colorReadback, depthReadback, 2, 2);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void phase4Layer2MeshletCullGpuParticlesMsdfTextAndDirtyGuiRunCleanly() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase4-layer2-particles-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D guiCacheTex = new GlTexture2D();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    ByteBuffer guiPx = makeSolidRgba(WIDTH, HEIGHT, 0, 0, 255, 128);
+                    try {
+                        guiCacheTex.allocateImmutable(1, GL30C.GL_RGBA8, WIDTH, HEIGHT);
+                        guiCacheTex.uploadSubImage(0, 0, 0, WIDTH, HEIGHT, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, guiPx);
+                    } finally {
+                        MemoryUtil.memFree(guiPx);
+                    }
+
+                    pipeline.setLayer2Enabled(true);
+                    pipeline.setGpuParticlesEnabled(true);
+                    pipeline.setMsdfTextEnabled(true);
+                    pipeline.setDirtyGuiEnabled(true);
+
+                    int matGreen = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_green", 0.5f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    float[] modelVerts = new float[]{
+                        -2f, -2f, 0f, 0f, 0f, 0f, 1f, 0f,
+                         2f, -2f, 0f, 1f, 0f, 0f, 1f, 0f,
+                         2f,  2f, 0f, 1f, 0f, 0f, 1f, 1f,
+                        -2f, -2f, 0f, 0f, 0f, 0f, 1f, 0f,
+                         2f,  2f, 0f, 1f, 0f, 0f, 1f, 1f,
+                        -2f,  2f, 0f, 0f, 0f, 0f, 1f, 1f
+                    };
+                    Layer2InstanceManager.BakedModelHandle model = pipeline.layer2Manager().registerBakedTriangles(modelVerts, 6);
+                    int poseId = pipeline.layer2Manager().allocatePoseTransform(
+                        1f, 0f, 0f, 0f,
+                        0f, 1f, 0f, 0f,
+                        0f, 0f, 1f, -6f
+                    );
+                    pipeline.layer2Manager().addInstance(model, poseId, matGreen, 0x00F000F0, 0);
+
+                    pipeline.layer3DynamicRing().beginFrame();
+                    pipeline.layer3DynamicRing().appendTriangleCamRel(
+                        -1f, -1f, -5f, 0f, 0f,
+                         1f, -1f, -5f, 1f, 0f,
+                         0f,  1f, -5f, 0.5f, 1f,
+                        matGreen, 0xFFFFFFFF, 0x00F000F0, 0f, 0f, 1f
+                    );
+                    pipeline.gpuParticles().emitParticle(
+                        0f, 0f, -4f, 0f, 0.5f, 0f, 2.0f, 0, 0xFF00FF00, 0x00F000F0, GpuParticleSystem.FLAG_GRAVITY
+                    );
+                    pipeline.msdfTextRenderer().beginFrame();
+                    pipeline.msdfTextRenderer().addGlyph(10f, 10f, 16f, 16f, 0f, 0f, 1f, 1f, 0xFFFFFFFF, 0);
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 70.0, 18.0, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] l2Rgb = unpackRgb(colorReadback, cx);
+                        assertTrue(l2Rgb[1] > l2Rgb[0] + 60,
+                            "Expected green Layer 2/3 entity & particle rendering at center, got " + java.util.Arrays.toString(l2Rgb));
+
+                        // Also test MSDF batch & Dirty-GUI cache composite onto vanilla FBO with 0 GL errors
+                        GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, vanillaFbo.id());
+                        pipeline.renderMsdfBatchToCurrentFbo(blockAtlas.id(), WIDTH, HEIGHT);
+                        pipeline.blitCachedGuiTexture(guiCacheTex.id(), WIDTH, HEIGHT);
+                        GL30C.glBindFramebuffer(GL30C.GL_FRAMEBUFFER, 0);
+                        GL11C.glFinish();
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
                     }
                 }
                 assertEquals(0, debugMessenger.highOrMediumCount(),

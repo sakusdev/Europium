@@ -27,4 +27,12 @@ public final class RendererFallbackHooks {
     public static boolean shouldSuppressSodiumOpaqueUpload() {
         return shouldCancelSodiumDraw() && IrisOptimizeBootstrap.isSuppressSodiumOpaqueUploadEnabled();
     }
+
+    public static boolean shouldCaptureTranslucent() {
+        return IrisOptimizeBootstrap.isActiveGl46() && IrisOptimizeBootstrap.isTranslucentPassEnabled();
+    }
+
+    public static boolean shouldCancelSodiumTranslucent() {
+        return IrisOptimizeBootstrap.isActiveGl46() && IrisOptimizeBootstrap.isTranslucentPassEnabled();
+    }
 }

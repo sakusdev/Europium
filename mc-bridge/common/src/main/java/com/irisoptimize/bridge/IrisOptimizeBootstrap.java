@@ -60,6 +60,7 @@ public final class IrisOptimizeBootstrap {
     private static volatile DistantHorizonsCompat dhCompat = new DistantHorizonsCompat(id -> false);
     private static volatile boolean initialized;
     private static volatile GlDebugMessenger activeDebugMessenger;
+    private static volatile boolean translucentPassEnabled;
 
     private IrisOptimizeBootstrap() {
     }
@@ -78,6 +79,14 @@ public final class IrisOptimizeBootstrap {
             isGlDebugEnabled(),
             isForcedFallbackConfigured()
         );
+    }
+
+    public static boolean isTranslucentPassEnabled() {
+        return translucentPassEnabled;
+    }
+
+    public static void setTranslucentPassEnabled(boolean enabled) {
+        translucentPassEnabled = enabled;
     }
 
     /**

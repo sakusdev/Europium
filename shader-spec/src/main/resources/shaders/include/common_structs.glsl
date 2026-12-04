@@ -375,3 +375,48 @@ float computeKineticPhase(KineticInstance inst) {
     float dt = float(int(u_Frame.currTick) - inst.baseTick) + u_Frame.partialTick;
     return mod(inst.basePhase + inst.angularVel * dt, 6.2831853);
 }
+
+// Layer 1c TranslucentQuad (32B) decoding helpers (SPEC M1)
+vec3 decodeTranslucentP0(TranslucentQuad q) {
+    return vec3(
+        decodeSubVoxelP0Component(q.w0),
+        decodeSubVoxelP0Component(q.w0 >> 16u),
+        decodeSubVoxelP0Component(q.w1)
+    );
+}
+
+vec3 decodeTranslucentE1(TranslucentQuad q) {
+    return vec3(
+        decodeSubVoxelEdgeComponent(q.w1 >> 16u),
+        decodeSubVoxelEdgeComponent(q.w2),
+        decodeSubVoxelEdgeComponent(q.w2 >> 16u)
+    );
+}
+
+vec3 decodeTranslucentE2(TranslucentQuad q) {
+    return vec3(
+        decodeSubVoxelEdgeComponent(q.w3),
+        decodeSubVoxelEdgeComponent(q.w3 >> 16u),
+        decodeSubVoxelEdgeComponent(q.w4)
+    );
+}
+
+uint decodeTranslucentMaterialID(TranslucentQuad q) {
+    return (q.w4 >> 16u) & 0xFFFFu;
+}
+
+uint decodeTranslucentSectionID(TranslucentQuad q) {
+    return q.w7 & 0xFFFFFu;
+}
+
+uint decodeTranslucentFlags(TranslucentQuad q) {
+    return (q.w7 >> 20u) & 0xFFFu;
+}
+
+vec2 decodeTranslucentUv(TranslucentQuad q, vec2 corner) {
+    float u0 = float((q.w6 >> 8u) & 0x3Fu) / 63.0;
+    float v0 = float((q.w6 >> 14u) & 0x3Fu) / 63.0;
+    float du = float((q.w6 >> 20u) & 0x3Fu) / 63.0;
+    float dv = float((q.w6 >> 26u) & 0x3Fu) / 63.0;
+    return vec2(u0 + du * corner.x, v0 + dv * corner.y);
+}

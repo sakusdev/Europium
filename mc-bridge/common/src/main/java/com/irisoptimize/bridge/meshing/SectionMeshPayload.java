@@ -4,6 +4,7 @@ import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.TranslucentQuadLayout;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -160,6 +161,12 @@ public final class SectionMeshPayload implements AutoCloseable {
     private final int sectionLightEntry;
     private byte[] voxelLight4096;
     private long voxelMaskPairPtr;
+    private long translucentWaterPtr;
+    private int translucentWaterCount;
+    private long translucentOitPtr;
+    private int translucentOitCount;
+    private long translucentAdditivePtr;
+    private int translucentAdditiveCount;
 
     private final int rawAxisQuadCount;
     private final int greedyAxisQuadCount;
@@ -363,6 +370,9 @@ public final class SectionMeshPayload implements AutoCloseable {
         patchAxisSectionIds(axisCutoutPtr, axisCutoutCount, masked);
         patchSubVoxelSectionIds(subVoxelOpaquePtr, subVoxelOpaqueCount, masked);
         patchSubVoxelSectionIds(subVoxelCutoutPtr, subVoxelCutoutCount, masked);
+        patchTranslucentSectionIds(translucentWaterPtr, translucentWaterCount, masked);
+        patchTranslucentSectionIds(translucentOitPtr, translucentOitCount, masked);
+        patchTranslucentSectionIds(translucentAdditivePtr, translucentAdditiveCount, masked);
         if (clusterMetaPtr != 0L && clusterMetaCount > 0) {
             for (int i = 0; i < clusterMetaCount; i++) {
                 long addr = clusterMetaPtr + (long) i * ClusterMetaLayout.SIZE_BYTES;
@@ -388,6 +398,17 @@ public final class SectionMeshPayload implements AutoCloseable {
         }
         for (int i = 0; i < count; i++) {
             long addr = ptr + (long) i * SubVoxelQuadLayout.SIZE_BYTES + SubVoxelQuadLayout.OFFSET_W7;
+            int word = MemoryUtil.memGetInt(addr);
+            MemoryUtil.memPutInt(addr, (word & ~0xFFFFF) | maskedSectionId);
+        }
+    }
+
+    public static void patchTranslucentSectionIds(long ptr, int count, int maskedSectionId) {
+        if (ptr == 0L || count <= 0) {
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            long addr = ptr + (long) i * TranslucentQuadLayout.SIZE_BYTES + TranslucentQuadLayout.OFFSET_W7;
             int word = MemoryUtil.memGetInt(addr);
             MemoryUtil.memPutInt(addr, (word & ~0xFFFFF) | maskedSectionId);
         }
@@ -463,6 +484,46 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     public void attachVoxelMaskPairPtr(long ptr) {
         this.voxelMaskPairPtr = ptr;
+    }
+
+    public void attachTranslucentBuckets(
+        long waterPtr,
+        int waterCount,
+        long oitPtr,
+        int oitCount,
+        long additivePtr,
+        int additiveCount
+    ) {
+        this.translucentWaterPtr = waterPtr;
+        this.translucentWaterCount = waterCount;
+        this.translucentOitPtr = oitPtr;
+        this.translucentOitCount = oitCount;
+        this.translucentAdditivePtr = additivePtr;
+        this.translucentAdditiveCount = additiveCount;
+    }
+
+    public long translucentWaterPtr() {
+        return translucentWaterPtr;
+    }
+
+    public int translucentWaterCount() {
+        return translucentWaterCount;
+    }
+
+    public long translucentOitPtr() {
+        return translucentOitPtr;
+    }
+
+    public int translucentOitCount() {
+        return translucentOitCount;
+    }
+
+    public long translucentAdditivePtr() {
+        return translucentAdditivePtr;
+    }
+
+    public int translucentAdditiveCount() {
+        return translucentAdditiveCount;
     }
 
     public int rawAxisQuadCount() {
@@ -547,7 +608,10 @@ public final class SectionMeshPayload implements AutoCloseable {
     }
 
     public boolean isEmpty() {
-        return totalQuadCount() == 0;
+        return totalQuadCount() == 0
+            && translucentWaterCount == 0
+            && translucentOitCount == 0
+            && translucentAdditiveCount == 0;
     }
 
     public boolean isClosed() {
@@ -595,6 +659,18 @@ public final class SectionMeshPayload implements AutoCloseable {
             long maskPtr = voxelMaskPairPtr;
             voxelMaskPairPtr = 0L;
             returnMaskPairPtr(maskPtr);
+        }
+        if (translucentWaterPtr != 0L) {
+            MemoryUtil.nmemFree(translucentWaterPtr);
+            translucentWaterPtr = 0L;
+        }
+        if (translucentOitPtr != 0L) {
+            MemoryUtil.nmemFree(translucentOitPtr);
+            translucentOitPtr = 0L;
+        }
+        if (translucentAdditivePtr != 0L) {
+            MemoryUtil.nmemFree(translucentAdditivePtr);
+            translucentAdditivePtr = 0L;
         }
     }
 }

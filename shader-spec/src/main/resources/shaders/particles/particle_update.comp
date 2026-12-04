@@ -1,0 +1,111 @@
+#version 460 core
+#include "include/common_structs.glsl"
+
+// Pass 4b GPU Particle Physics Update + 2-level SolidMask Voxel Collision (SPEC §4.6, §7.2: 3 SSBOs, 1 Tex)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec4  posAge;    // xyz=camRel pos, w=age seconds
+    vec4  velMaxAge; // xyz=vel m/s, w=maxAge (<= 0 dead)
+    uvec4 meta;      // x=materialId, y=colorAbgr, z=lightPacked, w=flags (bit0=gravity, bit1=collide)
+};
+
+layout(std430, binding = 0) buffer ParticleBuffer {
+    Particle b_Particles[];
+};
+
+layout(std430, binding = 1) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 2) readonly buffer VoxelSolidMaskBuffer {
+    uvec2 b_SolidMaskWords[];
+};
+
+layout(std430, binding = 3) buffer ParticleDrawIndirectBuffer {
+    uint cmdVertexCount;
+    uint cmdInstanceCount;
+    uint cmdFirst;
+    uint cmdBaseInstance;
+};
+
+layout(std430, binding = 4) writeonly buffer AliveParticleIndexBuffer {
+    uint b_AliveIndices[];
+};
+
+layout(binding = 0) uniform usampler3D u_SectionGrid;
+
+layout(location = 0) uniform float u_Dt;
+layout(location = 1) uniform uint u_MaxParticles;
+layout(location = 2) uniform ivec4 u_SectionGridMask; // w != 0 -> SolidMask enabled
+
+uint morton4x4x4(ivec3 c) {
+    uint mx = uint(c.x & 3);
+    uint my = uint(c.y & 3);
+    uint mz = uint(c.z & 3);
+    mx = (mx | (mx << 2u)) & 0x9u;
+    my = (my | (my << 2u)) & 0x9u;
+    mz = (mz | (mz << 2u)) & 0x9u;
+    return mx | (my << 1u) | (mz << 2u);
+}
+
+bool testMaskBit64(uvec2 w, uint bitIdx) {
+    return (bitIdx < 32u) ? (((w.x >> bitIdx) & 1u) != 0u) : (((w.y >> (bitIdx - 32u)) & 1u) != 0u);
+}
+
+bool isSolidVoxelAtCamRel(vec3 camRel) {
+    if (u_SectionGridMask.w == 0) {
+        return false;
+    }
+    ivec3 wv = ivec3(floor(vec3(u_Frame.camBlock) + u_Frame.camFrac + camRel));
+    ivec3 sc = wv >> 4;
+    uint sid = texelFetch(u_SectionGrid, sc & u_SectionGridMask.xyz, 0).r;
+    if (sid == 0u || !all(equal(b_Sections[sid].origin, sc << 4))) {
+        return false;
+    }
+    ivec3 lv = wv & 15;
+    uint base = sid * 65u;
+    uint brickIdx = morton4x4x4(lv >> 2);
+    if (!testMaskBit64(b_SolidMaskWords[base], brickIdx)) {
+        return false;
+    }
+    return testMaskBit64(b_SolidMaskWords[base + 1u + brickIdx], morton4x4x4(lv & 3));
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= u_MaxParticles) {
+        return;
+    }
+
+    Particle p = b_Particles[idx];
+    if (p.velMaxAge.w <= 0.0) {
+        return;
+    }
+
+    // Re-express particle camRel relative to camera motion this frame
+    vec3 pos = p.posAge.xyz - u_Frame.camDeltaToPrev;
+    vec3 vel = p.velMaxAge.xyz;
+    float age = p.posAge.w + u_Dt;
+    if (age >= p.velMaxAge.w) {
+        b_Particles[idx].velMaxAge.w = 0.0;
+        return;
+    }
+
+    uint flags = p.meta.w;
+    if ((flags & 1u) != 0u) {
+        vel.y -= 9.8 * u_Dt;
+    }
+    vec3 nextPos = pos + vel * u_Dt;
+    if ((flags & 2u) != 0u && isSolidVoxelAtCamRel(nextPos)) {
+        vel = vec3(vel.x * 0.5, -abs(vel.y) * 0.4, vel.z * 0.5);
+        nextPos = pos;
+    }
+
+    b_Particles[idx].posAge = vec4(nextPos, age);
+    b_Particles[idx].velMaxAge = vec4(vel, p.velMaxAge.w);
+
+    uint aliveSlot = atomicAdd(cmdInstanceCount, 1u);
+    b_AliveIndices[aliveSlot] = idx;
+}

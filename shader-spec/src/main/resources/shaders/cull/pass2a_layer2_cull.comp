@@ -1,0 +1,99 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/cull_common.glsl"
+
+// Pass 2a Layer 2 Instance + Meshlet Bounding Sphere + Normal Cone Culling -> Indirect Draw (SPEC §4.4 & §7.2)
+// 5 SSBOs (0..4 <= 8).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Layer2Meshlet {
+    vec4 boundingSphere;  // xyz=local center, w=radius
+    vec4 normalCone;      // xyz=cone axis, w=sin(halfAngle) (>= 1.0 disables cone cull)
+};
+
+struct Layer2Instance {
+    uvec4 drawMeta;     // x=firstVertex, y=vertexCount, z=poseId, w=materialId
+    uvec4 meshMeta;     // x=lightPacked, y=kineticIdPlusOne, z=meshletStart, w=meshletCount
+};
+
+struct DrawArraysIndirectCmd {
+    uint count;
+    uint instanceCount;
+    uint first;
+    uint baseInstance;
+};
+
+layout(std430, binding = 0) readonly buffer Layer2InstanceBuffer {
+    Layer2Instance b_Instances[];
+};
+
+layout(std430, binding = 1) readonly buffer Layer2MeshletBuffer {
+    Layer2Meshlet b_Meshlets[];
+};
+
+layout(std430, binding = 2) readonly buffer PoseTransformBuffer {
+    PoseTransform b_Poses[];
+};
+
+layout(std430, binding = 3) writeonly buffer Layer2IndirectCmdBuffer {
+    DrawArraysIndirectCmd b_Cmds[];
+};
+
+layout(std430, binding = 4) buffer Layer2CounterBuffer {
+    uint b_VisibleInstanceIndices[];
+};
+
+layout(location = 0) uniform uint u_InstanceCount;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= u_InstanceCount) {
+        return;
+    }
+
+    Layer2Instance inst = b_Instances[idx];
+    PoseTransform pose = b_Poses[inst.drawMeta.z];
+    vec3 instCenter = vec3(pose.currRow0.w, pose.currRow1.w, pose.currRow2.w);
+    float radius = 1.5;
+    if (inst.meshMeta.w > 0u) {
+        Layer2Meshlet m0 = b_Meshlets[inst.meshMeta.z];
+        vec3 lp = m0.boundingSphere.xyz;
+        instCenter = vec3(
+            dot(pose.currRow0.xyz, lp) + pose.currRow0.w,
+            dot(pose.currRow1.xyz, lp) + pose.currRow1.w,
+            dot(pose.currRow2.xyz, lp) + pose.currRow2.w
+        );
+        radius = m0.boundingSphere.w * float(max(inst.meshMeta.w, 1u));
+    }
+
+    vec3 aabbMin = instCenter - vec3(radius);
+    vec3 aabbMax = instCenter + vec3(radius);
+    if (!isAabbInsideReversedZFrustum(aabbMin, aabbMax, u_Frame.currViewProj)) {
+        return;
+    }
+
+    // Normal cone backface cull when entire model sits inside a single tight cone
+    if (inst.meshMeta.w == 1u) {
+        Layer2Meshlet m0 = b_Meshlets[inst.meshMeta.z];
+        if (m0.normalCone.w < 0.99) {
+            vec3 worldAxis = normalize(vec3(
+                dot(pose.currRow0.xyz, m0.normalCone.xyz),
+                dot(pose.currRow1.xyz, m0.normalCone.xyz),
+                dot(pose.currRow2.xyz, m0.normalCone.xyz)
+            ));
+            vec3 viewToCenter = normalize(instCenter);
+            if (dot(viewToCenter, worldAxis) > m0.normalCone.w + 0.05) {
+                return;
+            }
+        }
+    }
+
+    // Reserve slot 0 in b_VisibleInstanceIndices as drawCount atomic
+    uint slot = atomicAdd(b_VisibleInstanceIndices[0], 1u);
+    b_Cmds[slot].count = inst.drawMeta.y;
+    b_Cmds[slot].instanceCount = 1u;
+    b_Cmds[slot].first = inst.drawMeta.x;
+    b_Cmds[slot].baseInstance = idx;
+    b_VisibleInstanceIndices[slot + 1u] = idx;
+}
