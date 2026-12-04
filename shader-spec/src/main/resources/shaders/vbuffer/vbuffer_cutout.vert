@@ -36,19 +36,10 @@ layout(binding = 0) uniform sampler2D u_BlockAtlas;
 
 layout(location = 0) uniform uint u_LayerBase;
 
-layout(location = 0) flat out uint v_VisWord;
-layout(location = 1) out vec2 v_LocalUv;
+layout(location = 0) flat out uvec4 v_PackedMeta; // x=visWord, y=isAxis|(orient<<1)|(bucket<<4)|(pbr<<8), z=cutoffBits, w=animFracBits
+layout(location = 1) out vec3 v_UvAndLod;        // xy=localUv, z=lod
 layout(location = 2) flat out vec4 v_AtlasUvRect;
-layout(location = 3) flat out float v_AlphaCutoff;
-layout(location = 4) flat out uint v_IsAxisQuad;
-layout(location = 5) out float v_Lod;
-layout(location = 6) flat out vec2 v_SizeWH;
-layout(location = 7) flat out uint v_UvOrient;
-layout(location = 8) flat out uint v_BucketID;
-layout(location = 9) flat out float v_Layer0;
-layout(location = 10) flat out float v_Layer1;
-layout(location = 11) flat out float v_AnimFrac;
-layout(location = 12) flat out uint v_PbrFlags;
+layout(location = 3) flat out vec4 v_SizeAndLayers; // xy=sizeWH, z=layer0, w=layer1
 
 const uint kCornerLUT[6] = uint[6](0u, 1u, 2u, 2u, 1u, 3u);
 
@@ -100,9 +91,13 @@ void main() {
         vec2 uv0 = vec2(float(q.w5 & 0x3FFu), float((q.w5 >> 10u) & 0x3FFu)) / 1023.0;
         vec2 uv1 = vec2(float((q.w5 >> 20u) & 0x3FFu), float(q.w6 & 0x3FFu)) / 1023.0;
         vec2 uv2 = vec2(float((q.w6 >> 10u) & 0x3FFu), float((q.w6 >> 20u) & 0x3FFu)) / 1023.0;
-        float rate1 = length(uv1 - uv0) / max(length(e1), 1e-4);
-        float rate2 = length(uv2 - uv0) / max(length(e2), 1e-4);
-        uvPerWorld = max(max(rate1, rate2), 1e-4);
+        vec2 duv1 = uv1 - uv0;
+        vec2 duv2 = uv2 - uv0;
+        float rateSq = max(
+            dot(duv1, duv1) / max(dot(e1, e1), 1e-8),
+            dot(duv2, duv2) / max(dot(e2, e2), 1e-8)
+        );
+        uvPerWorld = max(sqrt(rateSq), 1e-4);
         sectionID = decodeSubVoxelSectionID(q);
         materialID = decodeSubVoxelMaterialID(q);
     }
@@ -141,17 +136,18 @@ void main() {
         }
     }
 
-    v_VisWord = primWord;
-    v_LocalUv = localUv;
+    uint isAxisFlag = (layerID == 0u) ? 1u : 0u;
+    uint packedFlags = (isAxisFlag & 1u)
+        | ((uvOrient & 7u) << 1u)
+        | ((mat.bucketID & 0xFu) << 4u)
+        | ((mat.pbrFlags & 0xFFFFu) << 8u);
+    v_PackedMeta = uvec4(
+        primWord,
+        packedFlags,
+        floatBitsToUint(mat.alphaCutoff),
+        floatBitsToUint(animFrac)
+    );
+    v_UvAndLod = vec3(localUv, lod);
     v_AtlasUvRect = mat.atlasUvRect;
-    v_AlphaCutoff = mat.alphaCutoff;
-    v_IsAxisQuad = (layerID == 0u) ? 1u : 0u;
-    v_Lod = lod;
-    v_SizeWH = sizeWH;
-    v_UvOrient = uvOrient;
-    v_BucketID = mat.bucketID;
-    v_Layer0 = layer0;
-    v_Layer1 = layer1;
-    v_AnimFrac = animFrac;
-    v_PbrFlags = mat.pbrFlags;
+    v_SizeAndLayers = vec4(sizeWH, layer0, layer1);
 }

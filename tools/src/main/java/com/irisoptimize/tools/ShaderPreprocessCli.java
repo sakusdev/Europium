@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 /**
@@ -82,8 +83,10 @@ public final class ShaderPreprocessCli {
         }
 
         Path resolveTemplate = sourceDir.resolve("resolve/resolve_mvp.comp");
+        Path resolveDirectTemplate = sourceDir.resolve("resolve/resolve_direct.frag");
         Path compositeTemplate = sourceDir.resolve("composite/composite_to_vanilla.frag");
         String resolveSrc = Files.readString(resolveTemplate, StandardCharsets.UTF_8);
+        String resolveDirectSrc = Files.readString(resolveDirectTemplate, StandardCharsets.UTF_8);
         String compositeSrc = Files.readString(compositeTemplate, StandardCharsets.UTF_8);
 
         int count = 0;
@@ -93,15 +96,28 @@ public final class ShaderPreprocessCli {
             GlslPreprocessor packPreproc = createPackPreprocessor(sourceDir, includeDir, pack);
 
             if (pack.hasSurfaceShader()) {
+                Map<String, String> resolveDefines = pack.buildResolveDefines(Collections.emptyMap());
                 String expandedResolve = packPreproc.preprocess(resolveTemplate.toString(), resolveSrc);
                 String finalResolve = GlShaderCompiler.injectDefinesAfterVersion(
                     expandedResolve,
-                    pack.buildResolveDefines(Collections.emptyMap())
+                    resolveDefines
                 );
                 Path dstResolve = outputDir.resolve("shaderpacks").resolve(packId).resolve("resolve_mvp.comp");
                 Files.createDirectories(dstResolve.getParent());
                 Files.writeString(dstResolve, finalResolve, StandardCharsets.UTF_8);
                 count++;
+
+                if (!pack.hasPostShader()) {
+                    String expandedDirect = packPreproc.preprocess(resolveDirectTemplate.toString(), resolveDirectSrc);
+                    String finalDirect = GlShaderCompiler.injectDefinesAfterVersion(
+                        expandedDirect,
+                        resolveDefines
+                    );
+                    Path dstDirect = outputDir.resolve("shaderpacks").resolve(packId).resolve("resolve_direct.frag");
+                    Files.createDirectories(dstDirect.getParent());
+                    Files.writeString(dstDirect, finalDirect, StandardCharsets.UTF_8);
+                    count++;
+                }
             }
 
             if (pack.hasPostShader()) {

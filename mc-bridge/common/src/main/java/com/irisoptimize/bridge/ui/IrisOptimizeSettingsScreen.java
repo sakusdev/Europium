@@ -187,6 +187,7 @@ public final class IrisOptimizeSettingsScreen extends Screen {
         String info = "Mode: " + mode + " | Active: " + activeId;
         if (activePipe != null) {
             info += " | FP16=" + (activePipe.isFp16Enabled() ? "ON" : "OFF");
+            info += activePipe.isFusedResolveActive() ? " | Fused" : " | SplitHDR";
         }
         guiGraphics.drawCenteredString(this.font, info, this.width / 2, 22, 0xA0D8FF);
 

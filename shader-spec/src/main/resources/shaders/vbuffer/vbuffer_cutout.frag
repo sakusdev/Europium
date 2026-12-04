@@ -1,7 +1,7 @@
 #version 460 core
 #include "include/common_structs.glsl"
 
-// Pass 3b V-Buffer Cutout Fragment Shader (SPEC §6 Pass 3b + §4.2 + C4)
+// Pass 3b V-Buffer Cutout Fragment Shader (SPEC C1 + C2 + C5 + §7.2 Pass 3b)
 // Samples either resolution-bucketed Texture2DArray (C4 constant switch) or legacy u_BlockAtlas,
 // discards below alphaCutoff, and writes exact 32-bit V-Buffer word to R32UI.
 
@@ -14,19 +14,10 @@ layout(binding = 5) uniform sampler2DArray u_Bucket4;
 
 layout(location = 2) uniform uint u_StochasticAlpha;
 
-layout(location = 0) flat in uint v_VisWord;
-layout(location = 1) in vec2 v_LocalUv;
+layout(location = 0) flat in uvec4 v_PackedMeta;
+layout(location = 1) in vec3 v_UvAndLod;
 layout(location = 2) flat in vec4 v_AtlasUvRect;
-layout(location = 3) flat in float v_AlphaCutoff;
-layout(location = 4) flat in uint v_IsAxisQuad;
-layout(location = 5) in float v_Lod;
-layout(location = 6) flat in vec2 v_SizeWH;
-layout(location = 7) flat in uint v_UvOrient;
-layout(location = 8) flat in uint v_BucketID;
-layout(location = 9) flat in float v_Layer0;
-layout(location = 10) flat in float v_Layer1;
-layout(location = 11) flat in float v_AnimFrac;
-layout(location = 12) flat in uint v_PbrFlags;
+layout(location = 3) flat in vec4 v_SizeAndLayers;
 
 layout(location = 0) out uint o_VBuffer;
 
@@ -47,21 +38,31 @@ float sampleCutoutBucketAlpha(uint bucketID, vec2 uv, float layer, float lod) {
 }
 
 void main() {
-    vec2 tileUv = (v_IsAxisQuad != 0u)
-        ? decodeAxisQuadTileUv(v_LocalUv, v_SizeWH, v_UvOrient)
-        : clamp(v_LocalUv, 0.0, 1.0);
+    uint visWord = v_PackedMeta.x;
+    uint packedFlags = v_PackedMeta.y;
+    bool isAxisQuad = (packedFlags & 1u) != 0u;
+    uint uvOrient = (packedFlags >> 1u) & 7u;
+    uint bucketID = (packedFlags >> 4u) & 0xFu;
+    uint pbrFlags = (packedFlags >> 8u) & 0xFFFFu;
+    float alphaCutoff = uintBitsToFloat(v_PackedMeta.z);
+    float animFrac = uintBitsToFloat(v_PackedMeta.w);
+    float lod = v_UvAndLod.z;
+
+    vec2 tileUv = isAxisQuad
+        ? decodeAxisQuadTileUv(v_UvAndLod.xy, v_SizeAndLayers.xy, uvOrient)
+        : clamp(v_UvAndLod.xy, 0.0, 1.0);
 
     float alpha;
-    if (((v_PbrFlags & 1u) != 0u) && (v_BucketID < 5u)) {
-        alpha = sampleCutoutBucketAlpha(v_BucketID, tileUv, v_Layer0, v_Lod);
-        if (v_AnimFrac > 0.0) {
-            float alpha1 = sampleCutoutBucketAlpha(v_BucketID, tileUv, v_Layer1, v_Lod);
-            alpha = mix(alpha, alpha1, v_AnimFrac);
+    if (((pbrFlags & 1u) != 0u) && (bucketID < 5u)) {
+        alpha = sampleCutoutBucketAlpha(bucketID, tileUv, v_SizeAndLayers.z, lod);
+        if (animFrac > 0.0) {
+            float alpha1 = sampleCutoutBucketAlpha(bucketID, tileUv, v_SizeAndLayers.w, lod);
+            alpha = mix(alpha, alpha1, animFrac);
         }
     } else {
         vec2 atlasSize = vec2(textureSize(u_BlockAtlas, 0));
-        vec2 atlasUv = mapAtlasUvClamped(tileUv, v_AtlasUvRect, atlasSize, v_Lod);
-        alpha = textureLod(u_BlockAtlas, atlasUv, v_Lod).a;
+        vec2 atlasUv = mapAtlasUvClamped(tileUv, v_AtlasUvRect, atlasSize, lod);
+        alpha = textureLod(u_BlockAtlas, atlasUv, lod).a;
     }
 
     if (u_StochasticAlpha != 0u) {
@@ -70,14 +71,14 @@ void main() {
         }
         vec2 seed = gl_FragCoord.xy + vec2(float(u_Frame.frameIndex & 63u) * 5.588238);
         float ign = fract(52.9829189 * fract(dot(seed, vec2(0.06711056, 0.00583715))));
-        float threshold = mix(v_AlphaCutoff, 1.0, ign);
+        float threshold = mix(alphaCutoff, 1.0, ign);
         if (alpha < 0.99 && alpha < threshold) {
             discard;
         }
     } else {
-        if (alpha < v_AlphaCutoff) {
+        if (alpha < alphaCutoff) {
             discard;
         }
     }
-    o_VBuffer = v_VisWord;
+    o_VBuffer = visWord;
 }

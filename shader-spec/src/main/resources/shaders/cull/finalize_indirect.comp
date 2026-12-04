@@ -68,10 +68,16 @@ void main() {
         b_IndirectCounts[CNT_CUTOUT_1A_2B_DRAWS] = cut1aDraws;
         b_IndirectCounts[CNT_CUTOUT_1B_2B_DRAWS] = cut1bDraws;
 
+        uint p2aOpaquePrims = 0u;
+        for (uint s = 0u; s < 16u; s++) {
+            p2aOpaquePrims += b_IndirectCounts[CNT_PASS2A_SLOT_BASE + s];
+        }
+        uint p2bOpaquePrims = b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM];
         bool staticHiZValid = (u_StaticHiZValid != 0u);
         bool pass2bHiZBuilt = (b_IndirectCounts[CNT_DISOCCLUDED_CANDS] > 0u) && !staticHiZValid;
-        bool skipEndHiZ = staticHiZValid
-            || (pass2bHiZBuilt && (b_IndirectCounts[CNT_PASS2B_OPAQUE_PRIM] == 0u));
+        bool minorPass2bRescue = (p2bOpaquePrims == 0u)
+            || (p2bOpaquePrims <= 4096u && (p2bOpaquePrims << 4u) <= p2aOpaquePrims);
+        bool skipEndHiZ = staticHiZValid || (pass2bHiZBuilt && minorPass2bRescue);
         b_IndirectCounts[CNT_END_HIZ_SKIPPED] = skipEndHiZ ? 1u : 0u;
 
         b_IndirectCmds[98] = DrawArraysIndirectCommand(0u, 0u, 0u, 0u);

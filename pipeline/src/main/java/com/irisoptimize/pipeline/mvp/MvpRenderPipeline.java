@@ -472,7 +472,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int resolveTileMultiBucketProgram;
     private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private final int[] resolveDirectSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
+    private int resolveDirectFragMultiProgram;
+    private final int[] resolveDirectFragSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private int compositeProgram;
+    private boolean fusedResolveEnabled = true;
 
     private final TransientResourcePool resourcePool = new TransientResourcePool();
     private final RenderGraphExecutor graphExecutor = new RenderGraphExecutor(resourcePool);
@@ -762,6 +765,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return config.enableFp16();
     }
 
+    public void setFusedResolveEnabled(boolean enabled) {
+        this.fusedResolveEnabled = enabled;
+    }
+
+    public boolean isFusedResolveEnabled() {
+        return fusedResolveEnabled;
+    }
+
+    public boolean isFusedResolveActive() {
+        return fusedResolveEnabled && (activeShaderPack == null || !activeShaderPack.hasPostShader());
+    }
+
     /**
      * Atomically hot-reloads Resolve and Composite shader programs for {@code newPack} without
      * discarding uploaded section geometry, texture arrays, or sparse light pages.
@@ -786,6 +801,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int newResolveTileMulti = 0;
         int[] newSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
         int[] newDirectSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
+        int newDirectFragMulti = 0;
+        int[] newDirectFragSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
         int newComposite = 0;
         try {
             Map<String, String> resolveBaseDefines = pack != null
@@ -814,9 +831,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 config.enableFp16(),
                 false
             );
+            newDirectFragMulti = compileGraphicsShader(
+                compiler,
+                cache,
+                "shaders/composite/composite_to_vanilla.vert",
+                "shaders/resolve/resolve_direct.frag",
+                resolveBaseDefines,
+                config.enableFp16()
+            );
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                 Map<String, String> singleTileDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1");
                 Map<String, String> singleDirectDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b));
+                Map<String, String> effectiveSingleDirectDefines = pack != null
+                    ? pack.buildResolveDefines(singleDirectDefines)
+                    : singleDirectDefines;
                 newSingleBucket[b] = compileComputeShader(
                     compiler,
                     cache,
@@ -829,9 +857,17 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     compiler,
                     cache,
                     "shaders/resolve/resolve_mvp.comp",
-                    pack != null ? pack.buildResolveDefines(singleDirectDefines) : singleDirectDefines,
+                    effectiveSingleDirectDefines,
                     config.enableFp16(),
                     false
+                );
+                newDirectFragSingleBucket[b] = compileGraphicsShader(
+                    compiler,
+                    cache,
+                    "shaders/composite/composite_to_vanilla.vert",
+                    "shaders/resolve/resolve_direct.frag",
+                    effectiveSingleDirectDefines,
+                    config.enableFp16()
                 );
             }
             newComposite = compileGraphicsShader(
@@ -847,14 +883,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 newResolveTileMulti,
                 newSingleBucket,
                 newDirectSingleBucket,
+                newDirectFragMulti,
+                newDirectFragSingleBucket,
                 newComposite
             );
         } catch (IOException | RuntimeException ex) {
             deleteProgramIfValid(newResolveMvp);
             deleteProgramIfValid(newResolveTileMulti);
+            deleteProgramIfValid(newDirectFragMulti);
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                 deleteProgramIfValid(newSingleBucket[b]);
                 deleteProgramIfValid(newDirectSingleBucket[b]);
+                deleteProgramIfValid(newDirectFragSingleBucket[b]);
             }
             deleteProgramIfValid(newComposite);
             throw ex;
@@ -865,16 +905,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (deletePrevious) {
             deleteProgramIfValid(this.resolveMvpProgram);
             deleteProgramIfValid(this.resolveTileMultiBucketProgram);
+            deleteProgramIfValid(this.resolveDirectFragMultiProgram);
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                 deleteProgramIfValid(this.resolveSingleBucketPrograms[b]);
                 deleteProgramIfValid(this.resolveDirectSingleBucketPrograms[b]);
+                deleteProgramIfValid(this.resolveDirectFragSingleBucketPrograms[b]);
             }
             deleteProgramIfValid(this.compositeProgram);
         }
         this.resolveMvpProgram = next.resolveMvpProgram();
         this.resolveTileMultiBucketProgram = next.resolveTileMultiBucketProgram();
+        this.resolveDirectFragMultiProgram = next.resolveDirectFragMultiProgram();
         System.arraycopy(next.resolveSingleBucketPrograms(), 0, this.resolveSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
         System.arraycopy(next.resolveDirectSingleBucketPrograms(), 0, this.resolveDirectSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
+        System.arraycopy(next.resolveDirectFragSingleBucketPrograms(), 0, this.resolveDirectFragSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
         this.compositeProgram = next.compositeProgram();
     }
 
@@ -889,6 +933,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int resolveTileMultiBucketProgram,
         int[] resolveSingleBucketPrograms,
         int[] resolveDirectSingleBucketPrograms,
+        int resolveDirectFragMultiProgram,
+        int[] resolveDirectFragSingleBucketPrograms,
         int compositeProgram
     ) {
     }
@@ -1573,7 +1619,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 drawIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 indirectCountBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 this.activeDirectSingleBucket = resolveDirectSingleBucket();
-                if (this.activeDirectSingleBucket < 0) {
+                if (!isFusedResolveActive() && this.activeDirectSingleBucket < 0) {
                     tileListBuffer.invalidateData();
                     tileDispatchIndirectBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
                 }
@@ -2325,7 +2371,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass4TileClassify(RenderGraphExecutor.PassContext ctx) {
-        if (!shouldUseTileBucketResolve() || activeDirectSingleBucket >= 0) {
+        if (isFusedResolveActive() || !shouldUseTileBucketResolve() || activeDirectSingleBucket >= 0) {
             return;
         }
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
@@ -2361,6 +2407,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass6aResolve(RenderGraphExecutor.PassContext ctx) {
+        if (isFusedResolveActive()) {
+            return;
+        }
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
@@ -2514,7 +2563,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass9Composite(RenderGraphExecutor.PassContext ctx) {
-        int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
         int depthTex = ctx.resourceHandle(RES_DEPTH);
 
         tracker.bindFramebuffer(activeVanillaFboId);
@@ -2528,6 +2576,60 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.setBlend(false);
 
         tracker.bindVertexArray(emptyVao.id());
+
+        if (isFusedResolveActive()) {
+            int vbufTex = ctx.resourceHandle(RES_VBUFFER);
+            float biomeGridParam = biomeColorMap.isEnabled() ? (float) biomeColorMap.gridBlocksXZ() : 0.0f;
+            int nearestSamplerId = nearestClampSampler.id();
+
+            tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+            tracker.bindSampler(0, 0);
+            texBindScratch[0] = vbufTex;
+            texBindScratch[1] = depthTex;
+            samplerBindScratch[0] = nearestSamplerId;
+            samplerBindScratch[1] = nearestSamplerId;
+            tracker.bindTextureUnits(1, texBindScratch, 2);
+            tracker.bindSamplers(1, samplerBindScratch, 2);
+            tracker.bindTextureUnit(4, biomeColorMap.textureId());
+            tracker.bindSampler(4, linearRepeatSampler.id());
+            tracker.bindTextureUnit(10, sectionGridTex.id());
+            tracker.bindSampler(10, nearestSamplerId);
+
+            bindSsboRange6(
+                sectionTableBuffer.id(),
+                visibleClusterBuffer.id(),
+                clusterMetaBuffer.id(),
+                axisQuadBuffer.id(),
+                subVoxelQuadBuffer.id(),
+                materialTableBuffer.id()
+            );
+            tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
+
+            int prog;
+            int bucketSamplerId = nearestMipmapLinearClampSampler.id();
+            if (activeDirectSingleBucket >= 0) {
+                prog = resolveDirectFragSingleBucketPrograms[activeDirectSingleBucket];
+                tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(activeDirectSingleBucket));
+                tracker.bindSampler(5, bucketSamplerId);
+            } else {
+                prog = resolveDirectFragMultiProgram;
+                int bucketCount = TextureArrayBucketManager.BUCKET_COUNT;
+                for (int b = 0; b < bucketCount; b++) {
+                    texBindScratch[b] = textureArrayManager.bucketTextureId(b);
+                    samplerBindScratch[b] = bucketSamplerId;
+                }
+                tracker.bindTextureUnits(5, texBindScratch, bucketCount);
+                tracker.bindSamplers(5, samplerBindScratch, bucketCount);
+            }
+
+            tracker.useProgram(prog);
+            GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+            GL41C.glProgramUniform4i(prog, 2, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1);
+            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+            return;
+        }
+
+        int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
         tracker.useProgram(compositeProgram);
         texBindScratch[0] = hdrTex;
         texBindScratch[1] = depthTex;
@@ -3115,10 +3217,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ))
             .addPass(new RenderGraphPass(
                 PASS_9_COMPOSITE,
-                Set.of(RES_HDR_COLOR, RES_DEPTH),
+                Set.of(RES_HDR_COLOR, RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
                 Set.of(RES_VANILLA_TARGET),
                 true,
-                0,
+                7,
                 0
             ));
 
@@ -3250,7 +3352,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
             PASS_9_COMPOSITE,
             List.of(
                 ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH)
+                ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO)
             ),
             this::executePass9Composite
         );
@@ -4018,11 +4122,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
             resolveMvpProgram = 0;
             deleteProgramIfValid(resolveTileMultiBucketProgram);
             resolveTileMultiBucketProgram = 0;
+            deleteProgramIfValid(resolveDirectFragMultiProgram);
+            resolveDirectFragMultiProgram = 0;
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
                 deleteProgramIfValid(resolveSingleBucketPrograms[b]);
                 resolveSingleBucketPrograms[b] = 0;
                 deleteProgramIfValid(resolveDirectSingleBucketPrograms[b]);
                 resolveDirectSingleBucketPrograms[b] = 0;
+                deleteProgramIfValid(resolveDirectFragSingleBucketPrograms[b]);
+                resolveDirectFragSingleBucketPrograms[b] = 0;
             }
             deleteProgramIfValid(compositeProgram);
             compositeProgram = 0;

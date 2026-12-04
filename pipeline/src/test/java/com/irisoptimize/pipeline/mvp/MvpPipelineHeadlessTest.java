@@ -2720,6 +2720,7 @@ class MvpPipelineHeadlessTest {
                     vanillaFbo.assertComplete();
 
                     TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                    pipeline.setFusedResolveEnabled(false);
 
                     // Bucket 0 (16x16 uncompressed): animated 2-frame sprite (frame0 = red, frame1 = blue)
                     int animBase = buckets.allocateLayers(0, 2);
@@ -3019,6 +3020,7 @@ class MvpPipelineHeadlessTest {
                     vanillaFbo.assertComplete();
 
                     pipeline.setProfilingEnabled(true);
+                    pipeline.setFusedResolveEnabled(false);
                     pipeline.setLeafSolidifyDistance(20.0f);
 
                     // 2D: Bucket 0 (16x16 white) + Bucket 2 (64x64 BC7 cutout leaf) + Biome2D foliage tint
@@ -3508,6 +3510,7 @@ class MvpPipelineHeadlessTest {
                 ) {
                     setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
                     pipeline.setProfilingEnabled(true);
+                    pipeline.setFusedResolveEnabled(false);
 
                     TextureArrayBucketManager buckets = pipeline.textureArrayManager();
                     int layer16 = buckets.allocateLayers(0, 1);
@@ -3980,6 +3983,7 @@ class MvpPipelineHeadlessTest {
                 ) {
                     setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
                     pipeline.setProfilingEnabled(true);
+                    pipeline.setFusedResolveEnabled(false);
                     assertTrue(cfg.enableFp16());
                     assertEquals(16.0f, pipeline.leafSolidifyDistance());
 
@@ -4706,6 +4710,7 @@ class MvpPipelineHeadlessTest {
                 ) {
                     setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
                     pipeline.setProfilingEnabled(true);
+                    pipeline.setFusedResolveEnabled(false);
 
                     TextureArrayBucketManager buckets = pipeline.textureArrayManager();
                     int layerRed = buckets.allocateLayers(0, 1);
@@ -5467,6 +5472,312 @@ class MvpPipelineHeadlessTest {
                 assertEquals(0, debugMessenger.highOrMediumCount(),
                     "Expected 0 HIGH/MEDIUM GL_KHR_debug errors during shaderpack hot-reload, got: "
                         + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void fusedDirectResolveMatchesSplitComputeResolveOutput() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-fused-resolve-parity-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    64, 64, 1024, 1024, 256, 512L * 1024L, null, true, 64L * 1024L, 16
+                );
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    assertTrue(pipeline.isFusedResolveEnabled());
+                    assertTrue(pipeline.isFusedResolveActive());
+
+                    TextureArrayBucketManager buckets = pipeline.textureArrayManager();
+                    int layerWall = buckets.allocateLayers(0, 1);
+                    int layerCut = buckets.allocateLayers(2, 1);
+                    ByteBuffer wallImg = makeSolidRgba(16, 16, 210, 160, 110, 255);
+                    ByteBuffer cutImg = makeCutoutBorderRgba(64, 64, 40, 210, 90);
+                    try {
+                        buckets.uploadLayerRgba8(0, layerWall, wallImg, true);
+                        buckets.uploadLayerRgba8(2, layerCut, cutImg, true);
+                    } finally {
+                        MemoryUtil.memFree(wallImg);
+                        MemoryUtil.memFree(cutImg);
+                    }
+                    int matWall = pipeline.materialRegistry().registerOrUpdate(
+                        "test:fused_wall", 0, layerWall, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED,
+                        0.0f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+                    );
+                    int matCut = pipeline.materialRegistry().registerOrUpdate(
+                        "test:fused_cut", 2, layerCut, 1, 0.0f,
+                        MaterialEntryLayout.PBR_FLAG_ARRAY_BACKED
+                            | (buckets.isBucketCompressed(2) ? MaterialEntryLayout.PBR_FLAG_BC7 : 0),
+                        0.5f, 0xFFFF_FFFF, 0f, 0f, 1f, 1f
+                    );
+
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(13, 6)
+                    );
+                    long axPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    long subPtr = MemoryUtil.nmemAlloc(SubVoxelQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(
+                            axPtr, 2, 2, 4, 8, 6, 3, false,
+                            PackedAxisQuadLayout.packFlags(false, 1, false), matWall, 0, secId, 0
+                        );
+                        pipeline.uploadAxisQuads(secId, axPtr, 1, false, 3, false, 2f, 2f, 5f, 10f, 8f, 5f);
+
+                        SubVoxelQuadLayout.write(
+                            subPtr,
+                            11.0f, 2.0f, 5.0f,
+                            4.0f, 0.0f, 0.0f,
+                            0.0f, 4.0f, 0.0f,
+                            matCut,
+                            0f, 0f, 1f, 0f, 0f, 1f,
+                            2, secId, SubVoxelQuadLayout.FLAG_CUTOUT
+                        );
+                        pipeline.uploadSubVoxelQuads(secId, subPtr, 1, true);
+                    } finally {
+                        MemoryUtil.nmemFree(axPtr);
+                        MemoryUtil.nmemFree(subPtr);
+                    }
+
+                    double camX = 8.0, camY = 69.0, camZ = 16.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer fusedRgba = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer fusedDepth = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    ByteBuffer splitRgba = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer splitDepth = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        pipeline.setFusedResolveEnabled(true);
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, fusedRgba, fusedDepth
+                        );
+                        GL11C.glFinish();
+
+                        pipeline.setFusedResolveEnabled(false);
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 1, clearColorBuf, clearDepthBuf, splitRgba, splitDepth
+                        );
+                        GL11C.glFinish();
+
+                        int maxChannelDiff = 0;
+                        float maxDepthDiff = 0.0f;
+                        int nonSkyPixels = 0;
+                        for (int i = 0; i < WIDTH * HEIGHT; i++) {
+                            float dF = fusedDepth.get(i);
+                            float dS = splitDepth.get(i);
+                            float dDiff = Math.abs(dF - dS);
+                            if (dDiff > maxDepthDiff) {
+                                maxDepthDiff = dDiff;
+                            }
+                            if (dF < 0.9999f) {
+                                nonSkyPixels++;
+                            }
+                            int base = i * 4;
+                            for (int c = 0; c < 3; c++) {
+                                int diff = Math.abs((fusedRgba.get(base + c) & 0xFF) - (splitRgba.get(base + c) & 0xFF));
+                                if (diff > maxChannelDiff) {
+                                    maxChannelDiff = diff;
+                                }
+                            }
+                        }
+                        assertTrue(nonSkyPixels > 50, "Expected non-sky terrain pixels rendered");
+                        assertTrue(maxChannelDiff <= 2,
+                            "Fused vs Split RGBA max channel diff expected <= 2 (R11G11B10F quantization), got " + maxChannelDiff);
+                        assertTrue(maxDepthDiff < 1e-5f,
+                            "Fused vs Split depth max diff expected < 1e-5, got " + maxDepthDiff);
+                        assertSkyPixel(fusedRgba, fusedDepth, 2, HEIGHT - 2);
+                    } finally {
+                        MemoryUtil.memFree(fusedRgba);
+                        MemoryUtil.memFree(fusedDepth);
+                        MemoryUtil.memFree(splitRgba);
+                        MemoryUtil.memFree(splitDepth);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors in fused resolve parity test, got: "
+                        + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void fusedDirectResolveWorksWithSurfaceOnlyShaderPack(@TempDir Path tempDir) throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        Path packDir = tempDir.resolve("surface-only-pack");
+        Files.createDirectories(packDir.resolve("shaders"));
+        Files.writeString(packDir.resolve("pipeline.json"), """
+            {
+              "schemaVersion": 1,
+              "id": "surface-only-pack",
+              "name": "Surface Only Test Pack",
+              "version": "1.0.0",
+              "author": "Test",
+              "license": "MIT",
+              "surfaceShader": "shaders/surface_shade.glsl",
+              "hdrOutput": false
+            }
+            """);
+        Files.writeString(packDir.resolve("shaders/surface_shade.glsl"), """
+            vec3 irisPackShadeSurface(
+                vec3 albedoSrgb, vec3 normal, vec3 camRelPos, vec3 worldPos, vec2 light01,
+                bool emissive, bool noShade, bool isCutout, float skyBrightness, vec3 sunDir
+            ) {
+                return albedoSrgb * vec3(0.35, 0.55, 1.0);
+            }
+            """);
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-fused-surface-pack-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                LoadedShaderPack surfaceOnly = ShaderPackLoader.loadFromDirectory(packDir);
+                assertTrue(surfaceOnly.hasSurfaceShader());
+                assertFalse(surfaceOnly.hasPostShader());
+
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults().withShaderPack(surfaceOnly);
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    assertTrue(pipeline.isFusedResolveActive(),
+                        "Surface-only shaderpack must use fused direct resolve");
+
+                    int matWhite = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_white", 0.5f, 0.5f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matWhite, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+
+                        int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] blueTinted = unpackRgb(colorReadback, cx);
+                        assertTrue(blueTinted[2] > blueTinted[0] + 80,
+                            "Expected surface-only pack blue tint in fused direct mode, got "
+                                + java.util.Arrays.toString(blueTinted));
+
+                        LoadedShaderPack makeup = ShaderPackLoader.loadFromClasspath(
+                            "makeup-ultra-fast", MvpPipelineHeadlessTest.class.getClassLoader()
+                        );
+                        pipeline.reloadShaderPack(makeup);
+                        assertFalse(pipeline.isFusedResolveActive(),
+                            "Pack with postShader must switch automatically to Split HDR Resolve + Composite");
+
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 1, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+                        int[] postRgb = unpackRgb(colorReadback, cx);
+                        assertTrue(postRgb[0] > 120 && postRgb[1] > 120 && postRgb[2] > 120,
+                            "Expected post-composite pack to render bright white quad, got "
+                                + java.util.Arrays.toString(postRgb));
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
             }
         } finally {
             if (window != 0L) {

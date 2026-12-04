@@ -1090,6 +1090,7 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setFastStateGuard(true);
             this.pipeline.setDebugGroupsEnabled(IrisOptimizeBootstrap.isGlDebugEnabled());
             this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled() || cfg.isProfileLog());
+            this.pipeline.setFusedResolveEnabled(cfg.isFusedResolve());
             this.pipeline.setHiZCullingEnabled(cfg.isHiZCulling());
             this.pipeline.setLeafSolidifyDistance(cfg.leafSolidifyDistance());
             this.pipeline.setStochasticAlphaEnabled(cfg.isStochasticAlpha());
@@ -1268,6 +1269,10 @@ public final class IrisOptimizeWorldRenderer {
         IrisOptimizeConfig cfg = getOrLoadConfig();
         cfg.setFusedResolve(enabled);
         cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setFusedResolveEnabled(enabled);
+        }
     }
 
     public void setHiZCullingEnabled(boolean enabled) {

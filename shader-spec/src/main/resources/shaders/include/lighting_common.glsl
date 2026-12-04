@@ -15,6 +15,12 @@ fp16 computeMvpDirectionalShade(fp16vec3 normal, fp16vec3 sunDir, fp16 sunIntens
 }
 
 // Vanilla 6-direction cube face lighting (+Y:1.0, +-Z:0.8, +-X:0.6, -Y:0.5)
+fp16 computeVanillaDirectionalShadeUnit(fp16vec3 unitNormal) {
+    fp16vec3 n2 = unitNormal * unitNormal;
+    fp16 yShade = (unitNormal.y >= fp16(0.0)) ? fp16(1.0) : fp16(0.5);
+    return n2.x * fp16(0.6) + n2.z * fp16(0.8) + n2.y * yShade;
+}
+
 fp16 computeVanillaDirectionalShade(fp16vec3 normal) {
     vec3 n = normalize(vec3(normal));
     vec3 n2 = n * n;
@@ -114,8 +120,13 @@ vec2 sampleSparseVoxelLight(
     if (u_SectionGridMask.w == 0) {
         return fallbackLight01;
     }
-    float nLen = length(normal);
-    vec3 safeNormal = (nLen > 1e-5) ? (normal / nLen) : vec3(0.0, 1.0, 0.0);
+    vec3 safeNormal;
+    if (isAxisQuad) {
+        safeNormal = normal;
+    } else {
+        float nLenSq = dot(normal, normal);
+        safeNormal = (nLenSq > 1e-10) ? (normal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+    }
     vec3 samplePos = localHit + safeNormal * 0.5;
     vec3 p = samplePos - 0.5;
     ivec3 baseLocal = ivec3(floor(p));
@@ -187,20 +198,36 @@ vec2 sampleSparseVoxelLight(
         return mix(mix(c00, c10, fu), mix(c01, c11, fu), fv);
     }
 
-    if (all(greaterThanEqual(baseLocal, ivec3(0)))
-        && all(lessThanEqual(baseLocal, ivec3(14)))) {
-        if ((curSec.lightEntry & 0x80000000u) == 0u) {
-            return vec2(unpackUniformSectionLight(curSec.lightEntry));
+    ivec3 minSubSecCoord = (curSec.origin + baseLocal) >> 4;
+    ivec3 maxSubSecCoord = (curSec.origin + baseLocal + ivec3(1)) >> 4;
+    if (all(equal(minSubSecCoord, maxSubSecCoord))) {
+        SectionInfo targetSec;
+        if (all(equal(minSubSecCoord, curSecCoord))) {
+            targetSec = curSec;
+        } else {
+            ivec3 gridCoord = minSubSecCoord & u_SectionGridMask.xyz;
+            uint targetSecId = texelFetch(u_SectionGrid, gridCoord, 0).r;
+            if (targetSecId == 0u) {
+                return fallbackLight01;
+            }
+            targetSec = b_Sections[targetSecId];
+            if (!all(equal(targetSec.origin, minSubSecCoord << 4))) {
+                return fallbackLight01;
+            }
         }
-        uint pageBase = (curSec.lightEntry & 0x7FFFFFFFu) * 1024u;
-        vec2 c000 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 0, 0));
-        vec2 c100 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 0, 0));
-        vec2 c010 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 1, 0));
-        vec2 c110 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 1, 0));
-        vec2 c001 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 0, 1));
-        vec2 c101 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 0, 1));
-        vec2 c011 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(0, 1, 1));
-        vec2 c111 = fetchPageLightVoxel(pageBase, baseLocal + ivec3(1, 1, 1));
+        if ((targetSec.lightEntry & 0x80000000u) == 0u) {
+            return vec2(unpackUniformSectionLight(targetSec.lightEntry));
+        }
+        uint pageBase = (targetSec.lightEntry & 0x7FFFFFFFu) * 1024u;
+        ivec3 localBase = (curSec.origin + baseLocal) & 15;
+        vec2 c000 = fetchPageLightVoxel(pageBase, localBase + ivec3(0, 0, 0));
+        vec2 c100 = fetchPageLightVoxel(pageBase, localBase + ivec3(1, 0, 0));
+        vec2 c010 = fetchPageLightVoxel(pageBase, localBase + ivec3(0, 1, 0));
+        vec2 c110 = fetchPageLightVoxel(pageBase, localBase + ivec3(1, 1, 0));
+        vec2 c001 = fetchPageLightVoxel(pageBase, localBase + ivec3(0, 0, 1));
+        vec2 c101 = fetchPageLightVoxel(pageBase, localBase + ivec3(1, 0, 1));
+        vec2 c011 = fetchPageLightVoxel(pageBase, localBase + ivec3(0, 1, 1));
+        vec2 c111 = fetchPageLightVoxel(pageBase, localBase + ivec3(1, 1, 1));
 
         vec2 c00 = mix(c000, c100, f.x);
         vec2 c10 = mix(c010, c110, f.x);
