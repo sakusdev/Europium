@@ -818,14 +818,26 @@ public final class IrisOptimizeWorldRenderer {
         float partialTick = mc.getTimer().getGameTimeDeltaPartialTick(true);
         int currTick = level != null ? (int) level.getGameTime() : 0;
         float sunAngle = level != null ? level.getSunAngle(partialTick) : 0.35f;
-        float sunDirX = (float) -Math.sin(sunAngle);
-        float sunDirY = (float) Math.cos(sunAngle);
-        float sunDirZ = 0.25f;
+        float rawSx = (float) -Math.sin(sunAngle);
+        float rawSy = (float) Math.cos(sunAngle);
+        float rawSz = 0.25f;
+        float invSunLen = 1.0f / (float) Math.sqrt(rawSx * rawSx + rawSy * rawSy + rawSz * rawSz);
+        float sunDirX = rawSx * invSunLen;
+        float sunDirY = rawSy * invSunLen;
+        float sunDirZ = rawSz * invSunLen;
         float skyBrightness = level != null ? level.getSkyDarken(partialTick) : 1.0f;
 
         MvpRenderPipeline active = ensurePipelineInitialized();
         if (active == null) {
             return;
+        }
+        if (level != null && mc.gameRenderer != null) {
+            getOrCreateMcBridgeHelper().updateWorldEnvironmentAndDynamicLights(
+                active,
+                mc.gameRenderer.getMainCamera(),
+                level,
+                partialTick
+            );
         }
         if (renderSectionManager != null) {
             if (cachedVisibilityManager != renderSectionManager) {
@@ -1266,6 +1278,8 @@ public final class IrisOptimizeWorldRenderer {
 
     public ShaderPackApplyResult applyShaderPack(String packSpec) {
         IrisOptimizeConfig cfg = getOrLoadConfig();
+        String prevId = IrisOptimizeConfig.normalizePackId(getActiveShaderPackId());
+        boolean wasDefault = "default".equals(prevId);
         String normalizedId = IrisOptimizeConfig.normalizePackId(packSpec);
         long t0 = System.nanoTime();
         try {
@@ -1284,6 +1298,44 @@ public final class IrisOptimizeWorldRenderer {
             if (!"default".equals(persistedId)) {
                 this.lastNonDefaultShaderPack = persistedId;
             }
+            if (loaded != null && wasDefault) {
+                if (loaded.hasSkyShader()) {
+                    cfg.setAtmosphereClouds(true);
+                }
+                cfg.setClusteredLights(true);
+                cfg.setHybridShadows(true);
+                cfg.setTranslucentPass(true);
+                IrisOptimizeBootstrap.setTranslucentPassEnabled(true);
+                if (active != null) {
+                    if (loaded.hasSkyShader()) {
+                        active.setAtmosphereCloudsEnabled(true);
+                    }
+                    active.setClusteredLightsEnabled(true);
+                    active.setHybridShadowsEnabled(true);
+                    active.setMotionVrsEnabled(true);
+                    active.setTranslucentPassEnabled(true);
+                }
+            } else if ("default".equals(persistedId) && !wasDefault) {
+                cfg.setAtmosphereClouds(false);
+                cfg.setClusteredLights(false);
+                cfg.setHybridShadows(false);
+                cfg.setTranslucentPass(false);
+                cfg.setTaauDrs(false);
+                IrisOptimizeBootstrap.setTranslucentPassEnabled(false);
+                if (active != null) {
+                    active.setAtmosphereCloudsEnabled(false);
+                    active.setClusteredLightsEnabled(false);
+                    active.setHybridShadowsEnabled(false);
+                    active.setMotionVrsEnabled(false);
+                    active.setTranslucentPassEnabled(false);
+                    active.setTaauDrsEnabled(false);
+                }
+            } else if (loaded != null && loaded.hasSkyShader() && !cfg.isAtmosphereClouds()) {
+                cfg.setAtmosphereClouds(true);
+                if (active != null) {
+                    active.setAtmosphereCloudsEnabled(true);
+                }
+            }
             cfg.setShaderPack(persistedId);
             cfg.save();
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
@@ -1295,6 +1347,13 @@ public final class IrisOptimizeWorldRenderer {
             LOGGER.warn("Failed to apply shaderpack '{}': {}", packSpec, ex.getMessage());
             return new ShaderPackApplyResult(false, normalizedId, normalizedId, elapsedMs, "Failed: " + ex.getMessage());
         }
+    }
+
+    public boolean shouldSuppressVanillaClouds() {
+        MvpRenderPipeline active = this.pipeline;
+        return active != null
+            && active.isCustomSkyActive()
+            && active.environmentState().dimensionId() == 0.0f;
     }
 
     public ShaderPackApplyResult toggleShaderPackQuick() {

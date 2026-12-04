@@ -14,6 +14,7 @@ public final class LoadedShaderPack {
     private final String sourceDescription;
     private final String surfaceShaderSource;
     private final String postShaderSource;
+    private final String skyShaderSource;
     private final Map<String, String> includeFiles;
 
     public LoadedShaderPack(
@@ -23,10 +24,22 @@ public final class LoadedShaderPack {
         String postShaderSource,
         Map<String, String> includeFiles
     ) {
+        this(manifest, sourceDescription, surfaceShaderSource, postShaderSource, null, includeFiles);
+    }
+
+    public LoadedShaderPack(
+        ShaderPackManifest manifest,
+        String sourceDescription,
+        String surfaceShaderSource,
+        String postShaderSource,
+        String skyShaderSource,
+        Map<String, String> includeFiles
+    ) {
         this.manifest = Objects.requireNonNull(manifest, "manifest");
         this.sourceDescription = sourceDescription != null ? sourceDescription : manifest.id();
         this.surfaceShaderSource = surfaceShaderSource;
         this.postShaderSource = postShaderSource;
+        this.skyShaderSource = skyShaderSource;
         this.includeFiles = includeFiles == null
             ? Map.of()
             : Collections.unmodifiableMap(new LinkedHashMap<>(includeFiles));
@@ -48,12 +61,20 @@ public final class LoadedShaderPack {
         return postShaderSource != null && !postShaderSource.isBlank();
     }
 
+    public boolean hasSkyShader() {
+        return skyShaderSource != null && !skyShaderSource.isBlank();
+    }
+
     public String surfaceShaderSource() {
         return surfaceShaderSource;
     }
 
     public String postShaderSource() {
         return postShaderSource;
+    }
+
+    public String skyShaderSource() {
+        return skyShaderSource;
     }
 
     public Map<String, String> includeFiles() {
@@ -76,6 +97,9 @@ public final class LoadedShaderPack {
         }
         if ("post_composite.glsl".equals(normalized) && hasPostShader()) {
             return postShaderSource;
+        }
+        if ("sky_shade.glsl".equals(normalized) && hasSkyShader()) {
+            return skyShaderSource;
         }
         String direct = includeFiles.get(normalized);
         if (direct != null) {
@@ -105,6 +129,14 @@ public final class LoadedShaderPack {
         LinkedHashMap<String, String> merged = new LinkedHashMap<>(manifest.defines());
         if (hasPostShader()) {
             merged.put("IRIS_SHADERPACK_POST_COMPOSITE", "1");
+        }
+        return Collections.unmodifiableMap(merged);
+    }
+
+    public Map<String, String> buildSkyDefines() {
+        LinkedHashMap<String, String> merged = new LinkedHashMap<>(manifest.defines());
+        if (hasSkyShader()) {
+            merged.put("IRIS_SHADERPACK_SKY_SHADE", "1");
         }
         return Collections.unmodifiableMap(merged);
     }

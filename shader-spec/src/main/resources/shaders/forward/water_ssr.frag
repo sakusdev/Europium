@@ -7,6 +7,7 @@
 layout(binding = 0) uniform sampler2D u_BlockAtlas;
 layout(binding = 1) uniform sampler2D u_HdrColorTex;
 layout(binding = 2) uniform sampler2D u_DepthBuffer;
+layout(binding = 3) uniform sampler2D u_SkyLutTex;
 
 layout(location = 0) in vec3 v_CamRelPos;
 layout(location = 1) in vec3 v_Normal;
@@ -37,9 +38,17 @@ void main() {
     fp16vec3 lightCol = computeVanillaLightmapColor(fp16(light01.x), fp16(light01.y), skyB);
     vec3 baseWater = texel.rgb * v_TintAndFlags * vec3(lightCol);
 
-    // Compact 12-step screen-space reflection raymarch
+    // Compact 12-step screen-space reflection raymarch with Sky LUT fallback
     vec3 R = reflect(-V, N);
-    vec3 ssrColor = vec3(0.45, 0.65, 0.92) * clamp(u_Frame.sunDirAndIntensity.w, 0.15, 1.0);
+    vec3 ssrColor;
+    if (u_Env.featureFlags.x >= 0.5) {
+        float az = atan(R.x, -R.z);
+        float el = asin(clamp(R.y, -1.0, 1.0));
+        vec2 lutUv = vec2(az / 6.2831853 + 0.5, el / 3.14159265 + 0.5);
+        ssrColor = textureLod(u_SkyLutTex, lutUv, 0.0).rgb;
+    } else {
+        ssrColor = max(u_Env.skyColorAndRain.rgb, vec3(0.18, 0.30, 0.52)) * clamp(u_Frame.sunDirAndIntensity.w, 0.15, 1.0);
+    }
     vec2 hitUv = vec2(-1.0);
     for (int i = 1; i <= 12; i++) {
         float t = float(i) * 0.65;

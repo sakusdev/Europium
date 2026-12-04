@@ -20,6 +20,21 @@ layout(std140, binding = 0) uniform FrameUBO {
     uint  frameIndex;
 } u_Frame;
 
+layout(std140, binding = 2) uniform EnvironmentUBO {
+    vec4 skyColorAndRain;
+    vec4 fogColorAndThunder;
+    vec4 sunColorAndDayTime;
+    vec4 moonDirAndPhase;
+    vec4 eyeAndDimension;
+    vec4 heldLightMainPosRange;
+    vec4 heldLightMainColorInt;
+    vec4 heldLightOffPosRange;
+    vec4 heldLightOffColorInt;
+    vec4 cameraDirAndWetness;
+    vec4 fogAndVision;
+    vec4 featureFlags;
+} u_Env;
+
 struct SectionInfo {
     ivec3 origin;
     uint  lightEntry;

@@ -2,10 +2,108 @@
 #include "include/common_structs.glsl"
 
 // Pass 7a Sky Rayleigh + Mie Scattering LUT (256x128 RGBA16F, SPEC §6 Pass 7: 0 SSBO, 1 Img unit).
+// Handles Overworld day/sunset/night/stars/rain, Nether atmospheric dome, End nebula/stars,
+// and delegates to shaderpack `shaders/sky_shade.glsl` when IRIS_SHADERPACK_SKY_SHADE is defined.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba16f, binding = 0) writeonly uniform image2D u_SkyLutOut;
+
+#ifdef IRIS_SHADERPACK_SKY_SHADE
+#include "shaderpack/sky_shade.glsl"
+#endif
+
+float defaultSkyHash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p.zxy, p.yxz + 19.19);
+    return fract(p.x * p.y * p.z);
+}
+
+vec3 defaultRenderSky(
+    vec3 rayDir,
+    vec3 sunDir,
+    vec3 moonDir,
+    float skyBrightness,
+    float rainStrength,
+    float timeSec
+) {
+    float dimId = u_Env.eyeAndDimension.w;
+    float fluid = u_Env.eyeAndDimension.z;
+    if (fluid > 1.5 && fluid < 2.5) {
+        return vec3(0.85, 0.22, 0.04);
+    }
+    if (dimId < -0.5) {
+        // Nether atmospheric fog dome
+        vec3 baseFog = max(u_Env.fogColorAndThunder.rgb, vec3(0.08, 0.02, 0.02));
+        float vertical = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
+        return mix(baseFog * 0.45, baseFog * 1.15 + vec3(0.10, 0.02, 0.01), vertical);
+    }
+    if (dimId > 0.5) {
+        // End void & nebula + cosmic stars
+        float horizonGlow = exp(-abs(rayDir.y) * 5.0);
+        vec3 endCol = vec3(0.022, 0.014, 0.036) + vec3(0.09, 0.04, 0.14) * horizonGlow;
+        vec3 starCell = floor(rayDir * 240.0);
+        float sh = defaultSkyHash31(starCell);
+        if (sh > 0.993) {
+            float twinkle = 0.65 + 0.35 * sin(timeSec * 2.0 + sh * 100.0);
+            endCol += vec3(0.75, 0.65, 1.0) * smoothstep(0.993, 0.999, sh) * twinkle;
+        }
+        return endCol;
+    }
+
+    float dayFactor = smoothstep(-0.08, 0.28, sunDir.y);
+    float sunsetBand = exp(-abs(sunDir.y) * 6.5) * (1.0 - rainStrength * 0.85);
+    float nightFactor = smoothstep(0.08, -0.22, sunDir.y);
+
+    vec3 dayZenith = vec3(0.14, 0.38, 0.86);
+    vec3 dayHorizon = mix(vec3(0.55, 0.76, 0.98), max(u_Env.skyColorAndRain.rgb, vec3(0.30)), 0.35);
+    vec3 sunsetHorizon = vec3(1.15, 0.48, 0.20);
+    vec3 sunsetZenith = vec3(0.18, 0.22, 0.44);
+    vec3 nightZenith = vec3(0.012, 0.018, 0.042);
+    vec3 nightHorizon = vec3(0.035, 0.050, 0.095);
+
+    vec3 zenith = mix(nightZenith, dayZenith, dayFactor);
+    vec3 horizon = mix(nightHorizon, dayHorizon, dayFactor);
+    zenith = mix(zenith, sunsetZenith, sunsetBand * 0.65);
+    horizon = mix(horizon, sunsetHorizon, sunsetBand * 0.85);
+
+    float upFactor = pow(clamp(rayDir.y, 0.0, 1.0), 0.52);
+    float downBlend = smoothstep(-0.35, 0.02, rayDir.y);
+    vec3 skyCol = mix(horizon * 0.42, mix(horizon, zenith, upFactor), downBlend);
+
+    // Rain & thunder overcast tint
+    float overcast = clamp(rainStrength * 0.78 + u_Env.fogColorAndThunder.w * 0.22, 0.0, 0.95);
+    vec3 rainCol = mix(vec3(0.04, 0.05, 0.07), vec3(0.34, 0.38, 0.44), dayFactor);
+    skyCol = mix(skyCol, mix(rainCol, rainCol * 1.15, 1.0 - upFactor), overcast);
+
+    // Sun glow + disc
+    float mu = max(dot(rayDir, sunDir), 0.0);
+    float mieGlow = (pow(mu, 10.0) * 0.28 + pow(mu, 96.0) * 0.85) * (1.0 - overcast * 0.85);
+    float sunDisc = smoothstep(0.9982, 0.9994, mu) * (1.0 - overcast * 0.92) * smoothstep(-0.12, 0.05, sunDir.y);
+    vec3 sunTint = mix(vec3(1.15, 0.48, 0.20), u_Env.sunColorAndDayTime.rgb, smoothstep(0.0, 0.35, max(sunDir.y, 0.0)));
+    skyCol += sunTint * (mieGlow * 0.75 + sunDisc * 3.5);
+
+    // Moon glow + disc
+    float muMoon = max(dot(rayDir, moonDir), 0.0);
+    float moonDisc = smoothstep(0.9985, 0.9995, muMoon) * nightFactor * (1.0 - overcast * 0.9);
+    float moonHalo = pow(muMoon, 32.0) * 0.14 * nightFactor * (1.0 - overcast * 0.85);
+    skyCol += vec3(0.68, 0.78, 0.98) * (moonHalo + moonDisc * 1.3);
+
+    // Night stars
+    if (nightFactor > 0.02 && rayDir.y > 0.02) {
+        vec3 starGrid = floor(rayDir * 260.0);
+        float sh = defaultSkyHash31(starGrid);
+        if (sh > 0.9945) {
+            float starVal = smoothstep(0.9945, 0.9995, sh) * nightFactor * (1.0 - overcast) * smoothstep(0.02, 0.22, rayDir.y);
+            skyCol += vec3(0.85, 0.90, 1.0) * starVal * 0.95;
+        }
+    }
+
+    if (fluid > 0.5 && fluid < 1.5) {
+        skyCol = mix(skyCol, vec3(0.06, 0.20, 0.40) * skyBrightness, 0.65);
+    }
+    return max(skyCol, vec3(0.0));
+}
 
 void main() {
     ivec2 dims = imageSize(u_SkyLutOut);
@@ -19,25 +117,19 @@ void main() {
     float cosEl = cos(elevation);
     vec3 viewDir = normalize(vec3(cosEl * sin(azimuth), sin(elevation), -cosEl * cos(azimuth)));
 
-    vec3 sunDir = normalize(max(abs(u_Frame.sunDirAndIntensity.xyz), vec3(0.0)) * sign(u_Frame.sunDirAndIntensity.xyz) + vec3(0.0, 1e-4, 0.0));
-    if (length(u_Frame.sunDirAndIntensity.xyz) > 1e-4) {
-        sunDir = normalize(u_Frame.sunDirAndIntensity.xyz);
-    } else {
-        sunDir = vec3(0.35, 0.85, 0.39);
-    }
-
-    float sunElev = clamp(sunDir.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 rawSun = u_Frame.sunDirAndIntensity.xyz;
+    vec3 sunDir = (length(rawSun) > 1e-4) ? normalize(rawSun) : vec3(0.35, 0.85, 0.39);
+    vec3 rawMoon = u_Env.moonDirAndPhase.xyz;
+    vec3 moonDir = (length(rawMoon) > 1e-4) ? normalize(rawMoon) : -sunDir;
     float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
+    float rain = clamp(u_Env.skyColorAndRain.w, 0.0, 1.0);
+    float timeSec = (float(u_Frame.currTick) + u_Frame.partialTick) * 0.05;
+    vec3 camWorld = vec3(u_Frame.camBlock) + u_Frame.camFrac;
 
-    vec3 zenithCol = mix(vec3(0.02, 0.03, 0.08), vec3(0.18, 0.42, 0.88), sunElev) * skyB;
-    vec3 horizonCol = mix(vec3(0.08, 0.10, 0.18), vec3(0.58, 0.76, 0.96), sunElev) * skyB;
-    float upFactor = pow(clamp(viewDir.y, 0.0, 1.0), 0.55);
-    vec3 skyCol = mix(horizonCol, zenithCol, upFactor);
-
-    float mu = max(dot(viewDir, sunDir), 0.0);
-    float miePhase = pow(mu, 16.0) * 0.35 + pow(mu, 128.0) * 1.4;
-    vec3 sunTint = mix(vec3(1.0, 0.45, 0.2), vec3(1.0, 0.96, 0.88), clamp(sunDir.y * 2.0, 0.0, 1.0));
-    skyCol += sunTint * (miePhase * skyB);
-
+#ifdef IRIS_SHADERPACK_SKY_SHADE
+    vec3 skyCol = irisPackShadeSky(viewDir, sunDir, moonDir, skyB, rain, timeSec, camWorld);
+#else
+    vec3 skyCol = defaultRenderSky(viewDir, sunDir, moonDir, skyB, rain, timeSec);
+#endif
     imageStore(u_SkyLutOut, px, vec4(max(skyCol, vec3(0.0)), 1.0));
 }

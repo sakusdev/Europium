@@ -29,6 +29,7 @@ class ShaderPackLoaderTest {
               "upstreamUrl": "https://example.com/demo",
               "surfaceShader": "shaders/surface_shade.glsl",
               "postShader": "shaders/post_composite.glsl",
+              "skyShader": "shaders/sky_shade.glsl",
               "hdrOutput": true,
               "defines": {
                 "TONEMAP_MODE": 2,
@@ -42,6 +43,7 @@ class ShaderPackLoaderTest {
         assertEquals(1, manifest.schemaVersion());
         assertEquals("demo-pack", manifest.id());
         assertEquals("Demo Pack", manifest.name());
+        assertEquals("shaders/sky_shade.glsl", manifest.skyShader());
         assertTrue(manifest.hdrOutput());
         assertEquals("2", manifest.defines().get("TONEMAP_MODE"));
         assertEquals("1", manifest.defines().get("USE_BLOOM"));
@@ -72,23 +74,32 @@ class ShaderPackLoaderTest {
               "name": "My Dir Pack",
               "surfaceShader": "shaders/surface_shade.glsl",
               "postShader": "shaders/post_composite.glsl",
+              "skyShader": "shaders/sky_shade.glsl",
               "defines": { "MY_DEF": 7 }
             }
             """, StandardCharsets.UTF_8);
         Files.writeString(dirPack.resolve("shaders/surface_shade.glsl"), "#include \"lib/helper.glsl\"\n", StandardCharsets.UTF_8);
         Files.writeString(dirPack.resolve("shaders/lib/helper.glsl"), "// helper\n", StandardCharsets.UTF_8);
         Files.writeString(dirPack.resolve("shaders/post_composite.glsl"), "// post\n", StandardCharsets.UTF_8);
+        Files.writeString(dirPack.resolve("shaders/sky_shade.glsl"), "// sky\n", StandardCharsets.UTF_8);
 
         LoadedShaderPack loadedDir = ShaderPackLoader.loadFromDirectory(dirPack);
         assertTrue(loadedDir.hasSurfaceShader());
         assertTrue(loadedDir.hasPostShader());
+        assertTrue(loadedDir.hasSkyShader());
         assertNotNull(loadedDir.resolveShaderpackInclude("lib/helper.glsl"));
+        assertEquals("// sky\n", loadedDir.resolveShaderpackInclude("sky_shade.glsl"));
         Map<String, String> resolveDefines = loadedDir.buildResolveDefines(Map.of("SINGLE_BUCKET_ID", "0"));
         assertEquals("1", resolveDefines.get("IRIS_SHADERPACK_SURFACE_SHADE"));
         assertEquals("1", resolveDefines.get("IRIS_SHADERPACK_HDR_OUTPUT"));
         assertEquals("7", resolveDefines.get("MY_DEF"));
         assertEquals("0", resolveDefines.get("SINGLE_BUCKET_ID"));
         assertEquals("1", loadedDir.buildCompositeDefines().get("IRIS_SHADERPACK_POST_COMPOSITE"));
+        assertEquals("1", loadedDir.buildSkyDefines().get("IRIS_SHADERPACK_SKY_SHADE"));
+
+        LoadedShaderPack classpathPack = ShaderPackLoader.resolvePack("makeup-ultra-fast", List.of(), getClass().getClassLoader());
+        assertNotNull(classpathPack);
+        assertTrue(classpathPack.hasSkyShader(), "Built-in makeup-ultra-fast should include skyShader");
 
         // Wrapped zip archive (zip-pack/pipeline.json + zip-pack/shaders/...)
         Path zipPath = packsDir.resolve("zipped-pack.zip");

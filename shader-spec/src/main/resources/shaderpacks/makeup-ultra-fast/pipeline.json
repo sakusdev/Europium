@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/javiergcim/MakeUpUltraFast",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": true,
   "defines": {
     "MAKEUP_SHARPEN": 1

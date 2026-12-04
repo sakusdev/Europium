@@ -5,11 +5,15 @@ import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
 import com.irisoptimize.bridge.mixin.SpriteContentsAccessor;
 import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
+import com.irisoptimize.pipeline.light.ClusteredLightManager;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.section.WorldEnvironmentState;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
 import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
@@ -21,11 +25,33 @@ import net.minecraft.client.resources.metadata.animation.AnimationMetadataSectio
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ExperienceOrb;
+import net.minecraft.world.entity.GlowSquid;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.animal.allay.Allay;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.monster.Blaze;
+import net.minecraft.world.entity.monster.MagmaCube;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.AbstractHurtingProjectile;
+import net.minecraft.world.entity.projectile.SpectralArrow;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
@@ -48,8 +74,11 @@ final class MinecraftTextureAndBiomeBridge {
     }
 
     private final BlockPos.MutableBlockPos biomeMutablePos = new BlockPos.MutableBlockPos();
+    private final BlockPos.MutableBlockPos eyeLightPos = new BlockPos.MutableBlockPos();
     private final int[] biomeGridGrass = new int[25];
     private final int[] biomeGridFoliage = new int[25];
+    private final float[] itemLightScratch = new float[5];
+    private float wetness;
 
     boolean extractChunkBiomeColorsIfNeeded(
         MvpRenderPipeline active,
@@ -375,5 +404,301 @@ final class MinecraftTextureAndBiomeBridge {
             updated++;
         }
         return updated;
+    }
+
+    void updateWorldEnvironmentAndDynamicLights(
+        MvpRenderPipeline active,
+        Camera camera,
+        ClientLevel level,
+        float partialTick
+    ) {
+        if (active == null || level == null || camera == null) {
+            return;
+        }
+        WorldEnvironmentState env = active.environmentState();
+
+        Vec3 camPos = camera.getPosition();
+        double camX = camPos.x;
+        double camY = camPos.y;
+        double camZ = camPos.z;
+
+        float rainStrength = level.getRainLevel(partialTick);
+        float thunderStrength = level.getThunderLevel(partialTick);
+        if (rainStrength > wetness) {
+            wetness = Math.min(1.0f, wetness + 0.01f);
+        } else {
+            wetness = Math.max(0.0f, wetness - 0.002f);
+        }
+
+        Vec3 skyVec = level.getSkyColor(camPos, partialTick);
+        float[] fogRgba = RenderSystem.getShaderFogColor();
+        float fogR = fogRgba != null && fogRgba.length >= 3 ? fogRgba[0] : (float) skyVec.x;
+        float fogG = fogRgba != null && fogRgba.length >= 3 ? fogRgba[1] : (float) skyVec.y;
+        float fogB = fogRgba != null && fogRgba.length >= 3 ? fogRgba[2] : (float) skyVec.z;
+        env.setSkyAndWeather(
+            (float) skyVec.x,
+            (float) skyVec.y,
+            (float) skyVec.z,
+            rainStrength,
+            fogR,
+            fogG,
+            fogB,
+            thunderStrength,
+            wetness
+        );
+
+        float sunAngle = level.getSunAngle(partialTick);
+        float rawSx = (float) -Math.sin(sunAngle);
+        float rawSy = (float) Math.cos(sunAngle);
+        float rawSz = 0.25f;
+        float invLen = 1.0f / (float) Math.sqrt(rawSx * rawSx + rawSy * rawSy + rawSz * rawSz);
+        float sunDirX = rawSx * invLen;
+        float sunDirY = rawSy * invLen;
+        float sunDirZ = rawSz * invLen;
+
+        float dayFactor = Math.max(0.0f, Math.min(1.0f, (sunDirY + 0.1f) * 2.5f));
+        float sunR = 1.0f;
+        float sunG = 0.58f + 0.38f * dayFactor;
+        float sunB = 0.34f + 0.54f * dayFactor;
+        float dayTimeNorm = (level.getDayTime() % 24000L) / 24000.0f;
+        float dimId = 0.0f;
+        if (level.dimension() == Level.NETHER) {
+            dimId = -1.0f;
+        } else if (level.dimension() == Level.END) {
+            dimId = 1.0f;
+        }
+        env.setCelestialAndDimension(
+            sunR,
+            sunG,
+            sunB,
+            dayTimeNorm,
+            -sunDirX,
+            -sunDirY,
+            -sunDirZ,
+            level.getMoonPhase(),
+            dimId
+        );
+
+        FogType fluid = camera.getFluidInCamera();
+        float fluidId = switch (fluid) {
+            case WATER -> 1.0f;
+            case LAVA -> 2.0f;
+            case POWDER_SNOW -> 3.0f;
+            default -> 0.0f;
+        };
+        eyeLightPos.set((int) Math.floor(camX), (int) Math.floor(camY), (int) Math.floor(camZ));
+        float eyeSky = level.getBrightness(LightLayer.SKY, eyeLightPos) / 15.0f;
+        float eyeBlock = level.getBrightness(LightLayer.BLOCK, eyeLightPos) / 15.0f;
+
+        Minecraft mc = Minecraft.getInstance();
+        Player localPlayer = mc != null ? mc.player : null;
+        float nightVision = (localPlayer != null && localPlayer.hasEffect(MobEffects.NIGHT_VISION)) ? 1.0f : 0.0f;
+        float darkness = (localPlayer != null && localPlayer.hasEffect(MobEffects.DARKNESS)) ? 1.0f : 0.0f;
+        Vector3f look = camera.getLookVector();
+        env.setEyeAndVision(
+            eyeSky,
+            eyeBlock,
+            fluidId,
+            look.x,
+            look.y,
+            look.z,
+            RenderSystem.getShaderFogStart(),
+            RenderSystem.getShaderFogEnd(),
+            nightVision,
+            darkness
+        );
+
+        if (!active.isClusteredLightsEnabled()) {
+            env.clearHeldLights();
+            return;
+        }
+
+        // Handheld dynamic lights (1st/3rd person)
+        env.clearHeldLights();
+        boolean firstPerson = !camera.isDetached();
+        if (localPlayer != null) {
+            Vector3f left = camera.getLeftVector();
+            Vector3f up = camera.getUpVector();
+            if (classifyItemLight(localPlayer.getMainHandItem(), itemLightScratch)) {
+                float lx;
+                float ly;
+                float lz;
+                if (firstPerson) {
+                    lx = look.x * 0.45f - left.x * 0.30f - up.x * 0.16f;
+                    ly = look.y * 0.45f - left.y * 0.30f - up.y * 0.16f;
+                    lz = look.z * 0.45f - left.z * 0.30f - up.z * 0.16f;
+                } else {
+                    lx = (float) (localPlayer.getX() - camX);
+                    ly = (float) (localPlayer.getEyeY() - 0.35 - camY);
+                    lz = (float) (localPlayer.getZ() - camZ);
+                }
+                env.setHeldLightMain(
+                    lx,
+                    ly,
+                    lz,
+                    itemLightScratch[3],
+                    itemLightScratch[0],
+                    itemLightScratch[1],
+                    itemLightScratch[2],
+                    itemLightScratch[4]
+                );
+            }
+            if (classifyItemLight(localPlayer.getOffhandItem(), itemLightScratch)) {
+                float lx;
+                float ly;
+                float lz;
+                if (firstPerson) {
+                    lx = look.x * 0.45f + left.x * 0.30f - up.x * 0.16f;
+                    ly = look.y * 0.45f + left.y * 0.30f - up.y * 0.16f;
+                    lz = look.z * 0.45f + left.z * 0.30f - up.z * 0.16f;
+                } else {
+                    lx = (float) (localPlayer.getX() - camX);
+                    ly = (float) (localPlayer.getEyeY() - 0.35 - camY);
+                    lz = (float) (localPlayer.getZ() - camZ);
+                }
+                env.setHeldLightOff(
+                    lx,
+                    ly,
+                    lz,
+                    itemLightScratch[3],
+                    itemLightScratch[0],
+                    itemLightScratch[1],
+                    itemLightScratch[2],
+                    itemLightScratch[4]
+                );
+            }
+        }
+
+        // World entity & dropped-item dynamic lights via ClusteredLightManager (binding 0..24x16x9)
+        ClusteredLightManager lightMgr = active.clusteredLightManager();
+        lightMgr.beginFrameLights();
+        for (Entity entity : level.entitiesForRendering()) {
+            if (lightMgr.lightCount() >= ClusteredLightManager.MAX_LIGHTS) {
+                break;
+            }
+            float rx = (float) (entity.getX() - camX);
+            float ry = (float) (entity.getY() + entity.getBbHeight() * 0.5 - camY);
+            float rz = (float) (entity.getZ() - camZ);
+            float distSq = rx * rx + ry * ry + rz * rz;
+            if (distSq > 2304.0f) { // 48m cutoff
+                continue;
+            }
+            if (entity.isOnFire()) {
+                lightMgr.addPointLight(rx, ry, rz, 13.0f, 1.0f, 0.58f, 0.22f, 1.15f);
+                continue;
+            }
+            if (entity instanceof ItemEntity itemEntity) {
+                if (classifyItemLight(itemEntity.getItem(), itemLightScratch)) {
+                    lightMgr.addPointLight(
+                        rx,
+                        ry + 0.15f,
+                        rz,
+                        itemLightScratch[3],
+                        itemLightScratch[0],
+                        itemLightScratch[1],
+                        itemLightScratch[2],
+                        itemLightScratch[4]
+                    );
+                }
+                continue;
+            }
+            if (entity instanceof Blaze || entity instanceof MagmaCube || entity instanceof AbstractHurtingProjectile) {
+                lightMgr.addPointLight(rx, ry, rz, 12.0f, 1.0f, 0.55f, 0.18f, 1.0f);
+                continue;
+            }
+            if (entity instanceof GlowSquid) {
+                lightMgr.addPointLight(rx, ry, rz, 10.0f, 0.28f, 0.88f, 0.84f, 0.85f);
+                continue;
+            }
+            if (entity instanceof EndCrystal) {
+                lightMgr.addPointLight(rx, ry, rz, 13.0f, 0.92f, 0.42f, 1.0f, 1.05f);
+                continue;
+            }
+            if (entity instanceof PrimedTnt || entity instanceof SpectralArrow) {
+                lightMgr.addPointLight(rx, ry, rz, 10.0f, 1.0f, 0.88f, 0.42f, 0.95f);
+                continue;
+            }
+            if (entity instanceof Allay) {
+                lightMgr.addPointLight(rx, ry, rz, 8.0f, 0.42f, 0.82f, 1.0f, 0.72f);
+                continue;
+            }
+            if (entity instanceof ExperienceOrb) {
+                lightMgr.addPointLight(rx, ry, rz, 5.5f, 0.65f, 1.0f, 0.35f, 0.45f);
+                continue;
+            }
+            if (entity instanceof LivingEntity living && (entity != localPlayer || !firstPerson)) {
+                if (classifyItemLight(living.getMainHandItem(), itemLightScratch)
+                    || classifyItemLight(living.getOffhandItem(), itemLightScratch)) {
+                    lightMgr.addPointLight(
+                        rx,
+                        (float) (living.getEyeY() - 0.35 - camY),
+                        rz,
+                        itemLightScratch[3],
+                        itemLightScratch[0],
+                        itemLightScratch[1],
+                        itemLightScratch[2],
+                        itemLightScratch[4]
+                    );
+                }
+            }
+        }
+    }
+
+    private static boolean classifyItemLight(ItemStack stack, float[] outRgbiRadius) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        Item item = stack.getItem();
+        if (item == Items.TORCH || item == Items.CAMPFIRE || item == Items.JACK_O_LANTERN) {
+            return setLight(outRgbiRadius, 1.0f, 0.68f, 0.32f, 14.0f, 1.25f);
+        }
+        if (item == Items.LANTERN || item == Items.SHROOMLIGHT) {
+            return setLight(outRgbiRadius, 1.0f, 0.76f, 0.40f, 15.0f, 1.35f);
+        }
+        if (item == Items.GLOWSTONE || item == Items.GLOWSTONE_DUST || item == Items.TORCHFLOWER) {
+            return setLight(outRgbiRadius, 1.0f, 0.82f, 0.46f, 15.0f, 1.30f);
+        }
+        if (item == Items.LAVA_BUCKET || item == Items.BLAZE_ROD || item == Items.MAGMA_CREAM) {
+            return setLight(outRgbiRadius, 1.0f, 0.46f, 0.14f, 15.0f, 1.35f);
+        }
+        if (item == Items.SOUL_TORCH || item == Items.SOUL_LANTERN || item == Items.SOUL_CAMPFIRE) {
+            return setLight(outRgbiRadius, 0.32f, 0.85f, 0.96f, 10.5f, 1.05f);
+        }
+        if (item == Items.SEA_LANTERN || item == Items.BEACON) {
+            return setLight(outRgbiRadius, 0.72f, 0.94f, 1.0f, 15.0f, 1.30f);
+        }
+        if (item == Items.REDSTONE_TORCH) {
+            return setLight(outRgbiRadius, 1.0f, 0.24f, 0.18f, 8.0f, 0.85f);
+        }
+        if (item == Items.END_ROD || item == Items.SPECTRAL_ARROW) {
+            return setLight(outRgbiRadius, 1.0f, 0.94f, 0.82f, 13.0f, 1.15f);
+        }
+        if (item == Items.GLOW_BERRIES) {
+            return setLight(outRgbiRadius, 1.0f, 0.78f, 0.38f, 10.0f, 0.95f);
+        }
+        if (item == Items.GLOW_INK_SAC) {
+            return setLight(outRgbiRadius, 0.28f, 0.92f, 0.86f, 9.0f, 0.85f);
+        }
+        if (item == Items.AMETHYST_CLUSTER) {
+            return setLight(outRgbiRadius, 0.78f, 0.52f, 1.0f, 7.0f, 0.75f);
+        }
+        if (item instanceof BlockItem blockItem) {
+            int emission = blockItem.getBlock().defaultBlockState().getLightEmission();
+            if (emission > 0) {
+                float rad = Math.max(4.5f, emission);
+                float intensity = (emission / 15.0f) * 1.25f;
+                return setLight(outRgbiRadius, 1.0f, 0.76f, 0.44f, rad, intensity);
+            }
+        }
+        return false;
+    }
+
+    private static boolean setLight(float[] out, float r, float g, float b, float radius, float intensity) {
+        out[0] = r;
+        out[1] = g;
+        out[2] = b;
+        out[3] = radius;
+        out[4] = intensity;
+        return true;
     }
 }

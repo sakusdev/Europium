@@ -15,6 +15,7 @@ import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlTexture3D;
 import com.irisoptimize.coregl.dsa.GlVertexArray;
 import com.irisoptimize.coregl.layout.ClusterMetaLayout;
+import com.irisoptimize.coregl.layout.EnvironmentUboLayout;
 import com.irisoptimize.coregl.layout.FrameUboLayout;
 import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
@@ -46,6 +47,7 @@ import com.irisoptimize.pipeline.particles.GpuParticleSystem;
 import com.irisoptimize.pipeline.post.DrsController;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
+import com.irisoptimize.pipeline.section.WorldEnvironmentState;
 import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
 import com.irisoptimize.pipeline.shadow.ShadowCascadeState;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
@@ -352,9 +354,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final TextureArrayBucketManager textureArrayManager;
     private final BiomeColorMapManager biomeColorMap;
     private final CameraRelativeFrameState frameState = new CameraRelativeFrameState();
+    private final WorldEnvironmentState environmentState = new WorldEnvironmentState();
 
     private final GlBuffer frameUboBuffer = new GlBuffer();
     private final GlBuffer shadowUboBuffer = new GlBuffer();
+    private final GlBuffer environmentUboBuffer = new GlBuffer();
     private GlBuffer sectionTableBuffer = new GlBuffer();
     private GlBuffer sparseLightPoolBuffer = new GlBuffer();
     private GlBuffer voxelSolidMaskBuffer = new GlBuffer();
@@ -572,8 +576,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int particleRenderProgram;
     private final int msdfTextProgram;
     private final int guiBlitProgram;
-    private final int skyLutProgram;
-    private final int volumetricCloudsProgram;
+    private int skyLutProgram;
+    private int volumetricCloudsProgram;
     private final int voxelClipmapRaymarchProgram;
     private final int taauResolveProgram;
     private final int bloomTonemapProgram;
@@ -712,6 +716,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.frameUboBuffer.setLabel("frameUboBuffer");
             this.shadowUboBuffer.allocateImmutable(SHADOW_UBO_BYTES, 0);
             this.shadowUboBuffer.setLabel("shadowUboBuffer");
+            this.environmentUboBuffer.allocateImmutable(EnvironmentUboLayout.SIZE_BYTES, 0);
+            this.environmentUboBuffer.setLabel("environmentUboBuffer");
             this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
             this.sectionTableBuffer.setLabel("sectionTableBuffer");
             this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
@@ -832,6 +838,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.skyLutTex.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
             this.skyLutTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
             this.skyLutTex.setLabel("skyLutTex");
+            clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+            GL45C.glClearTexImage(this.skyLutTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_FLOAT, clearFloatScratch);
 
             this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
             this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
@@ -990,12 +998,6 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.guiBlitProgram = compileGraphicsShader(
                 compiler, shaderCache, "shaders/composite/composite_to_vanilla.vert", "shaders/post/gui_blit.frag", false
             );
-            this.skyLutProgram = compileComputeShader(
-                compiler, shaderCache, "shaders/atmosphere/sky_lut.comp", false, false
-            );
-            this.volumetricCloudsProgram = compileComputeShader(
-                compiler, shaderCache, "shaders/atmosphere/volumetric_clouds.comp", false, false
-            );
             this.voxelClipmapRaymarchProgram = compileComputeShader(
                 compiler, shaderCache, "shaders/clipmap/voxel_clipmap_raymarch.comp", false, false
             );
@@ -1050,8 +1052,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
             && (activeShaderPack == null || !activeShaderPack.hasPostShader());
     }
 
+    public boolean isCustomSkyActive() {
+        return atmosphereCloudsEnabled || (activeShaderPack != null && activeShaderPack.hasSkyShader());
+    }
+
     public boolean phase5PostActive() {
-        return atmosphereCloudsEnabled || taauDrsEnabled || (voxelClipmapsEnabled && voxelClipmapCache.isEffectivelyEnabled());
+        return isCustomSkyActive() || taauDrsEnabled || (voxelClipmapsEnabled && voxelClipmapCache.isEffectivelyEnabled());
     }
 
     public void setAtmosphereCloudsEnabled(boolean enabled) {
@@ -1198,7 +1204,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return motionVrsEnabled
             || hybridShadowsEnabled
             || clusteredLightsEnabled
-            || atmosphereCloudsEnabled
+            || isCustomSkyActive()
             || taauDrsEnabled;
     }
 
@@ -1293,10 +1299,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
      */
     public void reloadShaderPack(LoadedShaderPack newPack) throws IOException {
         ensureOpen();
+        boolean beforeP3 = phase3ResourcesActive();
+        boolean beforeP5 = phase5PostActive();
         GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(newPack));
         ShaderPackPrograms compiled = compileShaderPackPrograms(compiler, shaderCache, newPack);
         installShaderPackPrograms(compiled, true);
         this.activeShaderPack = newPack;
+        if (beforeP3 != phase3ResourcesActive() || beforeP5 != phase5PostActive()) {
+            this.graphWidth = -1;
+        }
     }
 
     private ShaderPackPrograms compileShaderPackPrograms(
@@ -1311,6 +1322,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int newDirectFragMulti = 0;
         int[] newDirectFragSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
         int newComposite = 0;
+        int newSkyLut = 0;
+        int newVolumetricClouds = 0;
         try {
             Map<String, String> resolveBaseDefines = pack != null
                 ? pack.buildResolveDefines(Collections.emptyMap())
@@ -1320,6 +1333,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 : Map.of("USE_TILE_LIST", "1");
             Map<String, String> compositeDefines = pack != null
                 ? pack.buildCompositeDefines()
+                : Collections.emptyMap();
+            Map<String, String> skyDefines = pack != null
+                ? pack.buildSkyDefines()
                 : Collections.emptyMap();
 
             newResolveMvp = compileComputeShader(
@@ -1385,6 +1401,22 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 compositeDefines,
                 false
             );
+            newSkyLut = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/atmosphere/sky_lut.comp",
+                skyDefines,
+                false,
+                false
+            );
+            newVolumetricClouds = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/atmosphere/volumetric_clouds.comp",
+                skyDefines,
+                false,
+                false
+            );
             return new ShaderPackPrograms(
                 newResolveMvp,
                 newResolveTileMulti,
@@ -1392,7 +1424,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 newDirectSingleBucket,
                 newDirectFragMulti,
                 newDirectFragSingleBucket,
-                newComposite
+                newComposite,
+                newSkyLut,
+                newVolumetricClouds
             );
         } catch (IOException | RuntimeException ex) {
             deleteProgramIfValid(newResolveMvp);
@@ -1404,6 +1438,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 deleteProgramIfValid(newDirectFragSingleBucket[b]);
             }
             deleteProgramIfValid(newComposite);
+            deleteProgramIfValid(newSkyLut);
+            deleteProgramIfValid(newVolumetricClouds);
             throw ex;
         }
     }
@@ -1419,6 +1455,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 deleteProgramIfValid(this.resolveDirectFragSingleBucketPrograms[b]);
             }
             deleteProgramIfValid(this.compositeProgram);
+            deleteProgramIfValid(this.skyLutProgram);
+            deleteProgramIfValid(this.volumetricCloudsProgram);
         }
         this.resolveMvpProgram = next.resolveMvpProgram();
         this.resolveTileMultiBucketProgram = next.resolveTileMultiBucketProgram();
@@ -1427,6 +1465,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         System.arraycopy(next.resolveDirectSingleBucketPrograms(), 0, this.resolveDirectSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
         System.arraycopy(next.resolveDirectFragSingleBucketPrograms(), 0, this.resolveDirectFragSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
         this.compositeProgram = next.compositeProgram();
+        this.skyLutProgram = next.skyLutProgram();
+        this.volumetricCloudsProgram = next.volumetricCloudsProgram();
     }
 
     private static void deleteProgramIfValid(int programId) {
@@ -1442,7 +1482,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int[] resolveDirectSingleBucketPrograms,
         int resolveDirectFragMultiProgram,
         int[] resolveDirectFragSingleBucketPrograms,
-        int compositeProgram
+        int compositeProgram,
+        int skyLutProgram,
+        int volumetricCloudsProgram
     ) {
     }
 
@@ -2144,6 +2186,22 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 dmaTransfer.queueCopy(stagingAlloc.bufferOffset, frameUboBuffer, 0L, FrameUboLayout.SIZE_BYTES);
                 dmaBytes += FrameUboLayout.SIZE_BYTES;
 
+                boolean customSky = isCustomSkyActive();
+                boolean clipmapActive = voxelClipmapsEnabled
+                    && voxelClipmapCache.isEffectivelyEnabled()
+                    && voxelClipmapCache.activeColumnCount() > 0;
+                float skyWriteMode = customSky ? (taauDrsEnabled ? 2.0f : 1.0f) : (clipmapActive ? 0.25f : 0.0f);
+                environmentState.setFeatureFlags(
+                    skyWriteMode,
+                    clusteredLightsEnabled ? 1.0f : 0.0f,
+                    hybridShadowsEnabled ? 1.0f : 0.0f,
+                    translucentPassEnabled ? 1.0f : 0.0f
+                );
+                stagingRing.allocate(EnvironmentUboLayout.SIZE_BYTES, EnvironmentUboLayout.ALIGNMENT, stagingAlloc);
+                environmentState.writeToEnvironmentUbo(stagingAlloc.writePtr);
+                dmaTransfer.queueCopy(stagingAlloc.bufferOffset, environmentUboBuffer, 0L, EnvironmentUboLayout.SIZE_BYTES);
+                dmaBytes += EnvironmentUboLayout.SIZE_BYTES;
+
                 int dirtySecCount = sectionTable.queueDirtyUploads(stagingRing, dmaTransfer, sectionTableBuffer);
                 dmaBytes += (long) dirtySecCount * SectionInfoLayout.SIZE_BYTES;
                 int dirtyGridCells = sectionTable.syncDirtyGridCellsToTexture(sectionGridTex);
@@ -2313,7 +2371,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 }
 
                 boolean worldDirty = frameWorldDirty
-                    || dmaBytes > FrameUboLayout.SIZE_BYTES
+                    || dmaBytes > (FrameUboLayout.SIZE_BYTES + EnvironmentUboLayout.SIZE_BYTES)
                     || workerCopied > 0
                     || lastIdleDefragMoves > 0
                     || dirtyGridCells > 0;
@@ -2342,6 +2400,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 }
                 try {
                     tracker.bindUboBase(0, frameUboBuffer.id());
+                    tracker.bindUboBase(2, environmentUboBuffer.id());
                     graphExecutor.executeFrame(profiler);
                 } finally {
                     stateGuard.restore(tracker);
@@ -3270,7 +3329,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void executePass4aMotionVrs(RenderGraphExecutor.PassContext ctx) {
-        if (!motionVrsEnabled && !hybridShadowsEnabled && !clusteredLightsEnabled) {
+        if (!phase3ResourcesActive()) {
             return;
         }
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
@@ -3552,6 +3611,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 tracker.bindSampler(1, nearestClampSampler.id());
                 tracker.bindTextureUnit(2, depthTex);
                 tracker.bindSampler(2, nearestClampSampler.id());
+                tracker.bindTextureUnit(3, skyLutTex.id());
+                tracker.bindSampler(3, linearRepeatSampler.id());
                 tracker.bindSsboBase(0, sectionTableBuffer.id());
                 tracker.bindSsboBase(1, translucentQuadBuffer.id());
                 tracker.bindSsboBase(2, materialTableBuffer.id());
@@ -3778,7 +3839,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
 
-        if (atmosphereCloudsEnabled) {
+        if (isCustomSkyActive()) {
             ensurePhase5Textures(activeWidth, activeHeight);
             int motionTex = ctx.resourceHandle(RES_MOTION_VEC);
 
@@ -4208,7 +4269,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     private void ensureStagingRingCapacity() {
-        long required = FrameUboLayout.SIZE_BYTES;
+        long required = FrameUboLayout.SIZE_BYTES + EnvironmentUboLayout.SIZE_BYTES;
         required += (long) sectionTable.dirtyCount() * SectionInfoLayout.SIZE_BYTES;
         required += lightPool.requiredDirtyStagingBytes();
         required += (long) materialRegistry.dirtyCount() * MaterialEntryLayout.SIZE_BYTES;
@@ -4544,9 +4605,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
 
         if (p5Active) {
+            boolean customSkyActive = isCustomSkyActive();
             dag.addPass(new RenderGraphPass(
                 PASS_7_PHASE5_ATMOS_CLIPMAP,
-                atmosphereCloudsEnabled
+                customSkyActive
                     ? Set.of(RES_HDR_COLOR, RES_DEPTH, RES_MOTION_VEC)
                     : Set.of(RES_HDR_COLOR, RES_DEPTH),
                 Set.of(RES_HDR_COLOR),
@@ -4790,9 +4852,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             );
         }
         if (p5Active) {
+            boolean customSkyActive = isCustomSkyActive();
             graphExecutor.registerPass(
                 PASS_7_PHASE5_ATMOS_CLIPMAP,
-                atmosphereCloudsEnabled
+                customSkyActive
                     ? List.of(
                         ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE),
                         ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
@@ -5014,6 +5077,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public CameraRelativeFrameState frameState() {
         return frameState;
+    }
+
+    public WorldEnvironmentState environmentState() {
+        return environmentState;
     }
 
     public GlTimestampProfiler profiler() {
@@ -5633,7 +5700,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
             deleteProgramIfValid(msdfTextProgram);
             deleteProgramIfValid(guiBlitProgram);
             deleteProgramIfValid(skyLutProgram);
+            skyLutProgram = 0;
             deleteProgramIfValid(volumetricCloudsProgram);
+            volumetricCloudsProgram = 0;
             deleteProgramIfValid(voxelClipmapRaymarchProgram);
             deleteProgramIfValid(taauResolveProgram);
             deleteProgramIfValid(bloomTonemapProgram);
@@ -5686,6 +5755,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             frameUboBuffer.close();
             shadowUboBuffer.close();
+            environmentUboBuffer.close();
             sectionTableBuffer.close();
             sparseLightPoolBuffer.close();
             voxelSolidMaskBuffer.close();

@@ -6434,6 +6434,207 @@ class MvpPipelineHeadlessTest {
         }
     }
 
+    @Test
+    void customSkyAndShaderpackSkyShaderWriteSkyPixelsWithoutBeingDiscarded() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-custom-sky-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.25f, -0.968f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer sentinelColor = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    // Sentinel magenta (1, 0, 1) proves when composite_to_vanilla discards vs overwrites sky
+                    sentinelColor.put(0, 1.0f).put(1, 0.0f).put(2, 1.0f).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 70.0, 18.0, view, proj, 0, sentinelColor, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int centerPx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] defaultSkyRgb = unpackRgb(colorReadback, centerPx);
+                        assertEquals(255, defaultSkyRgb[0], "Default mode should discard sky and keep vanilla sentinel R");
+                        assertEquals(0, defaultSkyRgb[1], "Default mode should discard sky and keep vanilla sentinel G");
+                        assertEquals(255, defaultSkyRgb[2], "Default mode should discard sky and keep vanilla sentinel B");
+
+                        // Load makeup-ultra-fast with skyShader -> custom sky replaces magenta sentinel cleanly
+                        var makeup = com.irisoptimize.pipeline.shaderpack.ShaderPackLoader.resolvePack(
+                            "makeup-ultra-fast", List.of(), MvpPipelineHeadlessTest.class.getClassLoader()
+                        );
+                        pipeline.reloadShaderPack(makeup);
+                        pipeline.setAtmosphereCloudsEnabled(true);
+                        pipeline.environmentState().setSkyAndWeather(
+                            0.47f, 0.66f, 1.0f, 0.0f, 0.70f, 0.82f, 1.0f, 0.0f, 0.0f
+                        );
+                        pipeline.environmentState().setCelestialAndDimension(
+                            1.0f, 0.96f, 0.88f, 0.25f, -0.35f, -0.85f, -0.39f, 0.0f, 0.0f
+                        );
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 70.0, 18.0, view, proj, 1, sentinelColor, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int[] customSkyRgb = unpackRgb(colorReadback, centerPx);
+                        assertTrue(customSkyRgb[2] > 90 && customSkyRgb[0] < 230,
+                            "Expected shaderpack skyShader output overwriting sentinel magenta, got "
+                                + java.util.Arrays.toString(customSkyRgb));
+                        assertEquals(1.0f, depthReadback.get((HEIGHT / 2) * WIDTH + (WIDTH / 2)), 1e-4f,
+                            "Custom sky pixels must write far depth 1.0 so entities/hands render in front");
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(sentinelColor);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void handheldAndClusteredDynamicLightsIlluminateDarkCaveGeometry() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-dynamic-light-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    int matWhite = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_white", 0.5f, 0.5f, 1.0f, 1.0f, 0.0f
+                    );
+                    // Pitch dark cave (skyLight = 0, blockLight = 0)
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(0, 0)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matWhite, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 72.0, 10.0, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int centerPx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] darkRgb = unpackRgb(colorReadback, centerPx);
+                        int darkSum = darkRgb[0] + darkRgb[1] + darkRgb[2];
+
+                        // Enable dynamic lights: warm handheld torch + cyan clustered entity light nearby
+                        pipeline.setClusteredLightsEnabled(true);
+                        pipeline.environmentState().setHeldLightMain(0.2f, 0.0f, -0.5f, 14.0f, 1.0f, 0.72f, 0.35f, 1.3f);
+                        pipeline.clusteredLightManager().beginFrameLights();
+                        pipeline.clusteredLightManager().addPointLight(0.0f, 0.0f, -3.5f, 10.0f, 0.25f, 0.85f, 1.0f, 1.1f);
+
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 72.0, 10.0, view, proj, 1, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        int[] litRgb = unpackRgb(colorReadback, centerPx);
+                        int litSum = litRgb[0] + litRgb[1] + litRgb[2];
+                        assertTrue(litSum > darkSum + 120,
+                            "Expected handheld + clustered dynamic lights to brighten dark cave wall, dark="
+                                + java.util.Arrays.toString(darkRgb) + " lit=" + java.util.Arrays.toString(litRgb));
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
     private static ByteBuffer makeSolidRgba(int w, int h, int r, int g, int b, int a) {
         ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
         for (int i = 0; i < w * h; i++) {

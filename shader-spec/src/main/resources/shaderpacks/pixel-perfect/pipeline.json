@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/kolgushev/Pixel-Perfect-B",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": true,
   "defines": {
     "PP_SPECULAR": 1

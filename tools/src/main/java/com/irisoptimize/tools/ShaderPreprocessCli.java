@@ -85,9 +85,13 @@ public final class ShaderPreprocessCli {
         Path resolveTemplate = sourceDir.resolve("resolve/resolve_mvp.comp");
         Path resolveDirectTemplate = sourceDir.resolve("resolve/resolve_direct.frag");
         Path compositeTemplate = sourceDir.resolve("composite/composite_to_vanilla.frag");
+        Path skyLutTemplate = sourceDir.resolve("atmosphere/sky_lut.comp");
+        Path cloudsTemplate = sourceDir.resolve("atmosphere/volumetric_clouds.comp");
         String resolveSrc = Files.readString(resolveTemplate, StandardCharsets.UTF_8);
         String resolveDirectSrc = Files.readString(resolveDirectTemplate, StandardCharsets.UTF_8);
         String compositeSrc = Files.readString(compositeTemplate, StandardCharsets.UTF_8);
+        String skyLutSrc = Files.readString(skyLutTemplate, StandardCharsets.UTF_8);
+        String cloudsSrc = Files.readString(cloudsTemplate, StandardCharsets.UTF_8);
 
         int count = 0;
         for (Path packDir : packDirs) {
@@ -107,7 +111,7 @@ public final class ShaderPreprocessCli {
                 Files.writeString(dstResolve, finalResolve, StandardCharsets.UTF_8);
                 count++;
 
-                if (!pack.hasPostShader()) {
+                if (!pack.hasPostShader() && !pack.hasSkyShader()) {
                     String expandedDirect = packPreproc.preprocess(resolveDirectTemplate.toString(), resolveDirectSrc);
                     String finalDirect = GlShaderCompiler.injectDefinesAfterVersion(
                         expandedDirect,
@@ -129,6 +133,23 @@ public final class ShaderPreprocessCli {
                 Path dstComposite = outputDir.resolve("shaderpacks").resolve(packId).resolve("composite_to_vanilla.frag");
                 Files.createDirectories(dstComposite.getParent());
                 Files.writeString(dstComposite, finalComposite, StandardCharsets.UTF_8);
+                count++;
+            }
+
+            if (pack.hasSkyShader()) {
+                Map<String, String> skyDefines = pack.buildSkyDefines();
+                String expandedSkyLut = packPreproc.preprocess(skyLutTemplate.toString(), skyLutSrc);
+                String finalSkyLut = GlShaderCompiler.injectDefinesAfterVersion(expandedSkyLut, skyDefines);
+                Path dstSkyLut = outputDir.resolve("shaderpacks").resolve(packId).resolve("sky_lut.comp");
+                Files.createDirectories(dstSkyLut.getParent());
+                Files.writeString(dstSkyLut, finalSkyLut, StandardCharsets.UTF_8);
+                count++;
+
+                String expandedClouds = packPreproc.preprocess(cloudsTemplate.toString(), cloudsSrc);
+                String finalClouds = GlShaderCompiler.injectDefinesAfterVersion(expandedClouds, skyDefines);
+                Path dstClouds = outputDir.resolve("shaderpacks").resolve(packId).resolve("volumetric_clouds.comp");
+                Files.createDirectories(dstClouds.getParent());
+                Files.writeString(dstClouds, finalClouds, StandardCharsets.UTF_8);
                 count++;
             }
         }

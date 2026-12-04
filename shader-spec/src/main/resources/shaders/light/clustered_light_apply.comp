@@ -65,16 +65,16 @@ void main() {
         if (distSq < rad * rad && distSq > 1e-6) {
             float d = sqrt(distSq);
             vec3 L = toLight / d;
-            float ndotl = max(dot(normal, L), 0.0);
-            float att = clamp(1.0 - (d / rad), 0.0, 1.0);
-            att = att * att;
+            float ndotl = clamp(dot(normal, L) * 0.7 + 0.3, 0.0, 1.0);
+            float att = pow(clamp(1.0 - (d / rad), 0.0, 1.0), 1.8);
             accumLight += pl.colorIntensity.rgb * (pl.colorIntensity.w * ndotl * att);
         }
     }
 
     if (any(greaterThan(accumLight, vec3(1e-4)))) {
         vec4 hdr = imageLoad(u_HdrImage, pixel);
-        hdr.rgb += hdr.rgb * accumLight + accumLight * 0.15;
+        vec3 baseTint = max(hdr.rgb, vec3(0.08));
+        hdr.rgb += baseTint * accumLight * 2.0 + accumLight * 0.08;
         imageStore(u_HdrImage, pixel, hdr);
     }
 }

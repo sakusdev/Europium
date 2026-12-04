@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/Null-MC/Arc-Shader",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": true,
   "defines": {
     "ARC_TONEMAP_HEJL_BURGESS": 1

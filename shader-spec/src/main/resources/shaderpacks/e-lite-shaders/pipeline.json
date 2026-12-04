@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/EntokitoDezonze/E-LITE-shaders",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": true,
   "defines": {
     "ELITE_BLOOM_STRENGTH": 1.15,

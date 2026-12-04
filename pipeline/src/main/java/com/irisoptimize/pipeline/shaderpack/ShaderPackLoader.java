@@ -51,6 +51,7 @@ public final class ShaderPackLoader {
         ShaderPackManifest manifest = ShaderPackManifest.parseJson(Files.readString(manifestPath, StandardCharsets.UTF_8));
         String surfaceSrc = readDirectoryShader(root, manifest.surfaceShader());
         String postSrc = readDirectoryShader(root, manifest.postShader());
+        String skySrc = readDirectoryShader(root, manifest.skyShader());
         Map<String, String> includes = new LinkedHashMap<>();
 
         Path shadersSubdir = root.resolve("shaders");
@@ -74,7 +75,7 @@ public final class ShaderPackLoader {
                 throw ex;
             }
         }
-        return new LoadedShaderPack(manifest, root.toString(), surfaceSrc, postSrc, includes);
+        return new LoadedShaderPack(manifest, root.toString(), surfaceSrc, postSrc, skySrc, includes);
     }
 
     public static LoadedShaderPack loadFromZip(Path zipPath) throws IOException {
@@ -116,7 +117,8 @@ public final class ShaderPackLoader {
 
             String surfaceSrc = resolveRequiredEntry(entries, manifest.surfaceShader(), "surfaceShader", normalizedZip.toString());
             String postSrc = resolveRequiredEntry(entries, manifest.postShader(), "postShader", normalizedZip.toString());
-            return new LoadedShaderPack(manifest, normalizedZip.toString(), surfaceSrc, postSrc, entries);
+            String skySrc = resolveRequiredEntry(entries, manifest.skyShader(), "skyShader", normalizedZip.toString());
+            return new LoadedShaderPack(manifest, normalizedZip.toString(), surfaceSrc, postSrc, skySrc, entries);
         }
     }
 
@@ -134,7 +136,8 @@ public final class ShaderPackLoader {
         ShaderPackManifest manifest = ShaderPackManifest.parseJson(manifestJson);
         String surfaceSrc = readClasspathShader(loader, base, manifest.surfaceShader(), "surfaceShader");
         String postSrc = readClasspathShader(loader, base, manifest.postShader(), "postShader");
-        return new LoadedShaderPack(manifest, "classpath:" + base, surfaceSrc, postSrc, Collections.emptyMap());
+        String skySrc = readClasspathShader(loader, base, manifest.skyShader(), "skyShader");
+        return new LoadedShaderPack(manifest, "classpath:" + base, surfaceSrc, postSrc, skySrc, Collections.emptyMap());
     }
 
     public static LoadedShaderPack resolvePack(

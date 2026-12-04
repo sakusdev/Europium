@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/leo60228/VanillAA-Shaders",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": false,
   "defines": {
     "CAS_AMOUNT": 0.75

@@ -1,7 +1,7 @@
 #version 460 core
 #include "include/common_structs.glsl"
 
-// Pass 7b Volumetric Clouds (1/16 temporal interleaved 3D FBM + Motion Vector reprojection, SPEC §6 Pass 7)
+// Pass 7b Custom Sky + 1/16 Temporal Volumetric Clouds (Motion Vector reprojection, SPEC §6 Pass 7)
 // 0 SSBOs, 5 Compute Tex/Img units (<= 16).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -12,6 +12,10 @@ layout(binding = 2) uniform sampler2D u_MotionVecTex;
 layout(binding = 3) uniform sampler2D u_CloudHistoryTex;
 layout(rgba16f, binding = 4) writeonly uniform image2D u_CloudHistoryOut;
 layout(r11f_g11f_b10f, binding = 5) uniform image2D u_HdrImage;
+
+#ifdef IRIS_SHADERPACK_SKY_SHADE
+#include "shaderpack/sky_shade.glsl"
+#endif
 
 float hash31(vec3 p) {
     p = fract(p * 0.1031);
@@ -41,7 +45,7 @@ float noise3d(vec3 p) {
 float fbmClouds(vec3 p) {
     float v = 0.0;
     float a = 0.5;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         v += a * noise3d(p);
         p = p * 2.03 + vec3(1.7, 9.2, 4.3);
         a *= 0.5;
@@ -70,10 +74,39 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(dims);
-    vec4 relFar = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, 0.001, 1.0);
-    vec3 rayDir = normalize(relFar.xyz / max(abs(relFar.w), 1e-5));
+    vec4 relPt = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+    vec3 rayDir = normalize(relPt.xyz / max(abs(relPt.w), 1e-5));
 
+    vec3 rawSun = u_Frame.sunDirAndIntensity.xyz;
+    vec3 sunDir = (length(rawSun) > 1e-4) ? normalize(rawSun) : vec3(0.35, 0.85, 0.39);
+    vec3 rawMoon = u_Env.moonDirAndPhase.xyz;
+    vec3 moonDir = (length(rawMoon) > 1e-4) ? normalize(rawMoon) : -sunDir;
+    float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
+    float rain = clamp(u_Env.skyColorAndRain.w, 0.0, 1.0);
+    float timeSec = (float(u_Frame.currTick) + u_Frame.partialTick) * 0.05;
+    vec3 camWorld = vec3(u_Frame.camBlock) + u_Frame.camFrac;
+
+#ifdef IRIS_SHADERPACK_SKY_SHADE
+    vec3 skyCol = irisPackShadeSky(rayDir, sunDir, moonDir, skyB, rain, timeSec, camWorld);
+#else
     vec3 skyCol = sampleSkyLut(rayDir);
+    if (abs(u_Env.eyeAndDimension.w) < 0.5 && u_Env.eyeAndDimension.z < 0.5) {
+        float overcast = clamp(rain * 0.78 + u_Env.fogColorAndThunder.w * 0.22, 0.0, 0.95);
+        float mu = max(dot(rayDir, sunDir), 0.0);
+        float sunDisc = smoothstep(0.9986, 0.9995, mu) * (1.0 - overcast * 0.92) * smoothstep(-0.10, 0.04, sunDir.y);
+        skyCol += mix(vec3(1.15, 0.48, 0.20), u_Env.sunColorAndDayTime.rgb, smoothstep(0.0, 0.35, max(sunDir.y, 0.0))) * sunDisc * 2.4;
+    }
+#endif
+
+    // Volumetric clouds only in Overworld above fluid
+    float dimId = u_Env.eyeAndDimension.w;
+    float fluid = u_Env.eyeAndDimension.z;
+    if (abs(dimId) > 0.5 || fluid > 0.5) {
+        imageStore(u_CloudHistoryOut, px, vec4(0.0));
+        imageStore(u_HdrImage, px, vec4(max(skyCol, vec3(0.0)), 1.0));
+        return;
+    }
+
     vec2 motion = texelFetch(u_MotionVecTex, px, 0).rg;
     vec2 prevUv = uv - motion;
     bool validHist = (u_Frame.frameIndex > 0u) && all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
@@ -83,14 +116,31 @@ void main() {
 
     vec4 cloudSample;
     if (phase == activePhase || !validHist) {
-        if (rayDir.y > 0.03) {
-            float t = clamp(120.0 / rayDir.y, 60.0, 900.0);
-            vec3 worldBase = vec3(u_Frame.camBlock) + u_Frame.camFrac + rayDir * t;
-            float timeShift = (float(u_Frame.currTick) + u_Frame.partialTick) * 0.03;
-            float d = smoothstep(0.46, 0.78, fbmClouds(worldBase * 0.015 + vec3(timeShift, 0.0, timeShift * 0.4)));
-            float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.1, 1.0);
-            vec3 cCol = mix(vec3(0.65, 0.72, 0.85), vec3(1.0, 0.98, 0.94), d) * skyB;
-            cloudSample = vec4(cCol, d * 0.72 * smoothstep(0.03, 0.18, rayDir.y));
+        if (rayDir.y > 0.02) {
+            float t = clamp(160.0 / rayDir.y, 80.0, 1400.0);
+            vec3 worldBase = camWorld + rayDir * t;
+            float timeShift = timeSec * 0.65;
+            float rawNoise = fbmClouds(worldBase * 0.0085 + vec3(timeShift, 0.0, timeShift * 0.35));
+            float coverageLo = mix(0.49, 0.34, rain);
+            float d = smoothstep(coverageLo, coverageLo + 0.30, rawNoise);
+
+            float topSample = fbmClouds(worldBase * 0.0085 + vec3(timeShift, 0.0, timeShift * 0.35) + sunDir * 0.08);
+            float selfShadow = clamp(1.0 - max(topSample - rawNoise, 0.0) * 3.5, 0.45, 1.0);
+
+            float dayFactor = smoothstep(-0.08, 0.30, sunDir.y);
+            float sunsetBand = exp(-abs(sunDir.y) * 6.5) * (1.0 - rain * 0.85);
+            vec3 sunLight = mix(vec3(0.06, 0.09, 0.16), vec3(1.12, 1.06, 0.98), dayFactor);
+            sunLight = mix(sunLight, vec3(1.25, 0.62, 0.32), sunsetBand * 0.75);
+            vec3 shadowTint = mix(vec3(0.025, 0.038, 0.075), vec3(0.36, 0.45, 0.62), dayFactor);
+            vec3 rainCloudCol = mix(shadowTint, sunLight * 0.58, 0.45);
+
+            vec3 cCol = mix(shadowTint, sunLight, selfShadow * clamp(d * 0.85 + 0.25, 0.0, 1.0));
+            cCol = mix(cCol, rainCloudCol, rain * 0.7);
+            float fwdScatter = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor * (1.0 - rain * 0.7);
+            cCol += vec3(1.0, 0.85, 0.65) * fwdScatter;
+
+            float alpha = d * mix(0.76, 0.92, rain) * smoothstep(0.02, 0.16, rayDir.y);
+            cloudSample = vec4(max(cCol, vec3(0.0)), alpha);
         } else {
             cloudSample = vec4(0.0);
         }
@@ -100,5 +150,5 @@ void main() {
 
     imageStore(u_CloudHistoryOut, px, cloudSample);
     vec3 combined = mix(skyCol, cloudSample.rgb, clamp(cloudSample.a, 0.0, 1.0));
-    imageStore(u_HdrImage, px, vec4(combined, 1.0));
+    imageStore(u_HdrImage, px, vec4(max(combined, vec3(0.0)), 1.0));
 }

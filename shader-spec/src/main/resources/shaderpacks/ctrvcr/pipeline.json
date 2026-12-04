@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/millennIumAMbiguity/ctrvcr",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": false,
   "defines": {
     "CRT_DISTORTION": 0.14,

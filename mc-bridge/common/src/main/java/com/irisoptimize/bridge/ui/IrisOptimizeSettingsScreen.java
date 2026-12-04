@@ -260,6 +260,50 @@ public final class IrisOptimizeSettingsScreen extends Screen {
         IrisOptimizeWorldRenderer.ShaderPackApplyResult res =
             IrisOptimizeWorldRenderer.getInstance().applyShaderPack(selected.info.id());
         this.statusLine = res.message() + " (" + res.elapsedMs() + " ms)";
+        syncFeatureButtonsFromConfig();
+    }
+
+    private void syncFeatureButtonsFromConfig() {
+        IrisOptimizeConfig cfg = IrisOptimizeWorldRenderer.getInstance().getOrLoadConfig();
+        if (this.fusedResolveButton != null) {
+            this.fusedResolveButton.setMessage(fusedResolveLabel(cfg.isFusedResolve()));
+        }
+        if (this.hiZButton != null) {
+            this.hiZButton.setMessage(hiZLabel(cfg.isHiZCulling()));
+        }
+        if (this.leafDistButton != null) {
+            this.leafDistButton.setMessage(leafDistanceLabel(cfg.leafSolidifyDistance()));
+        }
+        if (this.stochasticButton != null) {
+            this.stochasticButton.setMessage(stochasticLabel(cfg.isStochasticAlpha()));
+        }
+        if (this.hybridShadowsButton != null) {
+            this.hybridShadowsButton.setMessage(toggleLabel("screen.irisoptimize.hybrid_shadows", cfg.isHybridShadows()));
+        }
+        if (this.clusteredLightsButton != null) {
+            this.clusteredLightsButton.setMessage(toggleLabel("screen.irisoptimize.clustered_lights", cfg.isClusteredLights()));
+        }
+        if (this.translucentPassButton != null) {
+            this.translucentPassButton.setMessage(toggleLabel("screen.irisoptimize.translucent_pass", cfg.isTranslucentPass()));
+        }
+        if (this.layer2EntitiesButton != null) {
+            this.layer2EntitiesButton.setMessage(toggleLabel("screen.irisoptimize.layer2_entities", cfg.isLayer2Entities()));
+        }
+        if (this.gpuParticlesButton != null) {
+            this.gpuParticlesButton.setMessage(toggleLabel("screen.irisoptimize.gpu_particles", cfg.isGpuParticles()));
+        }
+        if (this.atmosphereCloudsButton != null) {
+            this.atmosphereCloudsButton.setMessage(toggleLabel("screen.irisoptimize.atmosphere_clouds", cfg.isAtmosphereClouds()));
+        }
+        if (this.taauDrsButton != null) {
+            this.taauDrsButton.setMessage(toggleLabel("screen.irisoptimize.taau_drs", cfg.isTaauDrs()));
+        }
+        if (this.voxelClipmapsButton != null) {
+            this.voxelClipmapsButton.setMessage(toggleLabel("screen.irisoptimize.voxel_clipmaps", cfg.isVoxelClipmaps()));
+        }
+        if (this.profileLogButton != null) {
+            this.profileLogButton.setMessage(profileLogLabel(cfg.isProfileLog()));
+        }
     }
 
     @Override

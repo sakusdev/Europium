@@ -8,6 +8,7 @@
   "upstreamUrl": "https://github.com/mateuskreuch/minecraft-miniature-shader",
   "surfaceShader": "shaders/surface_shade.glsl",
   "postShader": "shaders/post_composite.glsl",
+  "skyShader": "shaders/sky_shade.glsl",
   "hdrOutput": true,
   "defines": {
     "MINIATURE_REFLECTION_TINT": 1

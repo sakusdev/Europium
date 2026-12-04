@@ -21,10 +21,40 @@ public record ShaderPackManifest(
     String upstreamUrl,
     String surfaceShader,
     String postShader,
+    String skyShader,
     boolean hdrOutput,
     Map<String, String> defines
 ) {
     public static final int SUPPORTED_SCHEMA_VERSION = 1;
+
+    public ShaderPackManifest(
+        int schemaVersion,
+        String id,
+        String name,
+        String version,
+        String author,
+        String license,
+        String upstreamUrl,
+        String surfaceShader,
+        String postShader,
+        boolean hdrOutput,
+        Map<String, String> defines
+    ) {
+        this(
+            schemaVersion,
+            id,
+            name,
+            version,
+            author,
+            license,
+            upstreamUrl,
+            surfaceShader,
+            postShader,
+            null,
+            hdrOutput,
+            defines
+        );
+    }
 
     public ShaderPackManifest {
         if (schemaVersion != SUPPORTED_SCHEMA_VERSION) {
@@ -40,6 +70,7 @@ public record ShaderPackManifest(
         upstreamUrl = upstreamUrl != null ? upstreamUrl : "";
         surfaceShader = normalizeOptionalRelativePath(surfaceShader, "surfaceShader");
         postShader = normalizeOptionalRelativePath(postShader, "postShader");
+        skyShader = normalizeOptionalRelativePath(skyShader, "skyShader");
         defines = defines == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(defines));
     }
 
@@ -65,6 +96,7 @@ public record ShaderPackManifest(
         String upstreamUrl = asOptionalString(root.get("upstreamUrl"));
         String surfaceShader = asOptionalString(root.get("surfaceShader"));
         String postShader = asOptionalString(root.get("postShader"));
+        String skyShader = asOptionalString(root.get("skyShader"));
         boolean hdrOutput = asOptionalBoolean(root.get("hdrOutput"), true);
 
         Map<String, String> defines = new LinkedHashMap<>();
@@ -99,6 +131,7 @@ public record ShaderPackManifest(
                 upstreamUrl,
                 surfaceShader,
                 postShader,
+                skyShader,
                 hdrOutput,
                 defines
             );

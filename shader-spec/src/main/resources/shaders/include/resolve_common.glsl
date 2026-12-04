@@ -346,8 +346,36 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
         tint *= biomeTint;
     }
 
+    // Handheld dynamic lighting (main + offhand from EnvironmentUBO)
+    vec3 dynLight = vec3(0.0);
+    if (u_Env.featureFlags.y > 0.5) {
+        vec4 lightsPos[2] = vec4[2](u_Env.heldLightMainPosRange, u_Env.heldLightOffPosRange);
+        vec4 lightsCol[2] = vec4[2](u_Env.heldLightMainColorInt, u_Env.heldLightOffColorInt);
+        for (int li = 0; li < 2; li++) {
+            float rad = lightsPos[li].w;
+            float intensity = lightsCol[li].w;
+            if (rad > 0.0 && intensity > 0.0) {
+                vec3 toLight = lightsPos[li].xyz - camRelHit;
+                float d2 = dot(toLight, toLight);
+                if (d2 < rad * rad) {
+                    float d = sqrt(max(d2, 1e-6));
+                    vec3 L = toLight / d;
+                    float ndotlWrap = clamp(dot(normal, L) * 0.65 + 0.35, 0.0, 1.0);
+                    float att = pow(clamp(1.0 - d / rad, 0.0, 1.0), 1.8);
+                    float nearBoost = mix(1.0, 0.45, clamp(d / 3.0, 0.0, 1.0));
+                    dynLight += lightsCol[li].rgb * (intensity * att * max(ndotlWrap, nearBoost * 0.65));
+                }
+            }
+        }
+    }
+
+    float nightVis = clamp(u_Env.fogAndVision.z, 0.0, 1.0);
+    float fluidType = u_Env.eyeAndDimension.z;
+    float sunLitWeight = light01.x * smoothstep(0.15, 0.55, clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0));
+
 #ifdef IRIS_SHADERPACK_SURFACE_SHADE
     vec3 albedoSrgb = texel.rgb * tint;
+    vec3 albedoLin = pow(clamp(albedoSrgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     vec3 worldPos = vec3(sec.origin) + localHit;
     float skyBrightness = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
     float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
@@ -364,10 +392,26 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
         emissive,
         noShade,
         effectiveIsCutout,
-        skyBrightness * mix(0.35, 1.0, shadowAo.r),
+        skyBrightness,
         sunDir
     );
-    finalRgb *= mix(0.65, 1.0, shadowAo.y);
+    if (!emissive && u_BiomeRingParams.w > 0.5) {
+        float castShadow = mix(1.0, mix(0.45, 1.0, shadowAo.r), sunLitWeight);
+        float contactAo = mix(0.75, 1.0, shadowAo.y);
+        finalRgb *= (castShadow * contactAo);
+    }
+    finalRgb += albedoLin * dynLight;
+    if (nightVis > 0.01) {
+        finalRgb = max(finalRgb, albedoLin * (0.48 * nightVis));
+    }
+    if (fluidType > 0.5 && fluidType < 1.5) {
+        float uwDist = length(camRelHit);
+        float uwFog = 1.0 - exp(-uwDist * 0.032);
+        finalRgb = mix(finalRgb, vec3(0.04, 0.16, 0.34) * skyBrightness, clamp(uwFog, 0.0, 0.78));
+    } else if (fluidType >= 1.5 && fluidType < 2.5) {
+        float lavaFog = 1.0 - exp(-length(camRelHit) * 0.28);
+        finalRgb = mix(finalRgb, vec3(0.85, 0.22, 0.04), clamp(lavaFog, 0.0, 0.92));
+    }
 #ifdef IRIS_SHADERPACK_HDR_OUTPUT
     return max(finalRgb, vec3(0.0));
 #else
@@ -383,14 +427,15 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
         : computeVanillaLightmapColor(fp16(light01.x), fp16(light01.y), skyBrightness);
     if (!emissive && u_BiomeRingParams.w > 0.5) {
         vec2 shadowAo = texelFetch(u_ShadowAoTex, pixel, 0).rg;
-        float shadowFactor = mix(0.32, 1.0, shadowAo.r) * shadowAo.y;
+        float shadowFactor = mix(1.0, mix(0.42, 1.0, shadowAo.r), sunLitWeight) * mix(0.75, 1.0, shadowAo.y);
         dirShade = dirShade * fp16(shadowFactor);
     }
 
-    return clamp(
-        texel.rgb * tint * vec3(lightColor) * float(dirShade),
-        vec3(0.0),
-        vec3(1.0)
-    );
+    vec3 baseLit = texel.rgb * tint * vec3(lightColor) * float(dirShade);
+    baseLit += texel.rgb * tint * dynLight;
+    if (nightVis > 0.01) {
+        baseLit = max(baseLit, texel.rgb * tint * (0.55 * nightVis));
+    }
+    return clamp(baseLit, vec3(0.0), vec3(1.0));
 #endif
 }
