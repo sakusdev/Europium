@@ -29,6 +29,14 @@ public final class IrisOptimizeSettingsScreen extends Screen {
     private Button hiZButton;
     private Button leafDistButton;
     private Button stochasticButton;
+    private Button hybridShadowsButton;
+    private Button clusteredLightsButton;
+    private Button translucentPassButton;
+    private Button layer2EntitiesButton;
+    private Button gpuParticlesButton;
+    private Button atmosphereCloudsButton;
+    private Button taauDrsButton;
+    private Button voxelClipmapsButton;
     private Button profileLogButton;
     private String statusLine = "";
 
@@ -81,6 +89,11 @@ public final class IrisOptimizeSettingsScreen extends Screen {
         ).bounds(rx + halfW + 4, ry, rightColWidth - halfW - 4, btnH).build());
         ry += gap + 6;
 
+        int colW = (rightColWidth - 4) / 2;
+        int col2W = rightColWidth - colW - 4;
+        int col2X = rx + colW + 4;
+        int rowGap = 22;
+
         this.fusedResolveButton = addRenderableWidget(Button.builder(
             fusedResolveLabel(cfg.isFusedResolve()),
             btn -> {
@@ -88,8 +101,7 @@ public final class IrisOptimizeSettingsScreen extends Screen {
                 renderer.setFusedResolveEnabled(next);
                 btn.setMessage(fusedResolveLabel(next));
             }
-        ).bounds(rx, ry, rightColWidth, btnH).build());
-        ry += gap;
+        ).bounds(rx, ry, colW, btnH).build());
 
         this.hiZButton = addRenderableWidget(Button.builder(
             hiZLabel(cfg.isHiZCulling()),
@@ -98,8 +110,8 @@ public final class IrisOptimizeSettingsScreen extends Screen {
                 renderer.setHiZCullingEnabled(next);
                 btn.setMessage(hiZLabel(next));
             }
-        ).bounds(rx, ry, rightColWidth, btnH).build());
-        ry += gap;
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
 
         this.leafDistButton = addRenderableWidget(Button.builder(
             leafDistanceLabel(cfg.leafSolidifyDistance()),
@@ -108,8 +120,7 @@ public final class IrisOptimizeSettingsScreen extends Screen {
                 renderer.setLeafSolidifyDistance(next);
                 btn.setMessage(leafDistanceLabel(next));
             }
-        ).bounds(rx, ry, rightColWidth, btnH).build());
-        ry += gap;
+        ).bounds(rx, ry, colW, btnH).build());
 
         this.stochasticButton = addRenderableWidget(Button.builder(
             stochasticLabel(cfg.isStochasticAlpha()),
@@ -118,8 +129,84 @@ public final class IrisOptimizeSettingsScreen extends Screen {
                 renderer.setStochasticAlphaEnabled(next);
                 btn.setMessage(stochasticLabel(next));
             }
-        ).bounds(rx, ry, rightColWidth, btnH).build());
-        ry += gap;
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
+
+        this.hybridShadowsButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.hybrid_shadows", cfg.isHybridShadows()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isHybridShadows();
+                renderer.setHybridShadowsEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.hybrid_shadows", next));
+            }
+        ).bounds(rx, ry, colW, btnH).build());
+
+        this.clusteredLightsButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.clustered_lights", cfg.isClusteredLights()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isClusteredLights();
+                renderer.setClusteredLightsEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.clustered_lights", next));
+            }
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
+
+        this.translucentPassButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.translucent_pass", cfg.isTranslucentPass()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isTranslucentPass();
+                renderer.setTranslucentPassEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.translucent_pass", next));
+            }
+        ).bounds(rx, ry, colW, btnH).build());
+
+        this.layer2EntitiesButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.layer2_entities", cfg.isLayer2Entities()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isLayer2Entities();
+                renderer.setLayer2EntitiesEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.layer2_entities", next));
+            }
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
+
+        this.gpuParticlesButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.gpu_particles", cfg.isGpuParticles()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isGpuParticles();
+                renderer.setGpuParticlesEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.gpu_particles", next));
+            }
+        ).bounds(rx, ry, colW, btnH).build());
+
+        this.atmosphereCloudsButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.atmosphere_clouds", cfg.isAtmosphereClouds()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isAtmosphereClouds();
+                renderer.setAtmosphereCloudsEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.atmosphere_clouds", next));
+            }
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
+
+        this.taauDrsButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.taau_drs", cfg.isTaauDrs()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isTaauDrs();
+                renderer.setTaauDrsEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.taau_drs", next));
+            }
+        ).bounds(rx, ry, colW, btnH).build());
+
+        this.voxelClipmapsButton = addRenderableWidget(Button.builder(
+            toggleLabel("screen.irisoptimize.voxel_clipmaps", cfg.isVoxelClipmaps()),
+            btn -> {
+                boolean next = !renderer.getOrLoadConfig().isVoxelClipmaps();
+                renderer.setVoxelClipmapsEnabled(next);
+                btn.setMessage(toggleLabel("screen.irisoptimize.voxel_clipmaps", renderer.getOrLoadConfig().isVoxelClipmaps()));
+            }
+        ).bounds(col2X, ry, col2W, btnH).build());
+        ry += rowGap;
 
         this.profileLogButton = addRenderableWidget(Button.builder(
             profileLogLabel(cfg.isProfileLog()),
@@ -222,6 +309,10 @@ public final class IrisOptimizeSettingsScreen extends Screen {
 
     private static Component profileLogLabel(boolean enabled) {
         return Component.translatable("screen.irisoptimize.profile_log", enabled ? "ON" : "OFF");
+    }
+
+    private static Component toggleLabel(String key, boolean enabled) {
+        return Component.translatable(key, enabled ? "ON" : "OFF");
     }
 
     private static float nextLeafDistance(float current) {

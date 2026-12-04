@@ -27,6 +27,9 @@ class IrisOptimizeConfigTest {
         assertFalse(initial.isTranslucentPass());
         assertFalse(initial.isLayer2Entities());
         assertFalse(initial.isGpuParticles());
+        assertFalse(initial.isAtmosphereClouds());
+        assertFalse(initial.isTaauDrs());
+        assertFalse(initial.isVoxelClipmaps());
 
         initial.setShaderPack("makeup-ultra-fast");
         initial.setFusedResolve(false);
@@ -40,6 +43,9 @@ class IrisOptimizeConfigTest {
         initial.setTranslucentPass(true);
         initial.setLayer2Entities(true);
         initial.setGpuParticles(true);
+        initial.setAtmosphereClouds(true);
+        initial.setTaauDrs(true);
+        initial.setVoxelClipmaps(true);
         initial.save();
 
         assertTrue(Files.isRegularFile(cfgPath));
@@ -56,6 +62,9 @@ class IrisOptimizeConfigTest {
         assertTrue(reloaded.isTranslucentPass());
         assertTrue(reloaded.isLayer2Entities());
         assertTrue(reloaded.isGpuParticles());
+        assertTrue(reloaded.isAtmosphereClouds());
+        assertTrue(reloaded.isTaauDrs());
+        assertTrue(reloaded.isVoxelClipmaps());
     }
 
     @Test

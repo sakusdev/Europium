@@ -9,7 +9,15 @@
   "screen.irisoptimize.refresh": "Refresh",
   "screen.irisoptimize.fused_resolve": "Fused Resolve: %s",
   "screen.irisoptimize.hiz_culling": "Hi-Z Culling: %s",
-  "screen.irisoptimize.leaf_solidify": "Leaf Solidify: %s",
-  "screen.irisoptimize.stochastic_alpha": "Stochastic Alpha: %s",
+  "screen.irisoptimize.leaf_solidify": "Leaf: %s",
+  "screen.irisoptimize.stochastic_alpha": "Stochastic: %s",
+  "screen.irisoptimize.hybrid_shadows": "Shadows: %s",
+  "screen.irisoptimize.clustered_lights": "Lights: %s",
+  "screen.irisoptimize.translucent_pass": "Water/OIT: %s",
+  "screen.irisoptimize.layer2_entities": "Entities L2: %s",
+  "screen.irisoptimize.gpu_particles": "Particles: %s",
+  "screen.irisoptimize.atmosphere_clouds": "Clouds: %s",
+  "screen.irisoptimize.taau_drs": "TAAU+DRS: %s",
+  "screen.irisoptimize.voxel_clipmaps": "Clipmaps: %s",
   "screen.irisoptimize.profile_log": "Profile Log: %s"
 }

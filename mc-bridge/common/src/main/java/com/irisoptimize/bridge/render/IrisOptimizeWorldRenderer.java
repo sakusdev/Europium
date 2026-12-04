@@ -11,6 +11,7 @@ import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.state.GlPixelUnpackState;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
+import com.irisoptimize.pipeline.post.DrsController;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
@@ -1026,18 +1027,23 @@ public final class IrisOptimizeWorldRenderer {
             return false;
         }
 
+        MvpRenderPipeline activePipe = this.pipeline;
+        boolean taauActive = activePipe != null && activePipe.isTaauDrsEnabled();
+        float jx = taauActive ? DrsController.haltonJitterX(frameIndex) : 0.0f;
+        float jy = taauActive ? DrsController.haltonJitterY(frameIndex) : 0.0f;
+        float drsScale = taauActive ? activePipe.drsController().currentScale() : 1.0f;
         frameState.setLightingAndTiming(
             sunDirX,
             sunDirY,
             sunDirZ,
             sunIntensity,
-            0.0f,
-            0.0f,
+            jx,
+            jy,
             width,
             height,
             currTick,
             partialTick,
-            1.0f,
+            drsScale,
             frameIndex
         );
         return true;
@@ -1136,6 +1142,11 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setTranslucentPassEnabled(cfg.isTranslucentPass());
             this.pipeline.setLayer2Enabled(cfg.isLayer2Entities());
             this.pipeline.setGpuParticlesEnabled(cfg.isGpuParticles());
+            this.pipeline.setAtmosphereCloudsEnabled(cfg.isAtmosphereClouds());
+            this.pipeline.setTaauDrsEnabled(cfg.isTaauDrs());
+            boolean dhBlockingClipmaps = !IrisOptimizeBootstrap.getDistantHorizonsCompat().shouldEnableVoxelClipmaps();
+            this.pipeline.voxelClipmapCache().setDistantHorizonsLoaded(dhBlockingClipmaps);
+            this.pipeline.setVoxelClipmapsEnabled(cfg.isVoxelClipmaps() && !dhBlockingClipmaps);
             this.pipeline.setTextureArraysEnabled(IrisOptimizeBootstrap.isTextureArraysEnabled());
             this.pipeline.setBc7AllRes(IrisOptimizeBootstrap.isBc7AllResEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
@@ -1407,6 +1418,39 @@ public final class IrisOptimizeWorldRenderer {
         MvpRenderPipeline active = this.pipeline;
         if (active != null) {
             active.setGpuParticlesEnabled(enabled);
+        }
+    }
+
+    public void setAtmosphereCloudsEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setAtmosphereClouds(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setAtmosphereCloudsEnabled(enabled);
+        }
+    }
+
+    public void setTaauDrsEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setTaauDrs(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setTaauDrsEnabled(enabled);
+        }
+    }
+
+    public void setVoxelClipmapsEnabled(boolean enabled) {
+        boolean dhBlockingClipmaps = !IrisOptimizeBootstrap.getDistantHorizonsCompat().shouldEnableVoxelClipmaps();
+        boolean effective = enabled && !dhBlockingClipmaps;
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setVoxelClipmaps(effective);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.voxelClipmapCache().setDistantHorizonsLoaded(dhBlockingClipmaps);
+            active.setVoxelClipmapsEnabled(effective);
         }
     }
 

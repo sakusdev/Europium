@@ -6314,6 +6314,126 @@ class MvpPipelineHeadlessTest {
         }
     }
 
+    @Test
+    void phase5SkyLutVolumetricCloudsTaauDrsBloomAndVoxelClipmapsRenderCleanly() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase5-post-clipmap-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setAtmosphereCloudsEnabled(true);
+                    pipeline.setTaauDrsEnabled(true);
+                    pipeline.setVoxelClipmapsEnabled(true);
+
+                    // Populate foreground section + far clipmap chunk column directly ahead at chunkZ = -8 (worldZ = -128)
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+                    pipeline.voxelClipmapCache().setRenderDistanceBlocks(256);
+                    pipeline.voxelClipmapCache().putCompressedColumn(
+                        0, -8, 96, 40, 0xFF33AA44, new byte[]{1, 1, 2, 2}
+                    );
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 70.0, 18.0, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(8.5, 70.0, 18.0, 8.0, 70.0, 18.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(
+                            0.35f, 0.85f, 0.39f, 1.0f, 0.25f, -0.15f, WIDTH, HEIGHT, 2, 0.0f, 0.90f, 1
+                        );
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        colorReadback.clear();
+                        GL45C.glGetTextureImage(
+                            vanillaColorTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, colorReadback
+                        );
+
+                        assertTrue(pipeline.skyLutTexId() > 0, "Expected allocated 256x128 Sky LUT texture");
+                        int cornerPx = findSamplePixel(colorReadback, WIDTH, HEIGHT, 4, 4, HEIGHT - 8, HEIGHT - 8);
+                        int[] skyCloudRgb = unpackRgb(colorReadback, cornerPx);
+                        assertTrue(skyCloudRgb[2] > 30,
+                            "Expected atmosphere sky LUT + cloud output in upper sky, got "
+                                + java.util.Arrays.toString(skyCloudRgb));
+
+                        int centerPx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] fgRgb = unpackRgb(colorReadback, centerPx);
+                        assertTrue(fgRgb[0] > fgRgb[2] + 30,
+                            "Expected tonemapped red foreground quad preserved after TAAU+Bloom, got "
+                                + java.util.Arrays.toString(fgRgb));
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
     private static ByteBuffer makeSolidRgba(int w, int h, int r, int g, int b, int a) {
         ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
         for (int i = 0; i < w * h; i++) {

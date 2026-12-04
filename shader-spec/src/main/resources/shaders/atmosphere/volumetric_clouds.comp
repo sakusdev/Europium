@@ -1,0 +1,104 @@
+#version 460 core
+#include "include/common_structs.glsl"
+
+// Pass 7b Volumetric Clouds (1/16 temporal interleaved 3D FBM + Motion Vector reprojection, SPEC §6 Pass 7)
+// 0 SSBOs, 5 Compute Tex/Img units (<= 16).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_DepthBuffer;
+layout(binding = 1) uniform sampler2D u_SkyLutTex;
+layout(binding = 2) uniform sampler2D u_MotionVecTex;
+layout(binding = 3) uniform sampler2D u_CloudHistoryTex;
+layout(rgba16f, binding = 4) writeonly uniform image2D u_CloudHistoryOut;
+layout(r11f_g11f_b10f, binding = 5) uniform image2D u_HdrImage;
+
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(
+        mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+        mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
+        f.z
+    );
+}
+
+float fbmClouds(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; i++) {
+        v += a * noise3d(p);
+        p = p * 2.03 + vec3(1.7, 9.2, 4.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec3 sampleSkyLut(vec3 dir) {
+    float az = atan(dir.x, -dir.z);
+    float el = asin(clamp(dir.y, -1.0, 1.0));
+    vec2 lutUv = vec2(az / 6.2831853 + 0.5, el / 3.14159265 + 0.5);
+    return textureLod(u_SkyLutTex, lutUv, 0.0).rgb;
+}
+
+void main() {
+    ivec2 dims = imageSize(u_HdrImage);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= dims.x || px.y >= dims.y) {
+        return;
+    }
+
+    float depth = texelFetch(u_DepthBuffer, px, 0).r;
+    if (depth > 0.0) {
+        imageStore(u_CloudHistoryOut, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+    vec4 relFar = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, 0.001, 1.0);
+    vec3 rayDir = normalize(relFar.xyz / max(abs(relFar.w), 1e-5));
+
+    vec3 skyCol = sampleSkyLut(rayDir);
+    vec2 motion = texelFetch(u_MotionVecTex, px, 0).rg;
+    vec2 prevUv = uv - motion;
+    bool validHist = (u_Frame.frameIndex > 0u) && all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+
+    uint phase = ((uint(px.x) & 3u) + ((uint(px.y) & 3u) << 2u));
+    uint activePhase = u_Frame.frameIndex & 15u;
+
+    vec4 cloudSample;
+    if (phase == activePhase || !validHist) {
+        if (rayDir.y > 0.03) {
+            float t = clamp(120.0 / rayDir.y, 60.0, 900.0);
+            vec3 worldBase = vec3(u_Frame.camBlock) + u_Frame.camFrac + rayDir * t;
+            float timeShift = (float(u_Frame.currTick) + u_Frame.partialTick) * 0.03;
+            float d = smoothstep(0.46, 0.78, fbmClouds(worldBase * 0.015 + vec3(timeShift, 0.0, timeShift * 0.4)));
+            float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.1, 1.0);
+            vec3 cCol = mix(vec3(0.65, 0.72, 0.85), vec3(1.0, 0.98, 0.94), d) * skyB;
+            cloudSample = vec4(cCol, d * 0.72 * smoothstep(0.03, 0.18, rayDir.y));
+        } else {
+            cloudSample = vec4(0.0);
+        }
+    } else {
+        cloudSample = textureLod(u_CloudHistoryTex, prevUv, 0.0);
+    }
+
+    imageStore(u_CloudHistoryOut, px, cloudSample);
+    vec3 combined = mix(skyCol, cloudSample.rgb, clamp(cloudSample.a, 0.0, 1.0));
+    imageStore(u_HdrImage, px, vec4(combined, 1.0));
+}

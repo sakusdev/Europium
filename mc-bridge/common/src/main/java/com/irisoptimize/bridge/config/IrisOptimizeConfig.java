@@ -31,6 +31,9 @@ public final class IrisOptimizeConfig {
     public static final String KEY_TRANSLUCENT_PASS = "translucentPass";
     public static final String KEY_LAYER2_ENTITIES = "layer2Entities";
     public static final String KEY_GPU_PARTICLES = "gpuParticles";
+    public static final String KEY_ATMOSPHERE_CLOUDS = "atmosphereClouds";
+    public static final String KEY_TAAU_DRS = "taauDrs";
+    public static final String KEY_VOXEL_CLIPMAPS = "voxelClipmaps";
 
     private final Path configFile;
     private volatile String shaderPack = "default";
@@ -45,6 +48,9 @@ public final class IrisOptimizeConfig {
     private volatile boolean translucentPass = false;
     private volatile boolean layer2Entities = false;
     private volatile boolean gpuParticles = false;
+    private volatile boolean atmosphereClouds = false;
+    private volatile boolean taauDrs = false;
+    private volatile boolean voxelClipmaps = false;
 
     public IrisOptimizeConfig(Path configFile) {
         this.configFile = configFile;
@@ -99,6 +105,9 @@ public final class IrisOptimizeConfig {
         this.translucentPass = parseBoolean(props.getProperty(KEY_TRANSLUCENT_PASS), this.translucentPass);
         this.layer2Entities = parseBoolean(props.getProperty(KEY_LAYER2_ENTITIES), this.layer2Entities);
         this.gpuParticles = parseBoolean(props.getProperty(KEY_GPU_PARTICLES), this.gpuParticles);
+        this.atmosphereClouds = parseBoolean(props.getProperty(KEY_ATMOSPHERE_CLOUDS), this.atmosphereClouds);
+        this.taauDrs = parseBoolean(props.getProperty(KEY_TAAU_DRS), this.taauDrs);
+        this.voxelClipmaps = parseBoolean(props.getProperty(KEY_VOXEL_CLIPMAPS), this.voxelClipmaps);
     }
 
     public void applyExplicitOverrides(
@@ -214,6 +223,9 @@ public final class IrisOptimizeConfig {
         props.setProperty(KEY_TRANSLUCENT_PASS, Boolean.toString(translucentPass));
         props.setProperty(KEY_LAYER2_ENTITIES, Boolean.toString(layer2Entities));
         props.setProperty(KEY_GPU_PARTICLES, Boolean.toString(gpuParticles));
+        props.setProperty(KEY_ATMOSPHERE_CLOUDS, Boolean.toString(atmosphereClouds));
+        props.setProperty(KEY_TAAU_DRS, Boolean.toString(taauDrs));
+        props.setProperty(KEY_VOXEL_CLIPMAPS, Boolean.toString(voxelClipmaps));
         try {
             Path parent = configFile.getParent();
             if (parent != null) {
@@ -340,6 +352,30 @@ public final class IrisOptimizeConfig {
 
     public void setGpuParticles(boolean gpuParticles) {
         this.gpuParticles = gpuParticles;
+    }
+
+    public boolean isAtmosphereClouds() {
+        return atmosphereClouds;
+    }
+
+    public void setAtmosphereClouds(boolean atmosphereClouds) {
+        this.atmosphereClouds = atmosphereClouds;
+    }
+
+    public boolean isTaauDrs() {
+        return taauDrs;
+    }
+
+    public void setTaauDrs(boolean taauDrs) {
+        this.taauDrs = taauDrs;
+    }
+
+    public boolean isVoxelClipmaps() {
+        return voxelClipmaps;
+    }
+
+    public void setVoxelClipmaps(boolean voxelClipmaps) {
+        this.voxelClipmaps = voxelClipmaps;
     }
 
     public static String normalizePackId(String packSpec) {
