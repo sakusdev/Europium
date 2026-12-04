@@ -2,6 +2,7 @@ package com.irisoptimize.bridge.render;
 
 import com.irisoptimize.bridge.IrisOptimizeBootstrap;
 import com.irisoptimize.bridge.IrisOptimizeConstants;
+import com.irisoptimize.bridge.config.IrisOptimizeConfig;
 import com.irisoptimize.bridge.meshing.IrisOptSectionPayloadHolder;
 import com.irisoptimize.bridge.meshing.SectionMeshPayload;
 import com.irisoptimize.bridge.meshing.SpriteMaterialMapper;
@@ -14,6 +15,7 @@ import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
 import com.irisoptimize.pipeline.shaderpack.ShaderPackLoader;
+import com.irisoptimize.pipeline.shaderpack.ShaderPackManifest;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
@@ -34,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -109,6 +112,8 @@ public final class IrisOptimizeWorldRenderer {
 
     private MvpRenderPipeline pipeline;
     private volatile WorkerStagingPool activeWorkerStaging;
+    private volatile IrisOptimizeConfig runtimeConfig;
+    private String lastNonDefaultShaderPack;
     private boolean pipelineInitAttempted;
     private int syncedMaterialCount;
     private boolean hasPrevFrame;
@@ -903,8 +908,9 @@ public final class IrisOptimizeWorldRenderer {
         prevTotalGcCount = currGcCount;
         prevTotalGcTimeMs = currGcTimeMs;
 
-        boolean spikeLogEnabled = IrisOptimizeBootstrap.isSpikeLogEnabled();
-        boolean profileLogEnabled = IrisOptimizeBootstrap.isProfileLogEnabled();
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        boolean spikeLogEnabled = IrisOptimizeBootstrap.isSpikeLogEnabled() || cfg.isSpikeLog() || cfg.isProfileLog();
+        boolean profileLogEnabled = IrisOptimizeBootstrap.isProfileLogEnabled() || cfg.isProfileLog();
         if (spikeLogEnabled) {
             double thresholdMs = resolveSpikeThresholdMsZeroAlloc();
             if (frameWallMs > thresholdMs || ourCpuMs > thresholdMs) {
@@ -937,7 +943,6 @@ public final class IrisOptimizeWorldRenderer {
         pendingUploadedSprites = 0;
         pendingLightUpdateNs = 0L;
         pendingLightSections = 0;
-        frameIngestUsedNs = 0L;
         frameIngestUsedNs = 0L;
 
         if (profileLogEnabled) {
@@ -1065,9 +1070,13 @@ public final class IrisOptimizeWorldRenderer {
             Path shaderCacheDir = IrisOptimizeBootstrap.isShaderCacheEnabled() && mc.gameDirectory != null
                 ? mc.gameDirectory.toPath().resolve("config").resolve("irisoptimize").resolve("shader-cache")
                 : null;
-            LoadedShaderPack activePack = loadConfiguredShaderPack(mc);
+            IrisOptimizeConfig cfg = getOrLoadConfig();
+            if (!"default".equals(cfg.shaderPack())) {
+                this.lastNonDefaultShaderPack = cfg.shaderPack();
+            }
+            LoadedShaderPack activePack = loadConfiguredShaderPack(cfg.shaderPack());
 
-            MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+            MvpRenderPipeline.Config pipelineCfg = new MvpRenderPipeline.Config(
                 SectionTableManager.DEFAULT_MAX_SECTIONS,
                 SpriteMaterialMapper.DEFAULT_CAPACITY,
                 2_097_152,
@@ -1077,12 +1086,13 @@ public final class IrisOptimizeWorldRenderer {
                 shaderCacheDir,
                 true
             ).withShaderPack(activePack);
-            this.pipeline = new MvpRenderPipeline(width, height, cfg);
+            this.pipeline = new MvpRenderPipeline(width, height, pipelineCfg);
             this.pipeline.setFastStateGuard(true);
             this.pipeline.setDebugGroupsEnabled(IrisOptimizeBootstrap.isGlDebugEnabled());
-            this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled());
-            this.pipeline.setLeafSolidifyDistance(IrisOptimizeBootstrap.getLeafSolidifyDistance());
-            this.pipeline.setStochasticAlphaEnabled(IrisOptimizeBootstrap.isStochasticAlphaEnabled());
+            this.pipeline.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled() || cfg.isProfileLog());
+            this.pipeline.setHiZCullingEnabled(cfg.isHiZCulling());
+            this.pipeline.setLeafSolidifyDistance(cfg.leafSolidifyDistance());
+            this.pipeline.setStochasticAlphaEnabled(cfg.isStochasticAlpha());
             this.pipeline.setTextureArraysEnabled(IrisOptimizeBootstrap.isTextureArraysEnabled());
             this.pipeline.setBc7AllRes(IrisOptimizeBootstrap.isBc7AllResEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
@@ -1099,7 +1109,7 @@ public final class IrisOptimizeWorldRenderer {
                 "Initialized Phase 1 MVP V-Buffer pipeline ({}x{}, maxMaterials={}, shaderCache={}, shaderPack={})",
                 width,
                 height,
-                cfg.maxMaterials(),
+                pipelineCfg.maxMaterials(),
                 shaderCacheDir != null ? shaderCacheDir : "disabled",
                 activePack != null
                     ? activePack.manifest().id() + " (" + activePack.sourceDescription() + ")"
@@ -1114,30 +1124,239 @@ public final class IrisOptimizeWorldRenderer {
         }
     }
 
-    private static LoadedShaderPack loadConfiguredShaderPack(Minecraft mc) {
-        String requestedPack = IrisOptimizeBootstrap.getShaderPackName();
-        if (requestedPack == null) {
-            return null;
+    public IrisOptimizeConfig getOrLoadConfig() {
+        IrisOptimizeConfig current = this.runtimeConfig;
+        if (current != null) {
+            return current;
         }
+        Path cfgPath = resolveConfigFilePath();
+        IrisOptimizeConfig loaded = IrisOptimizeConfig.load(cfgPath);
+        this.runtimeConfig = loaded;
+        if (!"default".equals(loaded.shaderPack())) {
+            this.lastNonDefaultShaderPack = loaded.shaderPack();
+        }
+        return loaded;
+    }
+
+    public Path getShaderPacksDirectory() {
+        Minecraft mc = Minecraft.getInstance();
+        Path dir = (mc != null && mc.gameDirectory != null)
+            ? mc.gameDirectory.toPath().resolve("shaderpacks")
+            : Path.of("shaderpacks");
+        try {
+            Files.createDirectories(dir);
+        } catch (Exception ignored) {
+        }
+        return dir;
+    }
+
+    public List<Path> getShaderPackSearchDirs() {
         List<Path> searchDirs = new ArrayList<>();
         String customDir = IrisOptimizeBootstrap.getCustomShaderPacksDir();
         if (customDir != null) {
             searchDirs.add(Path.of(customDir));
         }
-        if (mc.gameDirectory != null) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.gameDirectory != null) {
             searchDirs.add(mc.gameDirectory.toPath().resolve("shaderpacks"));
         }
         searchDirs.add(Path.of("local-shaderpacks"));
+        return searchDirs;
+    }
+
+    public List<ShaderPackEntryInfo> listAvailableShaderPacks() {
+        List<ShaderPackEntryInfo> entries = new ArrayList<>();
+        entries.add(new ShaderPackEntryInfo(
+            "default",
+            "Default (Vanilla / Fastest)",
+            "IrisOptimize",
+            "Built-in",
+            false,
+            false,
+            "builtin:default"
+        ));
+        List<Path> searchDirs = getShaderPackSearchDirs();
+        ClassLoader cl = IrisOptimizeWorldRenderer.class.getClassLoader();
+        for (String id : ShaderPackLoader.listAvailablePackIds(searchDirs, cl)) {
+            try {
+                LoadedShaderPack loaded = ShaderPackLoader.resolvePack(id, searchDirs, cl);
+                if (loaded == null) {
+                    continue;
+                }
+                ShaderPackManifest m = loaded.manifest();
+                boolean external = !loaded.sourceDescription().startsWith("classpath:");
+                entries.add(new ShaderPackEntryInfo(
+                    id,
+                    m.name(),
+                    m.author(),
+                    m.license(),
+                    loaded.hasPostShader(),
+                    external,
+                    loaded.sourceDescription()
+                ));
+            } catch (Exception ex) {
+                LOGGER.warn("Skipping invalid shaderpack '{}': {}", id, ex.getMessage());
+            }
+        }
+        return entries;
+    }
+
+    public String getActiveShaderPackId() {
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            LoadedShaderPack pack = active.activeShaderPack();
+            return pack != null ? pack.manifest().id() : "default";
+        }
+        return getOrLoadConfig().shaderPack();
+    }
+
+    public ShaderPackApplyResult applyShaderPack(String packSpec) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        String normalizedId = IrisOptimizeConfig.normalizePackId(packSpec);
+        long t0 = System.nanoTime();
+        try {
+            LoadedShaderPack loaded = "default".equals(normalizedId)
+                ? null
+                : ShaderPackLoader.resolvePack(
+                    normalizedId,
+                    getShaderPackSearchDirs(),
+                    IrisOptimizeWorldRenderer.class.getClassLoader()
+                );
+            MvpRenderPipeline active = this.pipeline;
+            if (active != null) {
+                active.reloadShaderPack(loaded);
+            }
+            String persistedId = loaded != null ? normalizedId : "default";
+            if (!"default".equals(persistedId)) {
+                this.lastNonDefaultShaderPack = persistedId;
+            }
+            cfg.setShaderPack(persistedId);
+            cfg.save();
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            String displayName = loaded != null ? loaded.manifest().name() : "Default (Vanilla / Fastest)";
+            LOGGER.info("Applied shaderpack '{}' ({}) in {} ms", persistedId, displayName, elapsedMs);
+            return new ShaderPackApplyResult(true, persistedId, displayName, elapsedMs, "Applied: " + displayName);
+        } catch (Exception ex) {
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            LOGGER.warn("Failed to apply shaderpack '{}': {}", packSpec, ex.getMessage());
+            return new ShaderPackApplyResult(false, normalizedId, normalizedId, elapsedMs, "Failed: " + ex.getMessage());
+        }
+    }
+
+    public ShaderPackApplyResult toggleShaderPackQuick() {
+        String activeId = getActiveShaderPackId();
+        if (!"default".equals(activeId)) {
+            this.lastNonDefaultShaderPack = activeId;
+            return applyShaderPack("default");
+        }
+        String candidate = this.lastNonDefaultShaderPack;
+        if (candidate == null || "default".equals(candidate)) {
+            for (ShaderPackEntryInfo entry : listAvailableShaderPacks()) {
+                if (!"default".equals(entry.id())) {
+                    candidate = entry.id();
+                    break;
+                }
+            }
+        }
+        if (candidate == null) {
+            return new ShaderPackApplyResult(false, "default", "Default", 0L, "No shaderpack installed");
+        }
+        return applyShaderPack(candidate);
+    }
+
+    public void setFusedResolveEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setFusedResolve(enabled);
+        cfg.save();
+    }
+
+    public void setHiZCullingEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setHiZCulling(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setHiZCullingEnabled(enabled);
+        }
+    }
+
+    public void setLeafSolidifyDistance(float meters) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setLeafSolidifyDistance(meters);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setLeafSolidifyDistance(cfg.leafSolidifyDistance());
+        }
+    }
+
+    public void setStochasticAlphaEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setStochasticAlpha(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setStochasticAlphaEnabled(enabled);
+        }
+    }
+
+    public void setProfileLogEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setProfileLog(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled() || enabled);
+        }
+    }
+
+    public MvpRenderPipeline activePipeline() {
+        return pipeline;
+    }
+
+    public record ShaderPackEntryInfo(
+        String id,
+        String displayName,
+        String author,
+        String license,
+        boolean hasPostShader,
+        boolean external,
+        String sourceDescription
+    ) {
+    }
+
+    public record ShaderPackApplyResult(
+        boolean success,
+        String packId,
+        String displayName,
+        long elapsedMs,
+        String message
+    ) {
+    }
+
+    private static Path resolveConfigFilePath() {
+        if (!MC_RUNTIME_AVAILABLE) {
+            return Path.of("config").resolve("irisoptimize").resolve("config.properties");
+        }
+        Minecraft mc = Minecraft.getInstance();
+        Path base = (mc != null && mc.gameDirectory != null) ? mc.gameDirectory.toPath() : Path.of(".");
+        return base.resolve("config").resolve("irisoptimize").resolve("config.properties");
+    }
+
+    private LoadedShaderPack loadConfiguredShaderPack(String packSpec) {
+        if (packSpec == null || "default".equals(IrisOptimizeConfig.normalizePackId(packSpec))) {
+            return null;
+        }
         try {
             return ShaderPackLoader.resolvePack(
-                requestedPack,
-                searchDirs,
+                packSpec,
+                getShaderPackSearchDirs(),
                 IrisOptimizeWorldRenderer.class.getClassLoader()
             );
         } catch (Exception ex) {
             LOGGER.warn(
                 "Failed to load shaderpack '{}' (falling back to built-in default shading): {}",
-                requestedPack,
+                packSpec,
                 ex.getMessage()
             );
             return null;
@@ -1164,7 +1383,6 @@ public final class IrisOptimizeWorldRenderer {
         pendingUploadedSprites = 0;
         pendingLightUpdateNs = 0L;
         pendingLightSections = 0;
-        frameIngestUsedNs = 0L;
         frameIngestUsedNs = 0L;
         cachedSpikeThresholdProp = System.getProperty(IrisOptimizeBootstrap.SPIKE_THRESHOLD_MS_PROPERTY);
         cachedSpikeThresholdMs = IrisOptimizeBootstrap.getSpikeThresholdMs();

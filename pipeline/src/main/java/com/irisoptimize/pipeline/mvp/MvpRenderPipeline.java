@@ -455,6 +455,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private long lastGpuDispatchNs;
     private int lastFrameResizes;
 
+    private final ProgramBinaryCache shaderCache;
+    private LoadedShaderPack activeShaderPack;
+
     private final boolean subgroupCompactionActive;
     private final int spdHiZProgram;
     private final int pass2aCullProgram;
@@ -465,11 +468,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int vbufferOpaqueProgram;
     private final int vbufferCutoutProgram;
     private final int tileClassifyProgram;
-    private final int resolveMvpProgram;
-    private final int resolveTileMultiBucketProgram;
+    private int resolveMvpProgram;
+    private int resolveTileMultiBucketProgram;
     private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private final int[] resolveDirectSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
-    private final int compositeProgram;
+    private int compositeProgram;
 
     private final TransientResourcePool resourcePool = new TransientResourcePool();
     private final RenderGraphExecutor graphExecutor = new RenderGraphExecutor(resourcePool);
@@ -532,11 +535,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
             this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
             this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
-            ProgramBinaryCache cache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
+            this.shaderCache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
+            this.activeShaderPack = config.shaderPack();
             this.textureArrayManager = new TextureArrayBucketManager(
                 TextureArrayBucketManager.MAX_LAYERS_PER_BUCKET,
                 TextureArrayBucketManager.DEFAULT_INITIAL_LAYERS,
-                cache
+                this.shaderCache
             );
             this.biomeColorMap = new BiomeColorMapManager();
 
@@ -662,48 +666,47 @@ public final class MvpRenderPipeline implements AutoCloseable {
             clearUIntScratch.put(0, 0).put(1, 0).put(2, 0).put(3, 0);
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
 
-            LoadedShaderPack activePack = config.shaderPack();
-            GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(activePack));
+            GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(this.activeShaderPack));
             this.subgroupCompactionActive = GlShaderCompiler.SubgroupSupport.detectFromCurrentContext().isSupported();
 
             this.spdHiZProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/spd_hiz.comp",
                 false,
                 false
             );
             this.pass2aCullProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/pass2a_cull.comp",
                 false,
                 false
             );
             this.pass2bCullProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/pass2b_cull.comp",
                 false,
                 false
             );
             this.prepareCompactProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/prepare_compact.comp",
                 false,
                 false
             );
             this.compactPrimsProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/compact_prims.comp",
                 false,
                 true
             );
             this.finalizeIndirectProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/cull/finalize_indirect.comp",
                 false,
                 false
@@ -711,79 +714,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             this.vbufferOpaqueProgram = compileGraphicsShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/vbuffer/vbuffer_opaque.vert",
                 "shaders/vbuffer/vbuffer_opaque.frag",
                 false
             );
             this.vbufferCutoutProgram = compileGraphicsShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/vbuffer/vbuffer_cutout.vert",
                 "shaders/vbuffer/vbuffer_cutout.frag",
                 false
             );
             this.tileClassifyProgram = compileComputeShader(
                 compiler,
-                cache,
+                shaderCache,
                 "shaders/resolve/tile_classify_mvp.comp",
                 false,
                 false
             );
-            Map<String, String> resolveBaseDefines = activePack != null
-                ? activePack.buildResolveDefines(Collections.emptyMap())
-                : Collections.emptyMap();
-            Map<String, String> resolveTileMultiDefines = activePack != null
-                ? activePack.buildResolveDefines(Map.of("USE_TILE_LIST", "1"))
-                : Map.of("USE_TILE_LIST", "1");
-            Map<String, String> compositeDefines = activePack != null
-                ? activePack.buildCompositeDefines()
-                : Collections.emptyMap();
-
-            this.resolveMvpProgram = compileComputeShader(
-                compiler,
-                cache,
-                "shaders/resolve/resolve_mvp.comp",
-                resolveBaseDefines,
-                config.enableFp16(),
-                false
-            );
-            this.resolveTileMultiBucketProgram = compileComputeShader(
-                compiler,
-                cache,
-                "shaders/resolve/resolve_mvp.comp",
-                resolveTileMultiDefines,
-                config.enableFp16(),
-                false
-            );
-            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-                Map<String, String> singleTileDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1");
-                Map<String, String> singleDirectDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b));
-                this.resolveSingleBucketPrograms[b] = compileComputeShader(
-                    compiler,
-                    cache,
-                    "shaders/resolve/resolve_mvp.comp",
-                    activePack != null ? activePack.buildResolveDefines(singleTileDefines) : singleTileDefines,
-                    config.enableFp16(),
-                    false
-                );
-                this.resolveDirectSingleBucketPrograms[b] = compileComputeShader(
-                    compiler,
-                    cache,
-                    "shaders/resolve/resolve_mvp.comp",
-                    activePack != null ? activePack.buildResolveDefines(singleDirectDefines) : singleDirectDefines,
-                    config.enableFp16(),
-                    false
-                );
-            }
-            this.compositeProgram = compileGraphicsShader(
-                compiler,
-                cache,
-                "shaders/composite/composite_to_vanilla.vert",
-                "shaders/composite/composite_to_vanilla.frag",
-                compositeDefines,
-                false
-            );
+            ShaderPackPrograms packPrograms = compileShaderPackPrograms(compiler, shaderCache, this.activeShaderPack);
+            installShaderPackPrograms(packPrograms, false);
 
             rebuildGraphForResolution(initialWidth, initialHeight);
         } finally {
@@ -804,7 +755,142 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     public LoadedShaderPack activeShaderPack() {
-        return config.shaderPack();
+        return activeShaderPack;
+    }
+
+    public boolean isFp16Enabled() {
+        return config.enableFp16();
+    }
+
+    /**
+     * Atomically hot-reloads Resolve and Composite shader programs for {@code newPack} without
+     * discarding uploaded section geometry, texture arrays, or sparse light pages.
+     *
+     * <p>If compilation fails for any stage, all partially created program handles are deleted and
+     * the previous shaderpack remains active.
+     */
+    public void reloadShaderPack(LoadedShaderPack newPack) throws IOException {
+        ensureOpen();
+        GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(newPack));
+        ShaderPackPrograms compiled = compileShaderPackPrograms(compiler, shaderCache, newPack);
+        installShaderPackPrograms(compiled, true);
+        this.activeShaderPack = newPack;
+    }
+
+    private ShaderPackPrograms compileShaderPackPrograms(
+        GlShaderCompiler compiler,
+        ProgramBinaryCache cache,
+        LoadedShaderPack pack
+    ) throws IOException {
+        int newResolveMvp = 0;
+        int newResolveTileMulti = 0;
+        int[] newSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
+        int[] newDirectSingleBucket = new int[TextureArrayBucketManager.BUCKET_COUNT];
+        int newComposite = 0;
+        try {
+            Map<String, String> resolveBaseDefines = pack != null
+                ? pack.buildResolveDefines(Collections.emptyMap())
+                : Collections.emptyMap();
+            Map<String, String> resolveTileMultiDefines = pack != null
+                ? pack.buildResolveDefines(Map.of("USE_TILE_LIST", "1"))
+                : Map.of("USE_TILE_LIST", "1");
+            Map<String, String> compositeDefines = pack != null
+                ? pack.buildCompositeDefines()
+                : Collections.emptyMap();
+
+            newResolveMvp = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/resolve/resolve_mvp.comp",
+                resolveBaseDefines,
+                config.enableFp16(),
+                false
+            );
+            newResolveTileMulti = compileComputeShader(
+                compiler,
+                cache,
+                "shaders/resolve/resolve_mvp.comp",
+                resolveTileMultiDefines,
+                config.enableFp16(),
+                false
+            );
+            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                Map<String, String> singleTileDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b), "USE_TILE_LIST", "1");
+                Map<String, String> singleDirectDefines = Map.of("SINGLE_BUCKET_ID", String.valueOf(b));
+                newSingleBucket[b] = compileComputeShader(
+                    compiler,
+                    cache,
+                    "shaders/resolve/resolve_mvp.comp",
+                    pack != null ? pack.buildResolveDefines(singleTileDefines) : singleTileDefines,
+                    config.enableFp16(),
+                    false
+                );
+                newDirectSingleBucket[b] = compileComputeShader(
+                    compiler,
+                    cache,
+                    "shaders/resolve/resolve_mvp.comp",
+                    pack != null ? pack.buildResolveDefines(singleDirectDefines) : singleDirectDefines,
+                    config.enableFp16(),
+                    false
+                );
+            }
+            newComposite = compileGraphicsShader(
+                compiler,
+                cache,
+                "shaders/composite/composite_to_vanilla.vert",
+                "shaders/composite/composite_to_vanilla.frag",
+                compositeDefines,
+                false
+            );
+            return new ShaderPackPrograms(
+                newResolveMvp,
+                newResolveTileMulti,
+                newSingleBucket,
+                newDirectSingleBucket,
+                newComposite
+            );
+        } catch (IOException | RuntimeException ex) {
+            deleteProgramIfValid(newResolveMvp);
+            deleteProgramIfValid(newResolveTileMulti);
+            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                deleteProgramIfValid(newSingleBucket[b]);
+                deleteProgramIfValid(newDirectSingleBucket[b]);
+            }
+            deleteProgramIfValid(newComposite);
+            throw ex;
+        }
+    }
+
+    private void installShaderPackPrograms(ShaderPackPrograms next, boolean deletePrevious) {
+        if (deletePrevious) {
+            deleteProgramIfValid(this.resolveMvpProgram);
+            deleteProgramIfValid(this.resolveTileMultiBucketProgram);
+            for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+                deleteProgramIfValid(this.resolveSingleBucketPrograms[b]);
+                deleteProgramIfValid(this.resolveDirectSingleBucketPrograms[b]);
+            }
+            deleteProgramIfValid(this.compositeProgram);
+        }
+        this.resolveMvpProgram = next.resolveMvpProgram();
+        this.resolveTileMultiBucketProgram = next.resolveTileMultiBucketProgram();
+        System.arraycopy(next.resolveSingleBucketPrograms(), 0, this.resolveSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
+        System.arraycopy(next.resolveDirectSingleBucketPrograms(), 0, this.resolveDirectSingleBucketPrograms, 0, TextureArrayBucketManager.BUCKET_COUNT);
+        this.compositeProgram = next.compositeProgram();
+    }
+
+    private static void deleteProgramIfValid(int programId) {
+        if (programId > 0) {
+            GL20C.glDeleteProgram(programId);
+        }
+    }
+
+    private record ShaderPackPrograms(
+        int resolveMvpProgram,
+        int resolveTileMultiBucketProgram,
+        int[] resolveSingleBucketPrograms,
+        int[] resolveDirectSingleBucketPrograms,
+        int compositeProgram
+    ) {
     }
 
     public void setHiZCullingEnabled(boolean enabled) {
@@ -3919,22 +4005,27 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
-            GL20C.glDeleteProgram(spdHiZProgram);
-            GL20C.glDeleteProgram(pass2aCullProgram);
-            GL20C.glDeleteProgram(pass2bCullProgram);
-            GL20C.glDeleteProgram(prepareCompactProgram);
-            GL20C.glDeleteProgram(compactPrimsProgram);
-            GL20C.glDeleteProgram(finalizeIndirectProgram);
-            GL20C.glDeleteProgram(vbufferOpaqueProgram);
-            GL20C.glDeleteProgram(vbufferCutoutProgram);
-            GL20C.glDeleteProgram(tileClassifyProgram);
-            GL20C.glDeleteProgram(resolveMvpProgram);
-            GL20C.glDeleteProgram(resolveTileMultiBucketProgram);
+            deleteProgramIfValid(spdHiZProgram);
+            deleteProgramIfValid(pass2aCullProgram);
+            deleteProgramIfValid(pass2bCullProgram);
+            deleteProgramIfValid(prepareCompactProgram);
+            deleteProgramIfValid(compactPrimsProgram);
+            deleteProgramIfValid(finalizeIndirectProgram);
+            deleteProgramIfValid(vbufferOpaqueProgram);
+            deleteProgramIfValid(vbufferCutoutProgram);
+            deleteProgramIfValid(tileClassifyProgram);
+            deleteProgramIfValid(resolveMvpProgram);
+            resolveMvpProgram = 0;
+            deleteProgramIfValid(resolveTileMultiBucketProgram);
+            resolveTileMultiBucketProgram = 0;
             for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
-                GL20C.glDeleteProgram(resolveSingleBucketPrograms[b]);
-                GL20C.glDeleteProgram(resolveDirectSingleBucketPrograms[b]);
+                deleteProgramIfValid(resolveSingleBucketPrograms[b]);
+                resolveSingleBucketPrograms[b] = 0;
+                deleteProgramIfValid(resolveDirectSingleBucketPrograms[b]);
+                resolveDirectSingleBucketPrograms[b] = 0;
             }
-            GL20C.glDeleteProgram(compositeProgram);
+            deleteProgramIfValid(compositeProgram);
+            compositeProgram = 0;
 
             deleteTextureViews(prevHiZLevelViews);
             deleteTextureViews(currHiZLevelViews);

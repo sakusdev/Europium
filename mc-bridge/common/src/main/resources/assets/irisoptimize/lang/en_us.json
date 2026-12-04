@@ -1,0 +1,15 @@
+{
+  "key.categories.irisoptimize": "IrisOptimize",
+  "key.irisoptimize.open_settings": "Shaderpack & Renderer Settings",
+  "key.irisoptimize.toggle_shaders": "Toggle Shaderpack",
+  "screen.irisoptimize.button": "IrisOptimize...",
+  "screen.irisoptimize.title": "IrisOptimize Shaderpacks & Settings",
+  "screen.irisoptimize.apply": "Apply Shaderpack",
+  "screen.irisoptimize.open_folder": "Open Folder",
+  "screen.irisoptimize.refresh": "Refresh",
+  "screen.irisoptimize.fused_resolve": "Fused Resolve: %s",
+  "screen.irisoptimize.hiz_culling": "Hi-Z Culling: %s",
+  "screen.irisoptimize.leaf_solidify": "Leaf Solidify: %s",
+  "screen.irisoptimize.stochastic_alpha": "Stochastic Alpha: %s",
+  "screen.irisoptimize.profile_log": "Profile Log: %s"
+}

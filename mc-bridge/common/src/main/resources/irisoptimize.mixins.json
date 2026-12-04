@@ -16,6 +16,7 @@
     "ChunkBuilderWorkerMixin",
     "ClientChunkCacheMixin",
     "DefaultChunkRendererMixin",
+    "OptionsScreenMixin",
     "RenderSectionManagerMixin",
     "SodiumWorldRendererMixin",
     "SpriteContentsAccessor",

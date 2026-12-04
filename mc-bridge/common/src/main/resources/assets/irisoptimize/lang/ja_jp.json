@@ -1,0 +1,15 @@
+{
+  "key.categories.irisoptimize": "あいりすおぷてぃまいず！",
+  "key.irisoptimize.open_settings": "シェーダー・設定画面を開く",
+  "key.irisoptimize.toggle_shaders": "シェーダーパック切替",
+  "screen.irisoptimize.button": "シェーダー設定...",
+  "screen.irisoptimize.title": "IrisOptimize シェーダーパック & 描画設定",
+  "screen.irisoptimize.apply": "シェーダーを適用",
+  "screen.irisoptimize.open_folder": "フォルダを開く",
+  "screen.irisoptimize.refresh": "再読込",
+  "screen.irisoptimize.fused_resolve": "統合Resolve高速化: %s",
+  "screen.irisoptimize.hiz_culling": "Hi-Z カリング: %s",
+  "screen.irisoptimize.leaf_solidify": "遠距離葉ソリッド化: %s",
+  "screen.irisoptimize.stochastic_alpha": "確率的アルファ: %s",
+  "screen.irisoptimize.profile_log": "計測ログ出力: %s"
+}

@@ -5345,6 +5345,138 @@ class MvpPipelineHeadlessTest {
         }
     }
 
+    @Test
+    void reloadShaderPackHotSwapsProgramsWithoutLosingGeometry(@TempDir Path tempDir) throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-hot-reload-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                double camX = 8.0, camY = 70.0, camZ = 18.0;
+                float[] view = new float[16];
+                float[] proj = new float[16];
+                CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                    (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                );
+
+                Path cacheDir = tempDir.resolve("hot-reload-cache");
+                MvpRenderPipeline.Config cfg = new MvpRenderPipeline.Config(
+                    64, 64, 256, 256, 64, 64L * 1024L, cacheDir, true
+                );
+
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 4)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+                        int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] defaultRgb = unpackRgb(colorReadback, cx);
+                        assertTrue(defaultRgb[0] > 80 && defaultRgb[0] > defaultRgb[2]);
+
+                        ClassLoader cl = MvpPipelineHeadlessTest.class.getClassLoader();
+                        LoadedShaderPack makeup = ShaderPackLoader.loadFromClasspath("makeup-ultra-fast", cl);
+                        LoadedShaderPack vanillaa = ShaderPackLoader.loadFromClasspath("vanillaa", cl);
+                        assertNotNull(makeup);
+                        assertNotNull(vanillaa);
+
+                        pipeline.reloadShaderPack(makeup);
+                        assertEquals("makeup-ultra-fast", pipeline.activeShaderPack().manifest().id());
+                        assertEquals(1, pipeline.sectionTable().loadedSectionCount());
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 1, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+                        int[] makeupRgb = unpackRgb(colorReadback, cx);
+                        assertTrue(makeupRgb[0] > 80 && makeupRgb[0] > makeupRgb[2]);
+
+                        pipeline.reloadShaderPack(vanillaa);
+                        assertEquals("vanillaa", pipeline.activeShaderPack().manifest().id());
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 2, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+                        int[] vanillaaRgb = unpackRgb(colorReadback, cx);
+                        assertTrue(vanillaaRgb[0] > 80 && vanillaaRgb[0] > vanillaaRgb[2]);
+
+                        pipeline.reloadShaderPack(null);
+                        assertNull(pipeline.activeShaderPack());
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 3, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        GL11C.glFinish();
+                        int[] restoredRgb = unpackRgb(colorReadback, cx);
+                        assertEquals(defaultRgb[0], restoredRgb[0]);
+                        assertEquals(defaultRgb[1], restoredRgb[1]);
+                        assertEquals(defaultRgb[2], restoredRgb[2]);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors during shaderpack hot-reload, got: "
+                        + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
     private static ByteBuffer makeSolidRgba(int w, int h, int r, int g, int b, int a) {
         ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
         for (int i = 0; i < w * h; i++) {
