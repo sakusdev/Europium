@@ -22,6 +22,8 @@ class IrisOptimizeConfigTest {
         assertFalse(initial.isStochasticAlpha());
         assertFalse(initial.isProfileLog());
         assertFalse(initial.isSpikeLog());
+        assertFalse(initial.isHybridShadows());
+        assertFalse(initial.isClusteredLights());
 
         initial.setShaderPack("makeup-ultra-fast");
         initial.setFusedResolve(false);
@@ -30,6 +32,8 @@ class IrisOptimizeConfigTest {
         initial.setStochasticAlpha(true);
         initial.setProfileLog(true);
         initial.setSpikeLog(true);
+        initial.setHybridShadows(true);
+        initial.setClusteredLights(true);
         initial.save();
 
         assertTrue(Files.isRegularFile(cfgPath));
@@ -41,6 +45,8 @@ class IrisOptimizeConfigTest {
         assertTrue(reloaded.isStochasticAlpha());
         assertTrue(reloaded.isProfileLog());
         assertTrue(reloaded.isSpikeLog());
+        assertTrue(reloaded.isHybridShadows());
+        assertTrue(reloaded.isClusteredLights());
     }
 
     @Test

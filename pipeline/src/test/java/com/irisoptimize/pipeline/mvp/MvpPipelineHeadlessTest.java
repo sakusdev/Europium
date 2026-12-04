@@ -11,6 +11,7 @@ import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.VoxelSectionMaskLayout;
 import com.irisoptimize.coregl.math.ReversedZMath;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
@@ -5774,6 +5775,283 @@ class MvpPipelineHeadlessTest {
                         MemoryUtil.memFree(depthReadback);
                         MemoryUtil.memFree(clearColorBuf);
                         MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void phase3MotionVectorsOctNormalAndSoftwareVrsGenerateValidOutputs() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase3-motion-vrs-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setMotionVrsEnabled(true);
+
+                    int matWhite = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_white", 0.5f, 0.5f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 0)
+                    );
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matWhite, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    FloatBuffer rgReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT * 2);
+                    int vrsW = Math.max(1, (WIDTH + 7) >>> 3);
+                    int vrsH = Math.max(1, (HEIGHT + 7) >>> 3);
+                    ByteBuffer vrsReadback = MemoryUtil.memAlloc(vrsW * vrsH);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            8.0, 70.0, 18.0, view, proj, 0, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(9.0, 70.0, 18.0, 8.0, 70.0, 18.0, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(
+                            0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 2, 0.0f, 1.0f, 1
+                        );
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+
+                        assertTrue(pipeline.lastMotionVecTexId() > 0, "Expected motion vector texture handle");
+                        assertTrue(pipeline.lastOctNormalTexId() > 0, "Expected oct normal texture handle");
+                        assertTrue(pipeline.lastVrsMaskTexId() > 0, "Expected VRS mask texture handle");
+
+                        int cx = WIDTH / 2;
+                        int cy = HEIGHT / 2;
+                        int centerRgIdx = (cy * WIDTH + cx) * 2;
+
+                        GL45C.glGetTextureImage(
+                            pipeline.lastOctNormalTexId(), 0, GL30C.GL_RG, GL11C.GL_FLOAT, rgReadback
+                        );
+                        float octX = rgReadback.get(centerRgIdx);
+                        float octY = rgReadback.get(centerRgIdx + 1);
+                        float decodedZ = 1.0f - Math.abs(octX) - Math.abs(octY);
+                        assertTrue(decodedZ > 0.85f,
+                            "Expected +Z facing octahedral normal, got (" + octX + ", " + octY + "), z=" + decodedZ);
+
+                        GL45C.glGetTextureImage(
+                            pipeline.lastMotionVecTexId(), 0, GL30C.GL_RG, GL11C.GL_FLOAT, rgReadback
+                        );
+                        float mvX = rgReadback.get(centerRgIdx);
+                        float mvY = rgReadback.get(centerRgIdx + 1);
+                        assertTrue(Math.abs(mvX) > 1e-3f && Math.abs(mvX) < 0.5f,
+                            "Expected non-zero horizontal motion vector after +1m camera shift, got " + mvX);
+                        assertTrue(Math.abs(mvY) < 0.02f, "Expected negligible vertical motion, got " + mvY);
+
+                        GL45C.glGetTextureImage(
+                            pipeline.lastVrsMaskTexId(), 0, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_BYTE, vrsReadback
+                        );
+                        int tileVrs = vrsReadback.get((cy >>> 3) * vrsW + (cx >>> 3)) & 0xFF;
+                        assertTrue(tileVrs == 1 || tileVrs == 2 || tileVrs == 4,
+                            "Expected VRS rate 1/2/4, got " + tileVrs);
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(rgReadback);
+                        MemoryUtil.memFree(vrsReadback);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
+    void phase3HybridShadowsDdaShadowMapAndClusteredLightsRenderCleanly() throws Exception {
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "iris-phase3-shadow-clustered-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                MvpRenderPipeline.Config cfg = MvpRenderPipeline.Config.defaults();
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, cfg)
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    pipeline.setMotionVrsEnabled(true);
+                    pipeline.setHybridShadowsEnabled(true);
+                    pipeline.setClusteredLightsEnabled(true);
+
+                    int matWhite = pipeline.materialRegistry().registerAtlasSprite(
+                        "test:solid_white", 0.5f, 0.5f, 0.5f, 0.5f, 0.0f
+                    );
+                    int secId = pipeline.sectionTable().loadSection(
+                        0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(2, 0)
+                    );
+                    long solidMaskPtr = MemoryUtil.nmemCalloc(1L, VoxelSectionMaskLayout.SIZE_BYTES);
+                    long approxMaskPtr = MemoryUtil.nmemCalloc(1L, VoxelSectionMaskLayout.SIZE_BYTES);
+                    long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                    try {
+                        // Place solid voxel blockers near the top-right in front of the +Z quad so 2-level DDA finds occlusion
+                        for (int bz = 6; bz <= 10; bz++) {
+                            for (int by = 8; by <= 10; by++) {
+                                VoxelSectionMaskLayout.setVoxel(solidMaskPtr, 9, by, bz, true);
+                                VoxelSectionMaskLayout.setVoxel(approxMaskPtr, 9, by, bz, true);
+                            }
+                        }
+                        pipeline.uploadSectionVoxelMasks(secId, solidMaskPtr, approxMaskPtr);
+
+                        PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matWhite, 0, secId, 0);
+                        pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                    } finally {
+                        MemoryUtil.nmemFree(solidMaskPtr);
+                        MemoryUtil.nmemFree(approxMaskPtr);
+                        MemoryUtil.nmemFree(qPtr);
+                    }
+
+                    double camX = 8.0, camY = 70.0, camZ = 18.0;
+                    float[] view = new float[16];
+                    float[] proj = new float[16];
+                    CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                    CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                        (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                    );
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer depthReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    FloatBuffer shadowAoReadback = MemoryUtil.memAllocFloat(WIDTH * HEIGHT * 2);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        pipeline.clusteredLightManager().beginFrameLights();
+                        pipeline.clusteredLightManager().addPointLight(0.0f, 0.0f, -10.5f, 8.0f, 1.0f, 0.05f, 0.05f, 4.0f);
+
+                        clearColorBuf.position(0).limit(4);
+                        clearDepthBuf.position(0).limit(1);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                        GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                        pipeline.frameState().updateFromMatrices(camX, camY, camZ, camX, camY, camZ, view, view, proj);
+                        pipeline.frameState().setLightingAndTiming(
+                            0.0f, 0.0f, 1.0f, 0.25f, 0.0f, 0.0f, WIDTH, HEIGHT, 1, 0.0f, 0.15f, 0
+                        );
+                        pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                        GL11C.glFinish();
+                        colorReadback.clear();
+                        GL45C.glGetTextureImage(
+                            vanillaColorTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, colorReadback
+                        );
+
+                        assertTrue(pipeline.lastShadowMapRedrawn(), "First hybrid-shadow frame must redraw shadow map");
+                        assertTrue(pipeline.lastShadowAoTexId() > 0, "Expected hybrid shadow+AO texture handle");
+
+                        GL45C.glGetTextureImage(
+                            pipeline.lastShadowAoTexId(), 0, GL30C.GL_RG, GL11C.GL_FLOAT, shadowAoReadback
+                        );
+                        int centerRgIdx = ((HEIGHT / 2) * WIDTH + (WIDTH / 2)) * 2;
+                        float sunVis = shadowAoReadback.get(centerRgIdx);
+                        float ao = shadowAoReadback.get(centerRgIdx + 1);
+                        assertTrue(sunVis >= 0.0f && sunVis <= 1.0f, "Invalid sunVis: " + sunVis);
+                        assertTrue(ao > 0.0f && ao <= 1.0f, "Invalid AO factor: " + ao);
+
+                        int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                        int[] litRgb = unpackRgb(colorReadback, cx);
+                        assertTrue(litRgb[0] > litRgb[2] + 30,
+                            "Expected red clustered point light to tint white surface warm red, got "
+                                + java.util.Arrays.toString(litRgb));
+
+                        // Second static frame must reuse cached orthographic shadow map (sun angle unchanged)
+                        pipeline.clusteredLightManager().beginFrameLights();
+                        renderAndReadCenter(
+                            pipeline, vanillaFbo, vanillaColorTex, vanillaDepthTex, blockAtlas,
+                            camX, camY, camZ, view, proj, 1, clearColorBuf, clearDepthBuf, colorReadback, depthReadback
+                        );
+                        assertFalse(pipeline.lastShadowMapRedrawn(),
+                            "Static second frame should reuse cached orthographic shadow map");
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(depthReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                        MemoryUtil.memFree(shadowAoReadback);
                     }
                 }
                 assertEquals(0, debugMessenger.highOrMediumCount(),

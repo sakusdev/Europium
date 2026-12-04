@@ -471,11 +471,23 @@ public final class IrisOptimizeWorldRenderer {
                 active.removeSectionGeometry(existingId);
                 if (payload != null) {
                     applyPayloadLight(active, existingId, payload);
+                    if (payload.solidMaskPtr() != 0L && payload.approxMaskPtr() != 0L) {
+                        active.uploadSectionVoxelMasks(existingId, payload.solidMaskPtr(), payload.approxMaskPtr());
+                    } else {
+                        active.voxelMaskManager().clearSection(existingId);
+                    }
+                } else {
+                    active.voxelMaskManager().clearSection(existingId);
                 }
             } else if (payload != null && payload.voxelLight4096() != null) {
                 int sectionId = active.sectionTable().loadSection(secX, secY, secZ, payload.sectionLightEntry());
                 preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
                 applyPayloadLight(active, sectionId, payload);
+                if (payload.solidMaskPtr() != 0L && payload.approxMaskPtr() != 0L) {
+                    active.uploadSectionVoxelMasks(sectionId, payload.solidMaskPtr(), payload.approxMaskPtr());
+                } else {
+                    active.voxelMaskManager().clearSection(sectionId);
+                }
             }
             return;
         }
@@ -485,6 +497,11 @@ public final class IrisOptimizeWorldRenderer {
             sectionId = active.sectionTable().loadSection(secX, secY, secZ, payload.sectionLightEntry());
         }
         applyPayloadLight(active, sectionId, payload);
+        if (payload.solidMaskPtr() != 0L && payload.approxMaskPtr() != 0L) {
+            active.uploadSectionVoxelMasks(sectionId, payload.solidMaskPtr(), payload.approxMaskPtr());
+        } else {
+            active.voxelMaskManager().clearSection(sectionId);
+        }
         preRegisteredSectionIds.put(packSectionKey(secX, secY, secZ), sectionId);
 
         active.removeSectionGeometry(sectionId);
@@ -1094,6 +1111,9 @@ public final class IrisOptimizeWorldRenderer {
             this.pipeline.setHiZCullingEnabled(cfg.isHiZCulling());
             this.pipeline.setLeafSolidifyDistance(cfg.leafSolidifyDistance());
             this.pipeline.setStochasticAlphaEnabled(cfg.isStochasticAlpha());
+            this.pipeline.setHybridShadowsEnabled(cfg.isHybridShadows());
+            this.pipeline.setClusteredLightsEnabled(cfg.isClusteredLights());
+            this.pipeline.setMotionVrsEnabled(cfg.isHybridShadows() || cfg.isClusteredLights());
             this.pipeline.setTextureArraysEnabled(IrisOptimizeBootstrap.isTextureArraysEnabled());
             this.pipeline.setBc7AllRes(IrisOptimizeBootstrap.isBc7AllResEnabled());
             this.pipeline.setResizeListener((bufferName, oldBytes, newBytes) ->
@@ -1312,6 +1332,28 @@ public final class IrisOptimizeWorldRenderer {
         MvpRenderPipeline active = this.pipeline;
         if (active != null) {
             active.setProfilingEnabled(IrisOptimizeBootstrap.isProfileLogEnabled() || enabled);
+        }
+    }
+
+    public void setHybridShadowsEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setHybridShadows(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setHybridShadowsEnabled(enabled);
+            active.setMotionVrsEnabled(enabled || cfg.isClusteredLights());
+        }
+    }
+
+    public void setClusteredLightsEnabled(boolean enabled) {
+        IrisOptimizeConfig cfg = getOrLoadConfig();
+        cfg.setClusteredLights(enabled);
+        cfg.save();
+        MvpRenderPipeline active = this.pipeline;
+        if (active != null) {
+            active.setClusteredLightsEnabled(enabled);
+            active.setMotionVrsEnabled(enabled || cfg.isHybridShadows());
         }
     }
 

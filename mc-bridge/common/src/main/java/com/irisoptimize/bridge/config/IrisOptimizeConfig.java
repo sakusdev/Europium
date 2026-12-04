@@ -26,6 +26,8 @@ public final class IrisOptimizeConfig {
     public static final String KEY_STOCHASTIC_ALPHA = "stochasticAlpha";
     public static final String KEY_PROFILE_LOG = "profileLog";
     public static final String KEY_SPIKE_LOG = "spikeLog";
+    public static final String KEY_HYBRID_SHADOWS = "hybridShadows";
+    public static final String KEY_CLUSTERED_LIGHTS = "clusteredLights";
 
     private final Path configFile;
     private volatile String shaderPack = "default";
@@ -35,6 +37,8 @@ public final class IrisOptimizeConfig {
     private volatile boolean stochasticAlpha = false;
     private volatile boolean profileLog = false;
     private volatile boolean spikeLog = false;
+    private volatile boolean hybridShadows = false;
+    private volatile boolean clusteredLights = false;
 
     public IrisOptimizeConfig(Path configFile) {
         this.configFile = configFile;
@@ -57,7 +61,11 @@ public final class IrisOptimizeConfig {
             System.getProperty(IrisOptimizeBootstrap.PROFILE_LOG_PROPERTY),
             System.getenv(IrisOptimizeBootstrap.PROFILE_LOG_ENV),
             System.getProperty(IrisOptimizeBootstrap.SPIKE_LOG_PROPERTY),
-            System.getenv(IrisOptimizeBootstrap.SPIKE_LOG_ENV)
+            System.getenv(IrisOptimizeBootstrap.SPIKE_LOG_ENV),
+            System.getProperty("irisoptimize.hybridShadows"),
+            System.getenv("IRISOPTIMIZE_HYBRID_SHADOWS"),
+            System.getProperty("irisoptimize.clusteredLights"),
+            System.getenv("IRISOPTIMIZE_CLUSTERED_LIGHTS")
         );
         return cfg;
     }
@@ -80,6 +88,8 @@ public final class IrisOptimizeConfig {
         this.stochasticAlpha = parseBoolean(props.getProperty(KEY_STOCHASTIC_ALPHA), this.stochasticAlpha);
         this.profileLog = parseBoolean(props.getProperty(KEY_PROFILE_LOG), this.profileLog);
         this.spikeLog = parseBoolean(props.getProperty(KEY_SPIKE_LOG), this.spikeLog);
+        this.hybridShadows = parseBoolean(props.getProperty(KEY_HYBRID_SHADOWS), this.hybridShadows);
+        this.clusteredLights = parseBoolean(props.getProperty(KEY_CLUSTERED_LIGHTS), this.clusteredLights);
     }
 
     public void applyExplicitOverrides(
@@ -97,6 +107,48 @@ public final class IrisOptimizeConfig {
         String profileEnv,
         String spikeProp,
         String spikeEnv
+    ) {
+        applyExplicitOverrides(
+            shaderPackProp,
+            shaderPackEnv,
+            fusedProp,
+            fusedEnv,
+            hiZProp,
+            hiZEnv,
+            leafProp,
+            leafEnv,
+            stochasticProp,
+            stochasticEnv,
+            profileProp,
+            profileEnv,
+            spikeProp,
+            spikeEnv,
+            null,
+            null,
+            null,
+            null
+        );
+    }
+
+    public void applyExplicitOverrides(
+        String shaderPackProp,
+        String shaderPackEnv,
+        String fusedProp,
+        String fusedEnv,
+        String hiZProp,
+        String hiZEnv,
+        String leafProp,
+        String leafEnv,
+        String stochasticProp,
+        String stochasticEnv,
+        String profileProp,
+        String profileEnv,
+        String spikeProp,
+        String spikeEnv,
+        String hybridShadowsProp,
+        String hybridShadowsEnv,
+        String clusteredLightsProp,
+        String clusteredLightsEnv
     ) {
         String packCandidate = firstNonBlank(shaderPackProp, shaderPackEnv);
         if (packCandidate != null) {
@@ -126,6 +178,14 @@ public final class IrisOptimizeConfig {
         if (spikeCandidate != null) {
             this.spikeLog = parseFlagValue(spikeCandidate, this.spikeLog);
         }
+        String hybridCandidate = firstNonBlank(hybridShadowsProp, hybridShadowsEnv);
+        if (hybridCandidate != null) {
+            this.hybridShadows = parseFlagValue(hybridCandidate, this.hybridShadows);
+        }
+        String clusteredCandidate = firstNonBlank(clusteredLightsProp, clusteredLightsEnv);
+        if (clusteredCandidate != null) {
+            this.clusteredLights = parseFlagValue(clusteredCandidate, this.clusteredLights);
+        }
     }
 
     public synchronized void save() {
@@ -140,6 +200,8 @@ public final class IrisOptimizeConfig {
         props.setProperty(KEY_STOCHASTIC_ALPHA, Boolean.toString(stochasticAlpha));
         props.setProperty(KEY_PROFILE_LOG, Boolean.toString(profileLog));
         props.setProperty(KEY_SPIKE_LOG, Boolean.toString(spikeLog));
+        props.setProperty(KEY_HYBRID_SHADOWS, Boolean.toString(hybridShadows));
+        props.setProperty(KEY_CLUSTERED_LIGHTS, Boolean.toString(clusteredLights));
         try {
             Path parent = configFile.getParent();
             if (parent != null) {
@@ -226,6 +288,22 @@ public final class IrisOptimizeConfig {
 
     public void setSpikeLog(boolean spikeLog) {
         this.spikeLog = spikeLog;
+    }
+
+    public boolean isHybridShadows() {
+        return hybridShadows;
+    }
+
+    public void setHybridShadows(boolean hybridShadows) {
+        this.hybridShadows = hybridShadows;
+    }
+
+    public boolean isClusteredLights() {
+        return clusteredLights;
+    }
+
+    public void setClusteredLights(boolean clusteredLights) {
+        this.clusteredLights = clusteredLights;
     }
 
     public static String normalizePackId(String packSpec) {

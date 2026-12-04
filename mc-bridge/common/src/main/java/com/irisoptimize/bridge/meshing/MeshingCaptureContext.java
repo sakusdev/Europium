@@ -6,6 +6,7 @@ import com.irisoptimize.coregl.layout.ClusterMetaLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.VoxelSectionMaskLayout;
 import com.irisoptimize.pipeline.VBufferWord;
 import com.irisoptimize.pipeline.mvp.MvpRenderPipeline;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
@@ -95,6 +96,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private final byte[] voxelLightScratch = new byte[SectionInfoLayout.PAGE_VOXELS];
     private byte[] capturedVoxelLight4096;
     private int capturedUniformLightEntry = -1;
+    private final long[] solidMaskBricks = new long[VoxelSectionMaskLayout.BRICK_COUNT];
+    private final long[] approxMaskBricks = new long[VoxelSectionMaskLayout.BRICK_COUNT];
+    private long capturedVoxelMaskPairPtr;
     private final IdentityHashMap<Object, CachedSpriteSlot> spriteCache = new IdentityHashMap<>(256);
     private CachedSpriteSlot nullSpriteSlot;
     private long cachedMapperEpoch = -1L;
@@ -159,6 +163,52 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             }
             System.arraycopy(voxelLightScratch, 0, dst, 0, SectionInfoLayout.PAGE_VOXELS);
         }
+    }
+
+    boolean canCaptureVoxelMasks() {
+        return active && !closed;
+    }
+
+    long[] solidMaskBrickScratch() {
+        return solidMaskBricks;
+    }
+
+    long[] approxMaskBrickScratch() {
+        return approxMaskBricks;
+    }
+
+    void finalizeCapturedVoxelMasks(boolean anyOccupied, long[] solidBricks, long[] approxBricks) {
+        if (!active || closed) {
+            return;
+        }
+        if (!anyOccupied) {
+            if (this.capturedVoxelMaskPairPtr != 0L) {
+                SectionMeshPayload.returnMaskPairPtr(this.capturedVoxelMaskPairPtr);
+                this.capturedVoxelMaskPairPtr = 0L;
+            }
+            return;
+        }
+        long ptr = this.capturedVoxelMaskPairPtr;
+        if (ptr == 0L) {
+            ptr = SectionMeshPayload.borrowMaskPairPtr();
+            this.capturedVoxelMaskPairPtr = ptr;
+        }
+        long solidSum = 0L;
+        long approxSum = 0L;
+        for (int b = 0; b < VoxelSectionMaskLayout.BRICK_COUNT; b++) {
+            long sb = solidBricks[b];
+            long ab = approxBricks[b] | sb;
+            if (sb != 0L) {
+                solidSum |= (1L << b);
+            }
+            if (ab != 0L) {
+                approxSum |= (1L << b);
+            }
+            VoxelSectionMaskLayout.writeBrickMask(ptr, b, sb);
+            VoxelSectionMaskLayout.writeBrickMask(ptr + 520L, b, ab);
+        }
+        VoxelSectionMaskLayout.writeSummaryMask(ptr, solidSum);
+        VoxelSectionMaskLayout.writeSummaryMask(ptr + 520L, approxSum);
     }
 
     /**
@@ -543,9 +593,12 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         long clPtr = anyHostCopy ? copyExact(clusterScratchBuf, (long) clCount * ClusterMetaLayout.SIZE_BYTES) : 0L;
         int outClCount = anyHostCopy ? clCount : 0;
 
+        long maskPairPtr = this.capturedVoxelMaskPairPtr;
+        this.capturedVoxelMaskPairPtr = 0L;
+
         resetCursors();
 
-        return new SectionMeshPayload(
+        SectionMeshPayload payload = new SectionMeshPayload(
             secX, secY, secZ,
             aoPtr, aoCount, aoStaged,
             acPtr, acCount, acStaged,
@@ -560,6 +613,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             bucketCounts,
             bucketBounds
         );
+        if (maskPairPtr != 0L) {
+            payload.attachVoxelMaskPairPtr(maskPairPtr);
+        }
+        return payload;
     }
 
     /**
@@ -794,6 +851,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         if (capturedVoxelLight4096 != null) {
             SectionMeshPayload.returnLightBuffer(capturedVoxelLight4096);
             capturedVoxelLight4096 = null;
+        }
+        if (capturedVoxelMaskPairPtr != 0L) {
+            SectionMeshPayload.returnMaskPairPtr(capturedVoxelMaskPairPtr);
+            capturedVoxelMaskPairPtr = 0L;
         }
         capturedUniformLightEntry = -1;
         subOpaqueCluster.reset();

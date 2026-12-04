@@ -401,4 +401,20 @@ public final class CameraRelativeFrameState {
     public float[] invCurrViewProj() {
         return invCurrViewProj;
     }
+
+    public float sunDirX() {
+        return sunDirX;
+    }
+
+    public float sunDirY() {
+        return sunDirY;
+    }
+
+    public float sunDirZ() {
+        return sunDirZ;
+    }
+
+    public float sunIntensity() {
+        return sunIntensity;
+    }
 }

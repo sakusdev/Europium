@@ -1,0 +1,186 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/lighting_common.glsl"
+
+// Pass 5a-2 Hybrid Shadow: 2-Tier Voxel DDA (SolidMask + ApproxMask) + Non-Full-Block Shadow Map
+// + Screen-Space Contact Shadows (SPEC §6 Pass 5a & §7.2: 3 SSBOs <= 8, 5 Tex/Img units <= 16).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, binding = 1) uniform ShadowUBO {
+    mat4 u_LightViewProj;
+    vec4 u_ShadowParams; // x=leafShadowDensity, y=orthoHalfExtent
+};
+
+layout(binding = 0) uniform sampler2D u_DepthBuffer;
+layout(binding = 1) uniform sampler2D u_NormalTex;
+layout(binding = 2) uniform usampler3D u_SectionGrid;
+layout(binding = 3) uniform sampler2D u_ShadowMap;
+layout(rg16f, binding = 4) writeonly uniform image2D u_ShadowAoOut;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer VoxelSolidMaskBuffer {
+    uvec2 b_SolidMaskWords[]; // 65 uvec2 words (520B) per section: [0]=summary, [1..64]=bricks
+};
+
+layout(std430, binding = 2) readonly buffer VoxelApproxMaskBuffer {
+    uvec2 b_ApproxMaskWords[]; // 65 uvec2 words (520B) per section
+};
+
+layout(location = 0) uniform ivec4 u_SectionGridMask; // xyz = wrap mask, w = 1 when voxel masks active
+
+uint morton4x4x4(ivec3 c) {
+    uint mx = uint(c.x & 3);
+    uint my = uint(c.y & 3);
+    uint mz = uint(c.z & 3);
+    mx = (mx | (mx << 2u)) & 0x9u;
+    my = (my | (my << 2u)) & 0x9u;
+    mz = (mz | (mz << 2u)) & 0x9u;
+    return mx | (my << 1u) | (mz << 2u);
+}
+
+bool testMaskBit64(uvec2 word, uint bitIdx) {
+    if (bitIdx < 32u) {
+        return ((word.x >> bitIdx) & 1u) != 0u;
+    }
+    return ((word.y >> (bitIdx - 32u)) & 1u) != 0u;
+}
+
+bool sampleSectionVoxelBit(uint sectionID, ivec3 localVoxel, bool useApprox) {
+    uint base = sectionID * 65u;
+    uint brickIdx = morton4x4x4(localVoxel >> 2);
+    uvec2 summary = useApprox ? b_ApproxMaskWords[base] : b_SolidMaskWords[base];
+    if (!testMaskBit64(summary, brickIdx)) {
+        return false;
+    }
+    uint cellIdx = morton4x4x4(localVoxel & 3);
+    uvec2 brick = useApprox ? b_ApproxMaskWords[base + 1u + brickIdx] : b_SolidMaskWords[base + 1u + brickIdx];
+    return testMaskBit64(brick, cellIdx);
+}
+
+float traceVoxelDda(vec3 camRelStart, vec3 sunDir, float maxDist, bool useApprox) {
+    if (u_SectionGridMask.w == 0) {
+        return 1.0;
+    }
+    // Step along sunDir in 1-voxel increments with section lookup caching
+    vec3 ray = camRelStart + sunDir * 0.65;
+    vec3 worldPosF = vec3(u_Frame.camBlock) + u_Frame.camFrac + ray;
+    ivec3 prevSecCoord = ivec3(0x7FFFFFFF);
+    uint cachedSecId = 0u;
+
+    int maxSteps = min(int(maxDist * 1.15), 48);
+    float stepSize = maxDist / float(max(maxSteps, 1));
+    for (int s = 0; s < maxSteps; s++) {
+        ivec3 wv = ivec3(floor(worldPosF));
+        ivec3 secCoord = wv >> 4;
+        if (!all(equal(secCoord, prevSecCoord))) {
+            prevSecCoord = secCoord;
+            ivec3 gridCoord = secCoord & u_SectionGridMask.xyz;
+            uint sid = texelFetch(u_SectionGrid, gridCoord, 0).r;
+            if (sid != 0u && all(equal(b_Sections[sid].origin, secCoord << 4))) {
+                cachedSecId = sid;
+            } else {
+                cachedSecId = 0u;
+            }
+        }
+        if (cachedSecId != 0u) {
+            if (sampleSectionVoxelBit(cachedSecId, wv & 15, useApprox)) {
+                return 0.0;
+            }
+        }
+        worldPosF += sunDir * stepSize;
+    }
+    return 1.0;
+}
+
+float sampleShadowMapPcf(vec3 camRel, vec3 normal) {
+    vec3 biasedRel = camRel + normal * 0.08;
+    vec4 smClip = u_LightViewProj * vec4(biasedRel, 1.0);
+    vec2 smUv = smClip.xy * 0.5 + 0.5;
+    if (smUv.x <= 0.0 || smUv.x >= 1.0 || smUv.y <= 0.0 || smUv.y >= 1.0 || smClip.z <= 0.0 || smClip.z >= 1.0) {
+        return 1.0;
+    }
+    vec2 texel = 1.0 / vec2(textureSize(u_ShadowMap, 0));
+    float bias = 0.0012;
+    float lit = 0.0;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            float smDepth = textureLod(u_ShadowMap, smUv + vec2(ox, oy) * texel, 0.0).r;
+            // Reversed-Z ortho: larger depth = closer to sun. Lit if surfaceZ + bias >= smDepth.
+            lit += ((smClip.z + bias) >= smDepth) ? 1.0 : 0.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+float traceContactShadow(vec3 camRel, vec3 sunDir, vec2 screenUv) {
+    float vis = 1.0;
+    float stepLen = 0.14;
+    for (int i = 1; i <= 6; i++) {
+        vec3 sampleRel = camRel + sunDir * (float(i) * stepLen);
+        vec4 clip = u_Frame.currViewProj * vec4(sampleRel, 1.0);
+        if (clip.w <= 1e-4) {
+            break;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            break;
+        }
+        float sceneDepth = textureLod(u_DepthBuffer, uv, 0.0).r;
+        float delta = sceneDepth - ndc.z;
+        if (delta > 0.00015 && delta < 0.015) {
+            vis = 0.25;
+            break;
+        }
+    }
+    return vis;
+}
+
+void main() {
+    ivec2 dims = imageSize(u_ShadowAoOut);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= dims.x || pixel.y >= dims.y) {
+        return;
+    }
+
+    float depth = texelFetch(u_DepthBuffer, pixel, 0).r;
+    if (depth <= 0.0) {
+        imageStore(u_ShadowAoOut, pixel, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 screenUv = (vec2(pixel) + 0.5) / vec2(dims);
+    vec2 ndcXY = screenUv * 2.0 - 1.0;
+    vec4 relH = u_Frame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
+    vec3 camRel = relH.xyz / relH.w;
+
+    vec2 octN = texelFetch(u_NormalTex, pixel, 0).rg;
+    vec3 normal = decodeOctNormal(octN);
+
+    float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
+    vec3 sunDir = (sunLen > 1e-4) ? (u_Frame.sunDirAndIntensity.xyz / sunLen) : vec3(0.0, 1.0, 0.0);
+
+    float viewDist = length(camRel);
+    float ddaSolid = traceVoxelDda(camRel, sunDir, 44.0, false);
+    float shadowSm = sampleShadowMapPcf(camRel, normal);
+    float visNear = min(ddaSolid, shadowSm);
+
+    float sunVis;
+    float w = smoothstep(48.0, 64.0, viewDist);
+    if (w > 0.0) {
+        float ddaApprox = traceVoxelDda(camRel, sunDir, 48.0, true);
+        sunVis = mix(visNear, ddaApprox, w);
+    } else {
+        sunVis = visNear;
+    }
+
+    float contactVis = traceContactShadow(camRel, sunDir, screenUv);
+    sunVis = min(sunVis, contactVis);
+
+    float ao = mix(0.65, 1.0, contactVis);
+    imageStore(u_ShadowAoOut, pixel, vec4(sunVis, ao, 0.0, 0.0));
+}

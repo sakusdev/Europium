@@ -75,6 +75,36 @@ public final class SectionMeshPayload implements AutoCloseable {
 
     private static final ConcurrentLinkedQueue<byte[]> LIGHT_BUFFER_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger LIGHT_POOL_SIZE = new AtomicInteger(0);
+    public static final int MASK_PAIR_BYTES = 1040; // 520B SolidMask + 520B ApproxMask
+    private static final ConcurrentLinkedQueue<Long> MASK_PAIR_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger MASK_PAIR_POOL_SIZE = new AtomicInteger(0);
+
+    public static long borrowMaskPairPtr() {
+        Long ptr = MASK_PAIR_POOL.poll();
+        if (ptr != null) {
+            MASK_PAIR_POOL_SIZE.decrementAndGet();
+            MemoryUtil.memSet(ptr, 0, MASK_PAIR_BYTES);
+            return ptr;
+        }
+        return MemoryUtil.nmemCalloc(1L, MASK_PAIR_BYTES);
+    }
+
+    public static void returnMaskPairPtr(long ptr) {
+        if (ptr == 0L) {
+            return;
+        }
+        while (true) {
+            int cur = MASK_PAIR_POOL_SIZE.get();
+            if (cur >= LIGHT_POOL_MAX_BUFFERS) {
+                MemoryUtil.nmemFree(ptr);
+                return;
+            }
+            if (MASK_PAIR_POOL_SIZE.compareAndSet(cur, cur + 1)) {
+                MASK_PAIR_POOL.offer(ptr);
+                return;
+            }
+        }
+    }
 
     public static byte[] borrowLightBuffer() {
         byte[] buf = LIGHT_BUFFER_POOL.poll();
@@ -129,6 +159,7 @@ public final class SectionMeshPayload implements AutoCloseable {
     private final int clusterMetaCount;
     private final int sectionLightEntry;
     private byte[] voxelLight4096;
+    private long voxelMaskPairPtr;
 
     private final int rawAxisQuadCount;
     private final int greedyAxisQuadCount;
@@ -422,6 +453,18 @@ public final class SectionMeshPayload implements AutoCloseable {
         return voxelLight4096;
     }
 
+    public long solidMaskPtr() {
+        return voxelMaskPairPtr;
+    }
+
+    public long approxMaskPtr() {
+        return voxelMaskPairPtr != 0L ? voxelMaskPairPtr + 520L : 0L;
+    }
+
+    public void attachVoxelMaskPairPtr(long ptr) {
+        this.voxelMaskPairPtr = ptr;
+    }
+
     public int rawAxisQuadCount() {
         return rawAxisQuadCount;
     }
@@ -547,6 +590,11 @@ public final class SectionMeshPayload implements AutoCloseable {
             byte[] lightBuf = voxelLight4096;
             voxelLight4096 = null;
             returnLightBuffer(lightBuf);
+        }
+        if (voxelMaskPairPtr != 0L) {
+            long maskPtr = voxelMaskPairPtr;
+            voxelMaskPairPtr = 0L;
+            returnMaskPairPtr(maskPtr);
         }
     }
 }

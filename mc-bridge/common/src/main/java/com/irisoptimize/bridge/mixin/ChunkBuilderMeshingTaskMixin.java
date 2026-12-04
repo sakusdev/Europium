@@ -5,6 +5,7 @@ import com.irisoptimize.bridge.meshing.IrisOptCaptureTarget;
 import com.irisoptimize.bridge.meshing.IrisOptSectionPayloadHolder;
 import com.irisoptimize.bridge.meshing.MeshingCaptureContext;
 import com.irisoptimize.bridge.meshing.SectionMeshPayload;
+import com.irisoptimize.bridge.meshing.VoxelMaskCaptureHelper;
 import com.irisoptimize.bridge.render.RendererFallbackHooks;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
@@ -59,6 +60,7 @@ public abstract class ChunkBuilderMeshingTaskMixin {
                             cloned.getLightArray(LightLayer.SKY),
                             cloned.getLightArray(LightLayer.BLOCK)
                         );
+                        VoxelMaskCaptureHelper.captureSectionVoxelMasks(ctx, cloned.getBlockData());
                         break;
                     }
                 }

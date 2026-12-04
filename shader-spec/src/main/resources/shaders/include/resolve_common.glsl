@@ -19,6 +19,7 @@ layout(binding = 8) uniform sampler2DArray u_Bucket3;
 layout(binding = 9) uniform sampler2DArray u_Bucket4;
 #endif
 layout(binding = 10) uniform usampler3D u_SectionGrid;
+layout(binding = 11) uniform sampler2D u_ShadowAoTex;
 
 layout(std430, binding = 0) readonly buffer SectionTableBuffer {
     SectionInfo b_Sections[];
@@ -54,7 +55,7 @@ layout(std430, binding = 7) readonly buffer SparseLightPoolBuffer {
     uint b_LightPages[];
 };
 
-// .xy = ring origin XZ, .z = gridBlocksXZ (<= 0 disables Biome2D lookup), .w = unused
+// .xy = ring origin XZ, .z = gridBlocksXZ (<= 0 disables Biome2D lookup), .w = > 0.5 enables u_ShadowAoTex modulation
 layout(location = 0) uniform vec4 u_BiomeRingParams;
 #ifdef USE_TILE_LIST
 layout(location = 1) uniform uint u_TileListOffset;
@@ -351,6 +352,9 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
     float skyBrightness = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
     float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
     vec3 sunDir = (sunLen > 1e-4) ? (u_Frame.sunDirAndIntensity.xyz / sunLen) : vec3(0.0, 1.0, 0.0);
+    vec2 shadowAo = (u_BiomeRingParams.w > 0.5)
+        ? texelFetch(u_ShadowAoTex, pixel, 0).rg
+        : vec2(1.0, 1.0);
     vec3 finalRgb = irisPackShadeSurface(
         albedoSrgb,
         normal,
@@ -360,9 +364,10 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
         emissive,
         noShade,
         effectiveIsCutout,
-        skyBrightness,
+        skyBrightness * mix(0.35, 1.0, shadowAo.r),
         sunDir
     );
+    finalRgb *= mix(0.65, 1.0, shadowAo.y);
 #ifdef IRIS_SHADERPACK_HDR_OUTPUT
     return max(finalRgb, vec3(0.0));
 #else
@@ -376,6 +381,11 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
     fp16vec3 lightColor = emissive
         ? fp16vec3(1.0)
         : computeVanillaLightmapColor(fp16(light01.x), fp16(light01.y), skyBrightness);
+    if (!emissive && u_BiomeRingParams.w > 0.5) {
+        vec2 shadowAo = texelFetch(u_ShadowAoTex, pixel, 0).rg;
+        float shadowFactor = mix(0.32, 1.0, shadowAo.r) * shadowAo.y;
+        dirShade = dirShade * fp16(shadowFactor);
+    }
 
     return clamp(
         texel.rgb * tint * vec3(lightColor) * float(dirShade),

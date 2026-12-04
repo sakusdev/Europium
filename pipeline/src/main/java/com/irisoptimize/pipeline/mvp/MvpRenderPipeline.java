@@ -8,6 +8,7 @@ import com.irisoptimize.coregl.buffer.WorkerStagingPool;
 import com.irisoptimize.coregl.debug.GlDebugLabels;
 import com.irisoptimize.coregl.debug.GlTimestampProfiler;
 import com.irisoptimize.coregl.dsa.GlBuffer;
+import com.irisoptimize.coregl.dsa.GlFramebuffer;
 import com.irisoptimize.coregl.dsa.GlSampler;
 import com.irisoptimize.coregl.dsa.GlTexture2D;
 import com.irisoptimize.coregl.dsa.GlTexture3D;
@@ -18,6 +19,7 @@ import com.irisoptimize.coregl.layout.MaterialEntryLayout;
 import com.irisoptimize.coregl.layout.PackedAxisQuadLayout;
 import com.irisoptimize.coregl.layout.SectionInfoLayout;
 import com.irisoptimize.coregl.layout.SubVoxelQuadLayout;
+import com.irisoptimize.coregl.layout.VoxelSectionMaskLayout;
 import com.irisoptimize.coregl.shader.GlShaderCompiler;
 import com.irisoptimize.coregl.shader.GlslPreprocessor;
 import com.irisoptimize.coregl.shader.ProgramBinaryCache;
@@ -31,13 +33,16 @@ import com.irisoptimize.pipeline.graph.RenderGraphPass;
 import com.irisoptimize.pipeline.graph.ResourceAccess;
 import com.irisoptimize.pipeline.graph.TransientResourcePool;
 import com.irisoptimize.pipeline.graph.TransientResourceSpec;
+import com.irisoptimize.pipeline.light.ClusteredLightManager;
 import com.irisoptimize.pipeline.light.SparseLightPoolManager;
 import com.irisoptimize.pipeline.material.MaterialAtlasRegistry;
 import com.irisoptimize.pipeline.section.CameraRelativeFrameState;
 import com.irisoptimize.pipeline.section.SectionTableManager;
 import com.irisoptimize.pipeline.shaderpack.LoadedShaderPack;
+import com.irisoptimize.pipeline.shadow.ShadowCascadeState;
 import com.irisoptimize.pipeline.texture.BiomeColorMapManager;
 import com.irisoptimize.pipeline.texture.TextureArrayBucketManager;
+import com.irisoptimize.pipeline.voxel.VoxelMaskManager;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL12C;
 import org.lwjgl.opengl.GL15C;
@@ -99,6 +104,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String RES_INDIRECT_COUNT = "indirect_count";
     public static final String RES_CURR_HIZ = "curr_hiz";
     public static final String RES_TILE_LISTS = "tile_lists";
+    public static final String RES_MOTION_VEC = "motion_vec";
+    public static final String RES_OCT_NORMAL = "oct_normal";
+    public static final String RES_VRS_MASK = "vrs_mask";
+    public static final String RES_SHADOW_MAP_READY = "shadow_map_ready";
+    public static final String RES_SHADOW_AO = "shadow_ao";
+    public static final String RES_LIGHT_CLUSTERS = "light_clusters";
 
     public static final String PASS_2A_CULL = "pass2a_cull";
     public static final String PASS_2A_COMPACT = "pass2a_compact";
@@ -111,9 +122,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String PASS_2B_COMPACT = "pass2b_compact";
     public static final String PASS_3B_CUTOUT = "pass3b_vbuffer_cutout";
     public static final String PASS_END_HIZ = "pass_end_hiz";
+    public static final String PASS_4A_MOTION_VRS = "pass4a_motion_vrs";
     public static final String PASS_4_TILE_CLASSIFY = "pass4_tile_classify";
+    public static final String PASS_5A_LIGHT_CULL = "pass5a_clustered_light_cull";
+    public static final String PASS_5B_SHADOW_MAP = "pass5b_shadow_map";
+    public static final String PASS_5A_HYBRID_SHADOW = "pass5a_hybrid_shadow";
     public static final String PASS_6A_RESOLVE = "pass6_visibility_resolve";
+    public static final String PASS_6C_LIGHT_APPLY = "pass6c_clustered_light_apply";
     public static final String PASS_9_COMPOSITE = "pass9_composite_to_vanilla";
+    public static final int DEFAULT_SHADOW_MAP_RES = 1024;
+    private static final int SHADOW_UBO_BYTES = 80;
 
     public static final String SUB_UPLOAD_DEFRAG = "sub_upload_defrag";
     public static final String SUB_PREP_1 = "sub_prep_1";
@@ -307,14 +325,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     private final SectionTableManager sectionTable;
     private final SparseLightPoolManager lightPool;
+    private final VoxelMaskManager voxelMaskManager;
+    private final ClusteredLightManager clusteredLightManager = new ClusteredLightManager();
+    private final ShadowCascadeState shadowCascadeState = new ShadowCascadeState();
     private final MaterialAtlasRegistry materialRegistry;
     private final TextureArrayBucketManager textureArrayManager;
     private final BiomeColorMapManager biomeColorMap;
     private final CameraRelativeFrameState frameState = new CameraRelativeFrameState();
 
     private final GlBuffer frameUboBuffer = new GlBuffer();
+    private final GlBuffer shadowUboBuffer = new GlBuffer();
     private GlBuffer sectionTableBuffer = new GlBuffer();
     private GlBuffer sparseLightPoolBuffer = new GlBuffer();
+    private GlBuffer voxelSolidMaskBuffer = new GlBuffer();
+    private GlBuffer voxelApproxMaskBuffer = new GlBuffer();
+    private final GlBuffer lightClusterBuffer = new GlBuffer();
+    private final GlTexture2D shadowMapTex = new GlTexture2D();
+    private final GlFramebuffer shadowMapFbo = new GlFramebuffer();
+    private int shadowMapRes = DEFAULT_SHADOW_MAP_RES;
+    private boolean shadowGeoDirty = true;
+    private boolean lastShadowMapRedrawn;
     private final GlTexture3D sectionGridTex = new GlTexture3D();
     private GlBuffer axisQuadBuffer = new GlBuffer();
     private GlBuffer subVoxelQuadBuffer = new GlBuffer();
@@ -468,6 +498,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int vbufferOpaqueProgram;
     private final int vbufferCutoutProgram;
     private final int tileClassifyProgram;
+    private final int motionVrsProgram;
+    private final int shadowMapProgram;
+    private final int hybridShadowProgram;
+    private final int clusteredLightCullProgram;
+    private final int clusteredLightApplyProgram;
     private int resolveMvpProgram;
     private int resolveTileMultiBucketProgram;
     private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
@@ -476,6 +511,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int[] resolveDirectFragSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
     private int compositeProgram;
     private boolean fusedResolveEnabled = true;
+    private boolean motionVrsEnabled;
+    private boolean hybridShadowsEnabled;
+    private boolean clusteredLightsEnabled;
+    private float leafShadowDensity = 0.75f;
 
     private final TransientResourcePool resourcePool = new TransientResourcePool();
     private final RenderGraphExecutor graphExecutor = new RenderGraphExecutor(resourcePool);
@@ -488,6 +527,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int activeHeight;
     private int activeBlockAtlasTexId;
     private int activeDirectSingleBucket = -1;
+    private int lastMotionVecTexId;
+    private int lastOctNormalTexId;
+    private int lastVrsMaskTexId;
+    private int lastShadowAoTexId;
 
     private final GlSampler nearestClampSampler = new GlSampler();
     private final GlSampler linearRepeatSampler = new GlSampler();
@@ -536,7 +579,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 ? config.maxLightPages()
                 : SparseLightPoolManager.DEFAULT_MAX_LIGHT_PAGES;
             this.lightPool = new SparseLightPoolManager(this.sectionTable, configuredMaxLightPages);
-            this.sectionTable.setUnloadListener(this.lightPool::onSectionUnloaded);
+            this.voxelMaskManager = new VoxelMaskManager(this.sectionTable.maxSections());
+            this.sectionTable.setUnloadListener(sectionId -> {
+                this.lightPool.onSectionUnloaded(sectionId);
+                this.voxelMaskManager.clearSection(sectionId);
+                this.shadowGeoDirty = true;
+            });
             this.materialRegistry = new MaterialAtlasRegistry(config.maxMaterials());
             this.shaderCache = config.shaderCacheDir() != null ? new ProgramBinaryCache(config.shaderCacheDir()) : null;
             this.activeShaderPack = config.shaderPack();
@@ -579,10 +627,25 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
             this.frameUboBuffer.allocateImmutable(FrameUboLayout.SIZE_BYTES, 0);
             this.frameUboBuffer.setLabel("frameUboBuffer");
+            this.shadowUboBuffer.allocateImmutable(SHADOW_UBO_BYTES, 0);
+            this.shadowUboBuffer.setLabel("shadowUboBuffer");
             this.sectionTableBuffer.allocateImmutable(sectionTable.sectionInfoBufferBytes(), 0);
             this.sectionTableBuffer.setLabel("sectionTableBuffer");
             this.sparseLightPoolBuffer.allocateImmutable(lightPool.bufferBytes(), 0);
             this.sparseLightPoolBuffer.setLabel("sparseLightPoolBuffer");
+            this.voxelSolidMaskBuffer.allocateImmutable(voxelMaskManager.totalBufferBytes(), 0);
+            this.voxelSolidMaskBuffer.setLabel("voxelSolidMaskBuffer");
+            this.voxelApproxMaskBuffer.allocateImmutable(voxelMaskManager.totalBufferBytes(), 0);
+            this.voxelApproxMaskBuffer.setLabel("voxelApproxMaskBuffer");
+            this.lightClusterBuffer.allocateImmutable(ClusteredLightManager.TOTAL_BUFFER_BYTES, 0);
+            this.lightClusterBuffer.setLabel("lightClusterBuffer");
+            this.shadowMapTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, shadowMapRes, shadowMapRes);
+            this.shadowMapTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+            this.shadowMapTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.shadowMapTex.setLabel("shadowMapTex");
+            this.shadowMapFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, this.shadowMapTex, 0);
+            this.shadowMapFbo.setDrawBuffer(GL11C.GL_NONE);
+            this.shadowMapFbo.assertComplete();
             this.sectionGridTex.allocateImmutable(
                 1,
                 GL30C.GL_R32UI,
@@ -736,6 +799,41 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 false,
                 false
             );
+            this.motionVrsProgram = compileComputeShader(
+                compiler,
+                shaderCache,
+                "shaders/resolve/motion_vrs.comp",
+                false,
+                false
+            );
+            this.shadowMapProgram = compileGraphicsShader(
+                compiler,
+                shaderCache,
+                "shaders/shadow/shadow_map.vert",
+                "shaders/shadow/shadow_map.frag",
+                false
+            );
+            this.hybridShadowProgram = compileComputeShader(
+                compiler,
+                shaderCache,
+                "shaders/shadow/hybrid_shadow_dda.comp",
+                false,
+                false
+            );
+            this.clusteredLightCullProgram = compileComputeShader(
+                compiler,
+                shaderCache,
+                "shaders/light/clustered_light_cull.comp",
+                false,
+                false
+            );
+            this.clusteredLightApplyProgram = compileComputeShader(
+                compiler,
+                shaderCache,
+                "shaders/light/clustered_light_apply.comp",
+                false,
+                false
+            );
             ShaderPackPrograms packPrograms = compileShaderPackPrograms(compiler, shaderCache, this.activeShaderPack);
             installShaderPackPrograms(packPrograms, false);
 
@@ -774,7 +872,95 @@ public final class MvpRenderPipeline implements AutoCloseable {
     }
 
     public boolean isFusedResolveActive() {
-        return fusedResolveEnabled && (activeShaderPack == null || !activeShaderPack.hasPostShader());
+        return fusedResolveEnabled
+            && !clusteredLightsEnabled
+            && (activeShaderPack == null || !activeShaderPack.hasPostShader());
+    }
+
+    public boolean phase3ResourcesActive() {
+        return motionVrsEnabled || hybridShadowsEnabled || clusteredLightsEnabled;
+    }
+
+    public void setMotionVrsEnabled(boolean enabled) {
+        boolean before = phase3ResourcesActive();
+        this.motionVrsEnabled = enabled;
+        if (before != phase3ResourcesActive()) {
+            this.graphWidth = -1;
+        }
+    }
+
+    public boolean isMotionVrsEnabled() {
+        return motionVrsEnabled;
+    }
+
+    public void setHybridShadowsEnabled(boolean enabled) {
+        boolean before = phase3ResourcesActive();
+        this.hybridShadowsEnabled = enabled;
+        if (enabled) {
+            this.shadowGeoDirty = true;
+            this.shadowCascadeState.invalidateStaticCache();
+        }
+        if (before != phase3ResourcesActive()) {
+            this.graphWidth = -1;
+        }
+    }
+
+    public boolean isHybridShadowsEnabled() {
+        return hybridShadowsEnabled;
+    }
+
+    public void setClusteredLightsEnabled(boolean enabled) {
+        boolean before = phase3ResourcesActive();
+        this.clusteredLightsEnabled = enabled;
+        if (before != phase3ResourcesActive()) {
+            this.graphWidth = -1;
+        }
+    }
+
+    public boolean isClusteredLightsEnabled() {
+        return clusteredLightsEnabled;
+    }
+
+    public boolean lastShadowMapRedrawn() {
+        return lastShadowMapRedrawn;
+    }
+
+    public int lastMotionVecTexId() {
+        return lastMotionVecTexId;
+    }
+
+    public int lastOctNormalTexId() {
+        return lastOctNormalTexId;
+    }
+
+    public int lastVrsMaskTexId() {
+        return lastVrsMaskTexId;
+    }
+
+    public int lastShadowAoTexId() {
+        return lastShadowAoTexId;
+    }
+
+    public VoxelMaskManager voxelMaskManager() {
+        return voxelMaskManager;
+    }
+
+    public ClusteredLightManager clusteredLightManager() {
+        return clusteredLightManager;
+    }
+
+    public ShadowCascadeState shadowCascadeState() {
+        return shadowCascadeState;
+    }
+
+    public void uploadSectionVoxelMasks(int sectionId, long solidPtr, long approxPtr) {
+        ensureOpen();
+        if (sectionId <= SectionTableManager.UNLOADED_SECTION_ID || !sectionTable.isSectionLoaded(sectionId)) {
+            return;
+        }
+        voxelMaskManager.ensureCapacity(sectionTable.maxSections());
+        voxelMaskManager.setSectionMasks(sectionId, solidPtr, approxPtr);
+        this.shadowGeoDirty = true;
     }
 
     /**
@@ -1549,6 +1735,12 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (sectionTable.sectionInfoBufferBytes() > sectionTableBuffer.sizeBytes()) {
             long t0 = System.nanoTime();
             sectionTableBuffer = growGpuBuffer(sectionTableBuffer, sectionTable.sectionInfoBufferBytes(), "sectionTableBuffer");
+            voxelMaskManager.ensureCapacity(sectionTable.maxSections());
+            long maskBytes = voxelMaskManager.totalBufferBytes();
+            if (maskBytes > voxelSolidMaskBuffer.sizeBytes()) {
+                voxelSolidMaskBuffer = growGpuBuffer(voxelSolidMaskBuffer, maskBytes, "voxelSolidMaskBuffer");
+                voxelApproxMaskBuffer = growGpuBuffer(voxelApproxMaskBuffer, maskBytes, "voxelApproxMaskBuffer");
+            }
             defragOrResizeNs += System.nanoTime() - t0;
         }
         if (lightPool.bufferBytes() > sparseLightPoolBuffer.sizeBytes()) {
@@ -1638,6 +1830,35 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 dmaBytes += lightPool.queueDirtyUploads(stagingRing, dmaTransfer, sparseLightPoolBuffer);
                 int dirtyMatCount = materialRegistry.queueDirtyUploads(stagingRing, dmaTransfer, materialTableBuffer);
                 dmaBytes += (long) dirtyMatCount * MaterialEntryLayout.SIZE_BYTES;
+                dmaBytes += voxelMaskManager.queueDirtyUploads(
+                    stagingRing, dmaTransfer, voxelSolidMaskBuffer, voxelApproxMaskBuffer, stagingAlloc
+                );
+                if (clusteredLightsEnabled || clusteredLightManager.lightCount() > 0) {
+                    dmaBytes += clusteredLightManager.queueDirtyUpload(
+                        stagingRing, dmaTransfer, lightClusterBuffer, stagingAlloc
+                    );
+                }
+                if (hybridShadowsEnabled) {
+                    boolean redrawSm = shadowCascadeState.updateForFrame(
+                        externalFrameState,
+                        shadowMapRes,
+                        shadowGeoDirty
+                    );
+                    this.lastShadowMapRedrawn = redrawSm;
+                    stagingRing.allocate(SHADOW_UBO_BYTES, 16, stagingAlloc);
+                    float[] smMat = shadowCascadeState.lightViewProj16();
+                    for (int i = 0; i < 16; i++) {
+                        MemoryUtil.memPutFloat(stagingAlloc.writePtr + ((long) i << 2), smMat[i]);
+                    }
+                    MemoryUtil.memPutFloat(stagingAlloc.writePtr + 64L, leafShadowDensity);
+                    MemoryUtil.memPutFloat(stagingAlloc.writePtr + 68L, shadowCascadeState.orthoHalfExtent());
+                    MemoryUtil.memPutFloat(stagingAlloc.writePtr + 72L, 0.0f);
+                    MemoryUtil.memPutFloat(stagingAlloc.writePtr + 76L, 0.0f);
+                    dmaTransfer.queueCopy(stagingAlloc.bufferOffset, shadowUboBuffer, 0L, SHADOW_UBO_BYTES);
+                    dmaBytes += SHADOW_UBO_BYTES;
+                } else {
+                    this.lastShadowMapRedrawn = false;
+                }
 
                 if (useSectionVisMask && sectionVisDirty) {
                     long visBytes = (long) sectionVisWordCapacity * 4L;
@@ -2410,6 +2631,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (isFusedResolveActive()) {
             return;
         }
+        float shadowParam = hybridShadowsEnabled ? 1.0f : 0.0f;
         int vbufTex = ctx.resourceHandle(RES_VBUFFER);
         int depthTex = ctx.resourceHandle(RES_DEPTH);
         int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
@@ -2429,6 +2651,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSampler(4, linearRepeatSampler.id());
         tracker.bindTextureUnit(10, sectionGridTex.id());
         tracker.bindSampler(10, nearestSamplerId);
+        tracker.bindTextureUnit(11, hybridShadowsEnabled ? ctx.resourceHandle(RES_SHADOW_AO) : dummyHiZImageTex.id());
+        tracker.bindSampler(11, nearestSamplerId);
 
         bindSsboRange6(
             sectionTableBuffer.id(),
@@ -2451,7 +2675,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 tracker.bindSsboBase(7, sparseLightPoolBuffer.id());
                 tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(activeDirectSingleBucket));
                 tracker.bindSampler(5, nearestMipmapLinearClampSampler.id());
-                GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, shadowParam);
                 GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
 
                 int groupsX = (activeWidth + 7) >>> 3;
@@ -2483,7 +2707,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                         tracker.useProgram(prog);
                         tracker.bindTextureUnit(5, textureArrayManager.bucketTextureId(b));
                         tracker.bindSampler(5, bucketSamplerId);
-                        GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                        GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, shadowParam);
                         GL41C.glProgramUniform1ui(prog, 1, b * maxTilesPerList);
                         GL41C.glProgramUniform4i(prog, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
                         long singleDispatchOffset = (long) b * 16L;
@@ -2506,7 +2730,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     }
                     tracker.bindTextureUnits(5, texBindScratch, bucketCount);
                     tracker.bindSamplers(5, samplerBindScratch, bucketCount);
-                    GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+                    GL41C.glProgramUniform4f(resolveTileMultiBucketProgram, 0, 0.0f, 0.0f, biomeGridParam, shadowParam);
                     GL41C.glProgramUniform1ui(resolveTileMultiBucketProgram, 1, 5 * maxTilesPerList);
                     GL41C.glProgramUniform4i(resolveTileMultiBucketProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
                     validateIndirectDispatch(tileDispatchIndirectBuffer, 5L * 16L);
@@ -2532,7 +2756,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             }
             tracker.bindTextureUnits(5, texBindScratch, bucketCount);
             tracker.bindSamplers(5, samplerBindScratch, bucketCount);
-            GL41C.glProgramUniform4f(resolveMvpProgram, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+            GL41C.glProgramUniform4f(resolveMvpProgram, 0, 0.0f, 0.0f, biomeGridParam, shadowParam);
             GL41C.glProgramUniform4i(resolveMvpProgram, 2, gridMaskX, gridMaskY, gridMaskZ, 1);
 
             int groupsX = (activeWidth + 7) >>> 3;
@@ -2594,6 +2818,8 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindSampler(4, linearRepeatSampler.id());
             tracker.bindTextureUnit(10, sectionGridTex.id());
             tracker.bindSampler(10, nearestSamplerId);
+            tracker.bindTextureUnit(11, hybridShadowsEnabled ? ctx.resourceHandle(RES_SHADOW_AO) : dummyHiZImageTex.id());
+            tracker.bindSampler(11, nearestSamplerId);
 
             bindSsboRange6(
                 sectionTableBuffer.id(),
@@ -2623,7 +2849,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             }
 
             tracker.useProgram(prog);
-            GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, 0.0f);
+            GL41C.glProgramUniform4f(prog, 0, 0.0f, 0.0f, biomeGridParam, hybridShadowsEnabled ? 1.0f : 0.0f);
             GL41C.glProgramUniform4i(prog, 2, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1);
             GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
             return;
@@ -2640,6 +2866,177 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSamplers(0, samplerBindScratch, 2);
 
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+    }
+
+    private void executePass4aMotionVrs(RenderGraphExecutor.PassContext ctx) {
+        if (!motionVrsEnabled && !hybridShadowsEnabled && !clusteredLightsEnabled) {
+            return;
+        }
+        int vbufTex = ctx.resourceHandle(RES_VBUFFER);
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int motionTex = ctx.resourceHandle(RES_MOTION_VEC);
+        int normalTex = ctx.resourceHandle(RES_OCT_NORMAL);
+        int vrsTex = ctx.resourceHandle(RES_VRS_MASK);
+        this.lastMotionVecTexId = motionTex;
+        this.lastOctNormalTexId = normalTex;
+        this.lastVrsMaskTexId = vrsTex;
+
+        tracker.useProgram(motionVrsProgram);
+        int nearestId = nearestClampSampler.id();
+        texBindScratch[0] = vbufTex;
+        texBindScratch[1] = depthTex;
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = nearestId;
+        tracker.bindTextureUnits(0, texBindScratch, 2);
+        tracker.bindSamplers(0, samplerBindScratch, 2);
+        tracker.bindImageTexture(2, motionTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RG16F);
+        tracker.bindImageTexture(3, normalTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RG16F);
+        tracker.bindImageTexture(4, vrsTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R8UI);
+        bindSsboRange2(sectionTableBuffer.id(), visibleClusterBuffer.id());
+        tracker.bindSsboBase(2, clusterMetaBuffer.id());
+        tracker.bindSsboBase(3, axisQuadBuffer.id());
+        tracker.bindSsboBase(4, subVoxelQuadBuffer.id());
+
+        int gx = Math.max(1, (activeWidth + 7) >>> 3);
+        int gy = Math.max(1, (activeHeight + 7) >>> 3);
+        GL43C.glDispatchCompute(gx, gy, 1);
+    }
+
+    private void executePass5aLightCull(RenderGraphExecutor.PassContext ctx) {
+        if (!clusteredLightsEnabled || clusteredLightManager.lightCount() <= 0) {
+            return;
+        }
+        tracker.useProgram(clusteredLightCullProgram);
+        tracker.bindSsboBase(0, lightClusterBuffer.id());
+        GL43C.glDispatchCompute(2, 2, 24);
+    }
+
+    private void executePass5bShadowMap(RenderGraphExecutor.PassContext ctx) {
+        if (!hybridShadowsEnabled || !lastShadowMapRedrawn) {
+            return;
+        }
+        shadowGeoDirty = false;
+        tracker.bindFramebuffer(shadowMapFbo.id());
+        GL11C.glViewport(0, 0, shadowMapRes, shadowMapRes);
+        GL11C.glColorMask(false, false, false, false);
+        tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+        tracker.setDepthTest(true);
+        tracker.setDepthMask(true);
+        tracker.setDepthFunc(GL11C.GL_GEQUAL);
+        tracker.setCullFace(false);
+        tracker.setBlend(false);
+        clearFloatScratch.put(0, 0.0f).position(0).limit(1);
+        GL45C.glClearNamedFramebufferfv(shadowMapFbo.id(), GL11C.GL_DEPTH, 0, clearFloatScratch);
+        clearFloatScratch.limit(4);
+
+        if (clusterHighWaterMark <= 0 || (opaqueSubVoxelCount + cutoutAxisCount + cutoutSubVoxelCount) <= 0) {
+            return;
+        }
+
+        tracker.bindVertexArray(emptyVao.id());
+        tracker.bindUboBase(1, shadowUboBuffer.id());
+        tracker.useProgram(shadowMapProgram);
+        tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+        tracker.bindSampler(0, 0);
+        int bucketSamplerId = nearestClampSampler.id();
+        for (int b = 0; b < TextureArrayBucketManager.BUCKET_COUNT; b++) {
+            texBindScratch[b] = textureArrayManager.bucketTextureId(b);
+            samplerBindScratch[b] = bucketSamplerId;
+        }
+        tracker.bindTextureUnits(1, texBindScratch, TextureArrayBucketManager.BUCKET_COUNT);
+        tracker.bindSamplers(1, samplerBindScratch, TextureArrayBucketManager.BUCKET_COUNT);
+        bindSsboRange7(
+            sectionTableBuffer.id(),
+            visibleClusterBuffer.id(),
+            compactedPrimBuffer.id(),
+            axisQuadBuffer.id(),
+            subVoxelQuadBuffer.id(),
+            clusterMetaBuffer.id(),
+            materialTableBuffer.id()
+        );
+        GL41C.glProgramUniform1ui(shadowMapProgram, 0, 0);
+
+        GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, drawIndirectBuffer.id());
+        GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, indirectCountBuffer.id());
+        try {
+            if (opaqueSubVoxelCount > 0) {
+                GL46C.glMultiDrawArraysIndirectCount(
+                    GL11C.GL_TRIANGLES, CMD_OFFSET_OPAQUE_2A, CNT_OFFSET_OPAQUE_2A, 16, DRAW_INDIRECT_COMMAND_STRIDE
+                );
+            }
+            if (cutoutAxisCount > 0) {
+                GL46C.glMultiDrawArraysIndirectCount(
+                    GL11C.GL_TRIANGLES, CMD_OFFSET_CUTOUT_1A_2A, CNT_OFFSET_CUTOUT_1A_2A, 4, DRAW_INDIRECT_COMMAND_STRIDE
+                );
+            }
+            if (cutoutSubVoxelCount > 0) {
+                GL46C.glMultiDrawArraysIndirectCount(
+                    GL11C.GL_TRIANGLES, CMD_OFFSET_CUTOUT_1B_2A, CNT_OFFSET_CUTOUT_1B_2A, 4, DRAW_INDIRECT_COMMAND_STRIDE
+                );
+            }
+        } finally {
+            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+        }
+    }
+
+    private void executePass5aHybridShadow(RenderGraphExecutor.PassContext ctx) {
+        if (!hybridShadowsEnabled) {
+            return;
+        }
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int normalTex = ctx.resourceHandle(RES_OCT_NORMAL);
+        int shadowAoTex = ctx.resourceHandle(RES_SHADOW_AO);
+        this.lastShadowAoTexId = shadowAoTex;
+
+        tracker.bindUboBase(1, shadowUboBuffer.id());
+        tracker.useProgram(hybridShadowProgram);
+        int nearestId = nearestClampSampler.id();
+        texBindScratch[0] = depthTex;
+        texBindScratch[1] = normalTex;
+        texBindScratch[2] = sectionGridTex.id();
+        texBindScratch[3] = shadowMapTex.id();
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = nearestId;
+        samplerBindScratch[2] = nearestId;
+        samplerBindScratch[3] = nearestId;
+        tracker.bindTextureUnits(0, texBindScratch, 4);
+        tracker.bindSamplers(0, samplerBindScratch, 4);
+        tracker.bindImageTexture(4, shadowAoTex, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RG16F);
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, voxelSolidMaskBuffer.id());
+        tracker.bindSsboBase(2, voxelApproxMaskBuffer.id());
+        GL41C.glProgramUniform4i(
+            hybridShadowProgram, 0, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1
+        );
+
+        int gx = Math.max(1, (activeWidth + 7) >>> 3);
+        int gy = Math.max(1, (activeHeight + 7) >>> 3);
+        GL43C.glDispatchCompute(gx, gy, 1);
+    }
+
+    private void executePass6cLightApply(RenderGraphExecutor.PassContext ctx) {
+        if (!clusteredLightsEnabled || clusteredLightManager.lightCount() <= 0 || isFusedResolveActive()) {
+            return;
+        }
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int normalTex = ctx.resourceHandle(RES_OCT_NORMAL);
+        int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
+
+        tracker.useProgram(clusteredLightApplyProgram);
+        int nearestId = nearestClampSampler.id();
+        texBindScratch[0] = depthTex;
+        texBindScratch[1] = normalTex;
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = nearestId;
+        tracker.bindTextureUnits(0, texBindScratch, 2);
+        tracker.bindSamplers(0, samplerBindScratch, 2);
+        tracker.bindImageTexture(2, hdrTex, 0, false, 0, GL15C.GL_READ_WRITE, GL30C.GL_R11F_G11F_B10F);
+        tracker.bindSsboBase(0, lightClusterBuffer.id());
+
+        int gx = Math.max(1, (activeWidth + 7) >>> 3);
+        int gy = Math.max(1, (activeHeight + 7) >>> 3);
+        GL43C.glDispatchCompute(gx, gy, 1);
     }
 
     private void bindSsboRange2(int b0, int b1) {
@@ -3003,7 +3400,13 @@ public final class MvpRenderPipeline implements AutoCloseable {
         required += dirtyAxisQuadSpans.totalBytes(PackedAxisQuadLayout.SIZE_BYTES);
         required += dirtySubVoxelQuadSpans.totalBytes(SubVoxelQuadLayout.SIZE_BYTES);
         required += dirtyClusterSpans.totalBytes(ClusterMetaLayout.SIZE_BYTES);
-        required += 4096L;
+        if (voxelMaskManager.hasDirtySpans()) {
+            required += voxelMaskManager.totalBufferBytes() * 2L;
+        }
+        if (clusteredLightsEnabled || clusteredLightManager.lightCount() > 0) {
+            required += ClusteredLightManager.TOTAL_BUFFER_BYTES;
+        }
+        required += SHADOW_UBO_BYTES + 4096L;
 
         long oldSlotBytes = stagingRing.slotCapacityBytes();
         if (required > oldSlotBytes) {
@@ -3103,6 +3506,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private void rebuildGraphForResolution(int width, int height) {
         graphWidth = width;
         graphHeight = height;
+        lastMotionVecTexId = 0;
+        lastOctNormalTexId = 0;
+        lastVrsMaskTexId = 0;
+        lastShadowAoTexId = 0;
 
         reallocateHiZTextures(width, height);
         computeSpdSchedule(width, height);
@@ -3122,9 +3529,26 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 )
             )
         );
+        boolean p3Active = phase3ResourcesActive();
         graphExecutor.declareResource(
             TransientResourceSpec.texture2D(RES_HDR_COLOR, width, height, GL30C.GL_R11F_G11F_B10F)
         );
+        if (p3Active) {
+            graphExecutor.declareResource(
+                TransientResourceSpec.texture2D(RES_MOTION_VEC, width, height, GL30C.GL_RG16F)
+            );
+            graphExecutor.declareResource(
+                TransientResourceSpec.texture2D(RES_OCT_NORMAL, width, height, GL30C.GL_RG16F)
+            );
+            int vrsW = Math.max(1, (width + 7) >>> 3);
+            int vrsH = Math.max(1, (height + 7) >>> 3);
+            graphExecutor.declareResource(
+                TransientResourceSpec.texture2D(RES_VRS_MASK, vrsW, vrsH, GL30C.GL_R8UI)
+            );
+            graphExecutor.declareResource(
+                TransientResourceSpec.texture2D(RES_SHADOW_AO, width, height, GL30C.GL_RG16F)
+            );
+        }
 
         RenderGraphDag dag = new RenderGraphDag()
             .addPass(new RenderGraphPass(
@@ -3206,23 +3630,92 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 false,
                 7,
                 3
-            ))
-            .addPass(new RenderGraphPass(
-                PASS_6A_RESOLVE,
-                Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS, RES_TILE_LISTS),
-                Set.of(RES_HDR_COLOR),
-                false,
-                8,
-                11
-            ))
-            .addPass(new RenderGraphPass(
-                PASS_9_COMPOSITE,
-                Set.of(RES_HDR_COLOR, RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
-                Set.of(RES_VANILLA_TARGET),
-                true,
-                7,
-                0
             ));
+
+        if (p3Active) {
+            dag.addPass(new RenderGraphPass(
+                    PASS_4A_MOTION_VRS,
+                    Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
+                    Set.of(RES_MOTION_VEC, RES_OCT_NORMAL, RES_VRS_MASK),
+                    false,
+                    5,
+                    5
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_5A_LIGHT_CULL,
+                    Set.of(RES_DEPTH),
+                    Set.of(RES_LIGHT_CLUSTERS),
+                    false,
+                    1,
+                    0
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_5B_SHADOW_MAP,
+                    Set.of(RES_VISIBLE_CLUSTERS, RES_COMPACTED_PRIMS, RES_DRAW_INDIRECT, RES_INDIRECT_COUNT),
+                    Set.of(RES_SHADOW_MAP_READY),
+                    false,
+                    7,
+                    0
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_5A_HYBRID_SHADOW,
+                    Set.of(RES_DEPTH, RES_OCT_NORMAL, RES_SHADOW_MAP_READY),
+                    Set.of(RES_SHADOW_AO),
+                    false,
+                    3,
+                    5
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_6A_RESOLVE,
+                    Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS, RES_TILE_LISTS, RES_SHADOW_AO),
+                    Set.of(RES_HDR_COLOR),
+                    false,
+                    8,
+                    12
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_6C_LIGHT_APPLY,
+                    Set.of(RES_HDR_COLOR, RES_DEPTH, RES_OCT_NORMAL, RES_LIGHT_CLUSTERS),
+                    Set.of(RES_HDR_COLOR),
+                    false,
+                    1,
+                    3
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_9_COMPOSITE,
+                    Set.of(
+                        RES_HDR_COLOR,
+                        RES_VBUFFER,
+                        RES_DEPTH,
+                        RES_VISIBLE_CLUSTERS,
+                        RES_MOTION_VEC,
+                        RES_OCT_NORMAL,
+                        RES_VRS_MASK,
+                        RES_SHADOW_AO
+                    ),
+                    Set.of(RES_VANILLA_TARGET),
+                    true,
+                    7,
+                    4
+                ));
+        } else {
+            dag.addPass(new RenderGraphPass(
+                    PASS_6A_RESOLVE,
+                    Set.of(RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS, RES_TILE_LISTS),
+                    Set.of(RES_HDR_COLOR),
+                    false,
+                    8,
+                    11
+                ))
+                .addPass(new RenderGraphPass(
+                    PASS_9_COMPOSITE,
+                    Set.of(RES_HDR_COLOR, RES_VBUFFER, RES_DEPTH, RES_VISIBLE_CLUSTERS),
+                    Set.of(RES_VANILLA_TARGET),
+                    true,
+                    7,
+                    0
+                ));
+        }
 
         graphExecutor.registerPass(
             PASS_2A_CULL,
@@ -3326,6 +3819,20 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ),
             this::executePass3bCutout
         );
+        if (p3Active) {
+            graphExecutor.registerPass(
+                PASS_4A_MOTION_VRS,
+                List.of(
+                    ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.write(RES_MOTION_VEC, ResourceAccess.ResourceStage.IMAGE),
+                    ResourceAccess.write(RES_OCT_NORMAL, ResourceAccess.ResourceStage.IMAGE),
+                    ResourceAccess.write(RES_VRS_MASK, ResourceAccess.ResourceStage.IMAGE)
+                ),
+                this::executePass4aMotionVrs
+            );
+        }
         graphExecutor.registerPass(
             PASS_4_TILE_CLASSIFY,
             List.of(
@@ -3337,25 +3844,89 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ),
             this::executePass4TileClassify
         );
+        if (p3Active) {
+            graphExecutor.registerPass(
+                PASS_5A_LIGHT_CULL,
+                List.of(
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.write(RES_LIGHT_CLUSTERS, ResourceAccess.ResourceStage.SSBO)
+                ),
+                this::executePass5aLightCull
+            );
+            graphExecutor.registerPass(
+                PASS_5B_SHADOW_MAP,
+                List.of(
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_COMPACTED_PRIMS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_DRAW_INDIRECT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
+                    ResourceAccess.read(RES_INDIRECT_COUNT, ResourceAccess.ResourceStage.INDIRECT_COMMAND),
+                    ResourceAccess.write(RES_SHADOW_MAP_READY, ResourceAccess.ResourceStage.DEPTH_ATTACHMENT)
+                ),
+                this::executePass5bShadowMap
+            );
+            graphExecutor.registerPass(
+                PASS_5A_HYBRID_SHADOW,
+                List.of(
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_OCT_NORMAL, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_SHADOW_MAP_READY, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.write(RES_SHADOW_AO, ResourceAccess.ResourceStage.IMAGE)
+                ),
+                this::executePass5aHybridShadow
+            );
+        }
         graphExecutor.registerPass(
             PASS_6A_RESOLVE,
-            List.of(
-                ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
-                ResourceAccess.read(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO),
-                ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
-            ),
+            p3Active
+                ? List.of(
+                    ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_SHADOW_AO, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
+                )
+                : List.of(
+                    ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_TILE_LISTS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
+                ),
             this::executePass6aResolve
         );
+        if (p3Active) {
+            graphExecutor.registerPass(
+                PASS_6C_LIGHT_APPLY,
+                List.of(
+                    ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_OCT_NORMAL, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_LIGHT_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
+                ),
+                this::executePass6cLightApply
+            );
+        }
         graphExecutor.registerPass(
             PASS_9_COMPOSITE,
-            List.of(
-                ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
-                ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO)
-            ),
+            p3Active
+                ? List.of(
+                    ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO),
+                    ResourceAccess.read(RES_MOTION_VEC, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_OCT_NORMAL, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VRS_MASK, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_SHADOW_AO, ResourceAccess.ResourceStage.TEXTURE_FETCH)
+                )
+                : List.of(
+                    ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VBUFFER, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.read(RES_VISIBLE_CLUSTERS, ResourceAccess.ResourceStage.SSBO)
+                ),
             this::executePass9Composite
         );
 
@@ -4118,6 +4689,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
             deleteProgramIfValid(vbufferOpaqueProgram);
             deleteProgramIfValid(vbufferCutoutProgram);
             deleteProgramIfValid(tileClassifyProgram);
+            deleteProgramIfValid(motionVrsProgram);
+            deleteProgramIfValid(shadowMapProgram);
+            deleteProgramIfValid(hybridShadowProgram);
+            deleteProgramIfValid(clusteredLightCullProgram);
+            deleteProgramIfValid(clusteredLightApplyProgram);
             deleteProgramIfValid(resolveMvpProgram);
             resolveMvpProgram = 0;
             deleteProgramIfValid(resolveTileMultiBucketProgram);
@@ -4148,6 +4724,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             dummyHiZImageTex.close();
 
             resourcePool.close();
+            lastMotionVecTexId = 0;
+            lastOctNormalTexId = 0;
+            lastVrsMaskTexId = 0;
+            lastShadowAoTexId = 0;
             profiler.close();
             nearestClampSampler.close();
             linearRepeatSampler.close();
@@ -4162,8 +4742,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
             workerStagingPool.close();
 
             frameUboBuffer.close();
+            shadowUboBuffer.close();
             sectionTableBuffer.close();
             sparseLightPoolBuffer.close();
+            voxelSolidMaskBuffer.close();
+            voxelApproxMaskBuffer.close();
+            lightClusterBuffer.close();
+            shadowMapFbo.close();
+            shadowMapTex.close();
+            voxelMaskManager.close();
+            clusteredLightManager.close();
             sectionGridTex.close();
             axisQuadBuffer.close();
             subVoxelQuadBuffer.close();

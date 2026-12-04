@@ -1,4 +1,5 @@
 #pragma once
+#include "include/fp16_types.glsl"
 
 // Single-source lighting helpers shared between Pass 6 (Resolve) and Pass 8 (OIT / Water) (SPEC M2).
 
@@ -63,7 +64,28 @@ fp16vec3 applySimpleFog(fp16vec3 color, float viewDist, fp16vec3 fogColor, float
     return mix(color, fogColor, fp16(factor));
 }
 
+// 16-bit Octahedral Normal encode/decode (SPEC §4.1)
+vec2 encodeOctNormal(vec3 n) {
+    float sum = abs(n.x) + abs(n.y) + abs(n.z);
+    vec2 p = (sum > 1e-6) ? (n.xy / sum) : vec2(0.0);
+    if (n.z < 0.0) {
+        vec2 signNotZero = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * signNotZero;
+    }
+    return p;
+}
+
+vec3 decodeOctNormal(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 signNotZero = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * signNotZero;
+    }
+    return normalize(v);
+}
+
 #ifdef IRIS_ENABLE_SPARSE_LIGHT_SAMPLING
+
 vec2 fetchPageLightVoxel(uint pageBase, ivec3 lv) {
     uint voxelIdx = uint((lv.y << 8) | (lv.z << 4) | lv.x);
     uint packedWord = b_LightPages[pageBase + (voxelIdx >> 2u)];

@@ -1,0 +1,113 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/lighting_common.glsl"
+
+// Pass 4a: Motion Vectors (RG16F), 16-bit Octahedral Normals (RG16F), and 8x8 Software VRS Rate (R8UI)
+// SPEC §6 Pass 4 + §7.2: 5 SSBOs (<= 8), 5 Compute Tex/Img units (<= 16).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform usampler2D u_VBuffer;
+layout(binding = 1) uniform sampler2D u_DepthBuffer;
+layout(rg16f, binding = 2) writeonly uniform image2D u_MotionOut;
+layout(rg16f, binding = 3) writeonly uniform image2D u_NormalOut;
+layout(r8ui, binding = 4) writeonly uniform uimage2D u_VrsMaskOut;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer VisibleClusterBuffer {
+    uint b_VisibleClusterMeta[];
+};
+
+layout(std430, binding = 2) readonly buffer ClusterMetaBuffer {
+    ClusterMeta b_Clusters[];
+};
+
+layout(std430, binding = 3) readonly buffer AxisQuadBuffer {
+    PackedAxisQuad b_AxisQuads[];
+};
+
+layout(std430, binding = 4) readonly buffer SubVoxelQuadBuffer {
+    SubVoxelQuad b_SubVoxelQuads[];
+};
+
+shared uint s_VrsVotes;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        s_VrsVotes = 0u;
+    }
+    barrier();
+
+    ivec2 dims = textureSize(u_DepthBuffer, 0);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = pixel.x < dims.x && pixel.y < dims.y;
+
+    vec2 motion = vec2(0.0);
+    vec2 octNormal = vec2(0.0);
+    float depth = 0.0;
+    bool hasGeo = false;
+
+    if (inBounds) {
+        depth = texelFetch(u_DepthBuffer, pixel, 0).r;
+        if (depth > 0.0) {
+            hasGeo = true;
+            vec2 currUv = (vec2(pixel) + 0.5) / vec2(dims);
+            vec2 ndcXY = currUv * 2.0 - 1.0;
+            vec4 relH = u_Frame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
+            vec3 camRel = relH.xyz / relH.w;
+            vec3 prevRel = camRel + u_Frame.camDeltaToPrev;
+            vec4 prevClip = u_Frame.prevViewProj * vec4(prevRel, 1.0);
+            if (abs(prevClip.w) > 1e-6) {
+                vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                motion = currUv - prevUv;
+            }
+
+            uint visWord = texelFetch(u_VBuffer, pixel, 0).r;
+            uint visClusterIdx = decodeVBufferClusterIdx(visWord);
+            uint localPrimID = decodeVBufferLocalPrimID(visWord);
+            uint clusterIdx = b_VisibleClusterMeta[visClusterIdx];
+            ClusterMeta meta = b_Clusters[clusterIdx];
+            uint layerID = meta.layerAndFlags & 0x7u;
+            uint primIdx = meta.primitiveOffset + localPrimID;
+
+            vec3 nrm = vec3(0.0, 1.0, 0.0);
+            if (layerID == 0u) {
+                PackedAxisQuad q = b_AxisQuads[primIdx];
+                uint faceDir = (q.posAndSize >> 20u) & 0x7u;
+                nrm = axisFaceNormal(faceDir);
+            } else {
+                SubVoxelQuad q = b_SubVoxelQuads[primIdx];
+                nrm = decodeSubVoxelNormal(q);
+            }
+            if (dot(nrm, -camRel) < 0.0) {
+                nrm = -nrm;
+            }
+            octNormal = encodeOctNormal(nrm);
+        }
+
+        imageStore(u_MotionOut, pixel, vec4(motion, 0.0, 0.0));
+        imageStore(u_NormalOut, pixel, vec4(octNormal, 0.0, 0.0));
+    }
+
+    if (hasGeo) {
+        if (abs(motion.x) > 0.008 || abs(motion.y) > 0.008) {
+            atomicOr(s_VrsVotes, 1u);
+        }
+        uint quantD = uint(clamp(depth * 65535.0, 0.0, 65535.0));
+        atomicOr(s_VrsVotes, ((quantD >> 12u) & 0xFu) << 16u);
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u) {
+        ivec2 tileCoord = ivec2(gl_WorkGroupID.xy);
+        ivec2 maskDims = imageSize(u_VrsMaskOut);
+        if (tileCoord.x < maskDims.x && tileCoord.y < maskDims.y) {
+            // Rate 1 (2x2 VRS eligible) when fast coherent motion detected
+            uint vrsRate = ((s_VrsVotes & 1u) != 0u) ? 1u : 0u;
+            imageStore(u_VrsMaskOut, tileCoord, uvec4(vrsRate, 0u, 0u, 0u));
+        }
+    }
+}
