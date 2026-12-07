@@ -1,6 +1,7 @@
 package com.irisoptimize.bridge.flywheel;
 
 import com.irisoptimize.bridge.IrisOptimizeBootstrap;
+import com.irisoptimize.bridge.render.IrisOptimizeWorldRenderer;
 import com.irisoptimize.pipeline.layer2.Layer2InstanceManager;
 import dev.engine_room.flywheel.api.backend.Backend;
 import dev.engine_room.flywheel.api.backend.Engine;
@@ -24,8 +25,9 @@ public final class IrisOptimizeFlywheelBackend {
     public static Backend createAndRegister(Supplier<Layer2InstanceManager> layer2Supplier) {
         return SimpleBackend.builder()
             .engineFactory((LevelAccessor level) -> new IrisOptimizeFlywheelEngine(layer2Supplier))
-            .priority(1000)
-            .supported(IrisOptimizeBootstrap::isActiveGl46)
+            .priority(2000)
+            .supported(() -> IrisOptimizeBootstrap.isActiveGl46()
+                && IrisOptimizeWorldRenderer.getInstance().isLayer2EnabledForFlywheel())
             .register(BACKEND_ID);
     }
 

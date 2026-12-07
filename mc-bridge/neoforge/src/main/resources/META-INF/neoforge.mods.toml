@@ -35,7 +35,7 @@ side="CLIENT"
 [[dependencies.${mod_id}]]
 modId="flywheel"
 type="optional"
-versionRange="[1.0.7,)"
+versionRange="[1.0.6,)"
 ordering="AFTER"
 side="CLIENT"
 

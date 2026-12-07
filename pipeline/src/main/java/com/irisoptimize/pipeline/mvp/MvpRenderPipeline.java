@@ -1182,6 +1182,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         return layer3DynamicRing;
     }
 
+    public int lastLayer2InstanceCount() {
+        return layer2Enabled ? layer2Manager.instanceCount() : 0;
+    }
+
+    public int lastLayer3VertexCount() {
+        return layer2Enabled ? layer3DynamicRing.vertexCount() : 0;
+    }
+
     public BerGeometryCache berCache() {
         return berCache;
     }
@@ -3529,35 +3537,34 @@ public final class MvpRenderPipeline implements AutoCloseable {
             GL43C.glDispatchCompute(Math.max(1, (instCount + 63) >>> 6), 1, 1);
             GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
 
-            GL45C.glGetNamedBufferSubData(layer2VisibleCounterBuffer.id(), 0L, layer2ReadbackScratch);
-            int visDraws = Math.min(instCount, layer2ReadbackScratch.get(0));
-            if (visDraws > 0) {
-                tracker.bindFramebuffer(hdrFbo);
-                GL11C.glViewport(0, 0, activeWidth, activeHeight);
-                GL11C.glColorMask(true, true, true, true);
-                tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
-                tracker.setDepthTest(true);
-                tracker.setDepthMask(true);
-                tracker.setDepthFunc(GL11C.GL_GEQUAL);
-                tracker.setCullFace(false);
-                tracker.setBlend(false);
-                tracker.bindVertexArray(emptyVao.id());
-                tracker.useProgram(layer2EntityProgram);
-                tracker.bindTextureUnit(0, activeBlockAtlasTexId);
-                tracker.bindSampler(0, 0);
-                tracker.bindSsboBase(0, layer2VertexBuffer.id());
-                tracker.bindSsboBase(1, layer2InstanceBuffer.id());
-                tracker.bindSsboBase(2, layer2PoseBuffer.id());
-                tracker.bindSsboBase(3, layer2KineticBuffer.id());
-                tracker.bindSsboBase(4, materialTableBuffer.id());
-                GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, layer2IndirectBuffer.id());
-                try {
-                    GL43C.glMultiDrawArraysIndirect(GL11C.GL_TRIANGLES, 0L, visDraws, 16);
-                } finally {
-                    GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
-                }
-                GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_FRAMEBUFFER_BARRIER_BIT);
+            // Pure GPU-driven MultiDrawArraysIndirectCount (zero CPU glGetNamedBufferSubData stall)
+            tracker.bindFramebuffer(hdrFbo);
+            GL11C.glViewport(0, 0, activeWidth, activeHeight);
+            GL11C.glColorMask(true, true, true, true);
+            tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+            tracker.setDepthTest(true);
+            tracker.setDepthMask(true);
+            tracker.setDepthFunc(GL11C.GL_GEQUAL);
+            tracker.setCullFace(false);
+            tracker.setBlend(false);
+            tracker.bindVertexArray(emptyVao.id());
+            tracker.useProgram(layer2EntityProgram);
+            tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+            tracker.bindSampler(0, 0);
+            tracker.bindSsboBase(0, layer2VertexBuffer.id());
+            tracker.bindSsboBase(1, layer2InstanceBuffer.id());
+            tracker.bindSsboBase(2, layer2PoseBuffer.id());
+            tracker.bindSsboBase(3, layer2KineticBuffer.id());
+            tracker.bindSsboBase(4, materialTableBuffer.id());
+            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, layer2IndirectBuffer.id());
+            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, layer2VisibleCounterBuffer.id());
+            try {
+                GL46C.glMultiDrawArraysIndirectCount(GL11C.GL_TRIANGLES, 0L, 0L, instCount, 16);
+            } finally {
+                GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
+                GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
             }
+            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_FRAMEBUFFER_BARRIER_BIT);
         }
 
         // 2. Layer 3 Dynamic per-frame geometry
@@ -4290,6 +4297,15 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
         if (clusteredLightsEnabled || clusteredLightManager.lightCount() > 0) {
             required += ClusteredLightManager.TOTAL_BUFFER_BYTES;
+        }
+        if (layer2Enabled && layer2Manager.instanceCount() > 0) {
+            required += layer2Manager.requiredDirtyStagingBytes();
+        }
+        if (layer2Enabled && layer3DynamicRing.vertexCount() > 0) {
+            required += (long) layer3DynamicRing.vertexCount() * DynamicVertexRing.VERTEX_STRIDE_BYTES;
+        }
+        if (translucentPassEnabled && translucentManager.countQuads() > 0 && translucentManager.isDirty()) {
+            required += translucentManager.requiredBufferBytes();
         }
         required += SHADOW_UBO_BYTES + 4096L;
 

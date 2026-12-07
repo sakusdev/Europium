@@ -22,9 +22,27 @@ sourceSets {
 
 neoForge {
     version = neoforgeVersion
+    mods {
+        "${modId}" {
+            sourceSet(sourceSets.main)
+        }
+    }
     runs {
         client {
             client()
+            jvmArgument('-Dfile.encoding=UTF-8')
+            project.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('irisoptimize.') && v != null) {
+                    systemProperty(key, v.toString())
+                }
+            }
+            System.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('irisoptimize.') && v != null) {
+                    systemProperty(key, v.toString())
+                }
+            }
         }
     }
 }
@@ -68,7 +86,11 @@ dependencies {
     implementation project(':pipeline')
     implementation project(':shader-spec')
 
-    compileOnly "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
+    additionalRuntimeClasspath project(':core-gl')
+    additionalRuntimeClasspath project(':pipeline')
+    additionalRuntimeClasspath project(':shader-spec')
+
+    implementation "maven.modrinth:sodium:${sodiumNeoforgeVersion}"
     compileOnly "dev.engine-room.flywheel:flywheel-neoforge-api-${minecraftVersion}:${flywheelVersion}"
 
     testImplementation platform("org.junit:junit-bom:${junitVersion}")
@@ -77,6 +99,7 @@ dependencies {
 }
 
 processResources {
+    filteringCharset = 'UTF-8'
     inputs.property 'version', project.version
     inputs.property 'mod_id', modId
     inputs.property 'minecraft_version', minecraftVersion

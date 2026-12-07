@@ -2,6 +2,7 @@ package com.irisoptimize.bridge.neoforge;
 
 import com.irisoptimize.bridge.IrisOptimizeBootstrap;
 import com.irisoptimize.bridge.IrisOptimizeConstants;
+import com.irisoptimize.bridge.flywheel.FlywheelBackendRegistrar;
 import com.irisoptimize.bridge.ui.IrisOptimizeKeybinds;
 import net.minecraft.client.Minecraft;
 import net.neoforged.api.distmarker.Dist;
@@ -19,6 +20,7 @@ import net.neoforged.neoforge.common.NeoForge;
 public final class IrisOptimizeNeoForgeMod {
     public IrisOptimizeNeoForgeMod(IEventBus modEventBus) {
         IrisOptimizeBootstrap.init(modId -> ModList.get().isLoaded(modId));
+        FlywheelBackendRegistrar.registerIfPresent(IrisOptimizeBootstrap.isFlywheelLoaded());
         modEventBus.addListener((RegisterKeyMappingsEvent event) -> {
             event.register(IrisOptimizeKeybinds.OPEN_SETTINGS);
             event.register(IrisOptimizeKeybinds.TOGGLE_SHADERS);

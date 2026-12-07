@@ -22,6 +22,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
     public static final int VERTEX_STRIDE_BYTES = 32;  // vec4 posU + vec4 normalV
     public static final int MESHLET_STRIDE_BYTES = 32; // vec4 sphere + vec4 coneAxisCutoff
     public static final int INSTANCE_STRIDE_BYTES = 32; // uvec4 (firstTri, triCount, poseId, materialId), uvec4 (lightPacked, kineticId, meshletStart, meshletCount)
+    public static final int RAW_ATLAS_MATERIAL_ID = 0xFFFFFFFF;
 
     private long vertexPtr;
     private int vertexCap;
@@ -45,7 +46,8 @@ public final class Layer2InstanceManager implements AutoCloseable {
 
     private boolean meshShaderSupported;
     private boolean meshShaderPreferred = true;
-    private boolean dirty = true;
+    private boolean geometryDirty = true;
+    private boolean instancesDirty = true;
     private boolean closed;
 
     public Layer2InstanceManager(int initialVertices, int initialInstances) {
@@ -83,6 +85,31 @@ public final class Layer2InstanceManager implements AutoCloseable {
 
     public int instanceCount() {
         return instanceCount;
+    }
+
+    public int poseCount() {
+        return poseCount;
+    }
+
+    public int kineticCount() {
+        return kineticCount;
+    }
+
+    public long requiredDirtyStagingBytes() {
+        if ((!geometryDirty && !instancesDirty) || instanceCount <= 0) {
+            return 0L;
+        }
+        long bytes = 0L;
+        if (geometryDirty) {
+            bytes += (long) vertexCount * VERTEX_STRIDE_BYTES;
+            bytes += (long) meshletCount * MESHLET_STRIDE_BYTES;
+        }
+        if (instancesDirty) {
+            bytes += (long) poseCount * PoseTransformLayout.SIZE_BYTES;
+            bytes += (long) kineticCount * KineticInstanceLayout.SIZE_BYTES;
+            bytes += (long) instanceCount * INSTANCE_STRIDE_BYTES;
+        }
+        return bytes;
     }
 
     /**
@@ -125,7 +152,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
             triCursor += triSlice;
         }
         int mCount = this.meshletCount - firstMeshlet;
-        this.dirty = true;
+        this.geometryDirty = true;
         return new BakedModelHandle(firstVert, vertexTotal, firstMeshlet, mCount);
     }
 
@@ -223,7 +250,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW0, r0x, r0y, r0z, r0w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW1, r1x, r1y, r1z, r1w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW2, r2x, r2y, r2z, r2w);
-        dirty = true;
+        instancesDirty = true;
         return id;
     }
 
@@ -247,7 +274,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW0, r0x, r0y, r0z, r0w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW1, r1x, r1y, r1z, r1w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW2, r2x, r2y, r2z, r2w);
-        dirty = true;
+        instancesDirty = true;
     }
 
     public int addKineticInstance(
@@ -263,13 +290,34 @@ public final class Layer2InstanceManager implements AutoCloseable {
         int tintPacked,
         int lightPacked
     ) {
+        float ax = axisIndex == 0 ? 1.0f : 0.0f;
+        float ay = axisIndex == 1 ? 1.0f : 0.0f;
+        float az = axisIndex == 2 ? 1.0f : 0.0f;
+        return addKineticInstanceVec(
+            poseIndex, ax, ay, az, baseTick, angularVelocityRadPerTick, basePhaseRad,
+            pivotX, pivotY, pivotZ, materialId, tintPacked, lightPacked
+        );
+    }
+
+    public int addKineticInstanceVec(
+        int poseIndex,
+        float ax,
+        float ay,
+        float az,
+        int baseTick,
+        float angularVelocityRadPerTick,
+        float basePhaseRad,
+        float pivotX,
+        float pivotY,
+        float pivotZ,
+        int materialId,
+        int tintPacked,
+        int lightPacked
+    ) {
         ensureOpen();
         int id = kineticCount++;
         ensureKineticCapacity(kineticCount);
         long addr = kineticPtr + (long) id * KineticInstanceLayout.SIZE_BYTES;
-        float ax = axisIndex == 0 ? 1.0f : 0.0f;
-        float ay = axisIndex == 1 ? 1.0f : 0.0f;
-        float az = axisIndex == 2 ? 1.0f : 0.0f;
         KineticInstanceLayout.write(
             addr,
             pivotX,
@@ -288,7 +336,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
             lightPacked,
             tintPacked
         );
-        dirty = true;
+        instancesDirty = true;
         return id;
     }
 
@@ -311,7 +359,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
         MemoryUtil.memPutInt(addr + 20L, kineticIdPlusOne);
         MemoryUtil.memPutInt(addr + 24L, model.firstMeshlet());
         MemoryUtil.memPutInt(addr + 28L, model.meshletCount());
-        dirty = true;
+        instancesDirty = true;
         return idx;
     }
 
@@ -320,7 +368,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
         instanceCount = 0;
         poseCount = 0;
         kineticCount = 0;
-        dirty = true;
+        instancesDirty = true;
     }
 
     public long syncToGpu(
@@ -334,17 +382,23 @@ public final class Layer2InstanceManager implements AutoCloseable {
         ExplicitFlushRingBuffer.Allocation allocScratch
     ) {
         ensureOpen();
-        if (!dirty || instanceCount <= 0) {
-            dirty = false;
+        if ((!geometryDirty && !instancesDirty) || instanceCount <= 0) {
+            geometryDirty = false;
+            instancesDirty = false;
             return 0L;
         }
         long bytes = 0L;
-        bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, vertexPtr, (long) vertexCount * VERTEX_STRIDE_BYTES, vertexGpu, allocScratch);
-        bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, meshletPtr, (long) meshletCount * MESHLET_STRIDE_BYTES, meshletGpu, allocScratch);
-        bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, posePtr, (long) poseCount * PoseTransformLayout.SIZE_BYTES, poseGpu, allocScratch);
-        bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, kineticPtr, (long) kineticCount * KineticInstanceLayout.SIZE_BYTES, kineticGpu, allocScratch);
-        bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, instancePtr, (long) instanceCount * INSTANCE_STRIDE_BYTES, instanceGpu, allocScratch);
-        dirty = false;
+        if (geometryDirty) {
+            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, vertexPtr, (long) vertexCount * VERTEX_STRIDE_BYTES, vertexGpu, allocScratch);
+            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, meshletPtr, (long) meshletCount * MESHLET_STRIDE_BYTES, meshletGpu, allocScratch);
+            geometryDirty = false;
+        }
+        if (instancesDirty) {
+            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, posePtr, (long) poseCount * PoseTransformLayout.SIZE_BYTES, poseGpu, allocScratch);
+            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, kineticPtr, (long) kineticCount * KineticInstanceLayout.SIZE_BYTES, kineticGpu, allocScratch);
+            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, instancePtr, (long) instanceCount * INSTANCE_STRIDE_BYTES, instanceGpu, allocScratch);
+            instancesDirty = false;
+        }
         return bytes;
     }
 

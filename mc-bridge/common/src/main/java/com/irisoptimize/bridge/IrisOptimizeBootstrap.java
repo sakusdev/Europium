@@ -61,6 +61,7 @@ public final class IrisOptimizeBootstrap {
     private static volatile boolean initialized;
     private static volatile GlDebugMessenger activeDebugMessenger;
     private static volatile boolean translucentPassEnabled;
+    private static volatile boolean flywheelLoaded;
 
     private IrisOptimizeBootstrap() {
     }
@@ -68,17 +69,23 @@ public final class IrisOptimizeBootstrap {
     public static void init(Predicate<String> modLoadedCheck) {
         Objects.requireNonNull(modLoadedCheck, "modLoadedCheck");
         dhCompat = new DistantHorizonsCompat(modLoadedCheck);
+        flywheelLoaded = modLoadedCheck.test("flywheel");
         initialized = true;
         LOGGER.info(
-            "Initialized {} (VoxelClipmaps={}, profileLog={}, spikeLog={}, spikeThresholdMs={}, glDebug={}, forceFallback={})",
+            "Initialized {} (VoxelClipmaps={}, Flywheel={}, profileLog={}, spikeLog={}, spikeThresholdMs={}, glDebug={}, forceFallback={})",
             IrisOptimizeConstants.MOD_NAME,
             dhCompat.shouldEnableVoxelClipmaps() ? "enabled" : "disabled (Distant Horizons detected)",
+            flywheelLoaded,
             isProfileLogEnabled(),
             isSpikeLogEnabled(),
             getSpikeThresholdMs(),
             isGlDebugEnabled(),
             isForcedFallbackConfigured()
         );
+    }
+
+    public static boolean isFlywheelLoaded() {
+        return flywheelLoaded;
     }
 
     public static boolean isTranslucentPassEnabled() {
@@ -397,6 +404,7 @@ public final class IrisOptimizeBootstrap {
         FALLBACK_LOCKED.set(false);
         FALLBACK_STATE.set(RendererFallbackState.FALLBACK_SODIUM);
         dhCompat = new DistantHorizonsCompat(id -> false);
+        flywheelLoaded = false;
         initialized = false;
         GlDebugMessenger messenger = activeDebugMessenger;
         activeDebugMessenger = null;

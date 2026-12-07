@@ -21,6 +21,7 @@
     "RenderSectionManagerMixin",
     "SodiumWorldRendererMixin",
     "SpriteContentsAccessor",
+    "TextureAtlasAccessor",
     "WindowMixin"
   ],
   "injectors": {

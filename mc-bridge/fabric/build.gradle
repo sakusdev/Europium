@@ -101,6 +101,7 @@ tasks.withType(JavaExec).configureEach {
 }
 
 processResources {
+    filteringCharset = 'UTF-8'
     inputs.property 'version', project.version
     inputs.property 'mod_id', modId
     inputs.property 'minecraft_version', minecraftVersion

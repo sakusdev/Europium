@@ -9,7 +9,7 @@ struct Layer2Vertex {
 };
 
 struct Layer2Instance {
-    uvec4 drawMeta; // x=firstVertex, y=vertexCount, z=poseId, w=materialId
+    uvec4 drawMeta; // x=firstVertex, y=vertexCount, z=poseId, w=materialId (0xFFFFFFFFu = raw atlas UV)
     uvec4 meshMeta; // x=lightPacked, y=kineticIdPlusOne, z=meshletStart, w=meshletCount
 };
 
@@ -37,6 +37,7 @@ layout(location = 0) out vec3 v_WorldNormal;
 layout(location = 1) out vec2 v_AtlasUv;
 layout(location = 2) flat out vec3 v_Tint;
 layout(location = 3) flat out vec2 v_Light01;
+layout(location = 4) out vec3 v_CamRelPos;
 
 vec3 rotateAroundAxis(vec3 p, vec3 axis, float angle) {
     float s = sin(angle);
@@ -65,16 +66,26 @@ void main() {
         dot(pose.currRow1, vec4(localPos, 1.0)),
         dot(pose.currRow2, vec4(localPos, 1.0))
     );
-    v_WorldNormal = normalize(vec3(
+    vec3 rawNrm = vec3(
         dot(pose.currRow0.xyz, localNrm),
         dot(pose.currRow1.xyz, localNrm),
         dot(pose.currRow2.xyz, localNrm)
-    ));
+    );
+    float nLen = length(rawNrm);
+    v_WorldNormal = (nLen > 1e-5) ? (rawNrm / nLen) : vec3(0.0, 1.0, 0.0);
+    v_CamRelPos = camRel;
     gl_Position = u_Frame.currViewProj * vec4(camRel, 1.0);
 
-    MaterialEntry mat = b_Materials[inst.drawMeta.w];
-    v_AtlasUv = mapAtlasUv(vec2(vtx.posU.w, vtx.normalV.w), mat.atlasUvRect);
-    v_Tint = decodeMaterialTint(mat.tintPacked);
+    vec2 rawUv = vec2(vtx.posU.w, vtx.normalV.w);
+    uint matId = inst.drawMeta.w;
+    if (matId == 0xFFFFFFFFu) {
+        v_AtlasUv = rawUv;
+        v_Tint = vec3(1.0);
+    } else {
+        MaterialEntry mat = b_Materials[matId];
+        v_AtlasUv = mapAtlasUv(rawUv, mat.atlasUvRect);
+        v_Tint = decodeMaterialTint(mat.tintPacked);
+    }
     uint lp = inst.meshMeta.x;
     v_Light01 = vec2(float((lp >> 20u) & 0xFu) / 15.0, float((lp >> 4u) & 0xFu) / 15.0);
 }

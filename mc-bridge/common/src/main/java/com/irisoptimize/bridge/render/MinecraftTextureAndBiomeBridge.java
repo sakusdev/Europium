@@ -175,6 +175,7 @@ final class MinecraftTextureAndBiomeBridge {
         if (!(rawAtlas instanceof TextureAtlas blockAtlas)) {
             return spriteUploadScratchPtr;
         }
+        com.irisoptimize.bridge.meshing.BlockAtlasSpriteLookup.updateFromAtlas(blockAtlas);
         TextureArrayBucketManager buckets = active.textureArrayManager();
         var registry = active.materialRegistry();
         boolean[] dirtyMipBuckets = null;

@@ -79,6 +79,29 @@ public final class IrisOptimizeConfig {
             System.getProperty("irisoptimize.clusteredLights"),
             System.getenv("IRISOPTIMIZE_CLUSTERED_LIGHTS")
         );
+        String layer2Candidate = firstNonBlank(
+            System.getProperty("irisoptimize.layer2Entities"),
+            System.getenv("IRISOPTIMIZE_LAYER2_ENTITIES")
+        );
+        if (layer2Candidate != null) {
+            cfg.setLayer2Entities(parseFlagValue(layer2Candidate, cfg.isLayer2Entities()));
+        } else if (IrisOptimizeBootstrap.isFlywheelLoaded()) {
+            cfg.setLayer2Entities(true);
+        }
+        String translucentCandidate = firstNonBlank(
+            System.getProperty("irisoptimize.translucentPass"),
+            System.getenv("IRISOPTIMIZE_TRANSLUCENT_PASS")
+        );
+        if (translucentCandidate != null) {
+            cfg.setTranslucentPass(parseFlagValue(translucentCandidate, cfg.isTranslucentPass()));
+        }
+        String atmosCandidate = firstNonBlank(
+            System.getProperty("irisoptimize.atmosphereClouds"),
+            System.getenv("IRISOPTIMIZE_ATMOSPHERE_CLOUDS")
+        );
+        if (atmosCandidate != null) {
+            cfg.setAtmosphereClouds(parseFlagValue(atmosCandidate, cfg.isAtmosphereClouds()));
+        }
         return cfg;
     }
 

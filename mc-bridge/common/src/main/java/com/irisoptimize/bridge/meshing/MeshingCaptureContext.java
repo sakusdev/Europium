@@ -113,6 +113,8 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private long capturedVoxelMaskPairPtr;
     private final IdentityHashMap<Object, CachedSpriteSlot> spriteCache = new IdentityHashMap<>(256);
     private CachedSpriteSlot nullSpriteSlot;
+    private final Object[] ctmMru = new Object[8];
+    private int ctmMruCursor;
     private long cachedMapperEpoch = -1L;
     private boolean active;
     private boolean closed;
@@ -334,6 +336,18 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         }
 
         CachedSpriteSlot slot = getOrCreateSpriteSlot(sprite);
+        float midU = 0.25f * (vertices[0].u + vertices[1].u + vertices[2].u + vertices[3].u);
+        float midV = 0.25f * (vertices[0].v + vertices[1].v + vertices[2].v + vertices[3].v);
+        if (sprite == null
+            || midU < slot.uMin - 1e-4f
+            || midU > slot.uMin + slot.safeUSpan + 1e-4f
+            || midV < slot.vMin - 1e-4f
+            || midV > slot.vMin + slot.safeVSpan + 1e-4f) {
+            TextureAtlasSprite resolved = findCtmSprite(midU, midV);
+            if (resolved != null) {
+                slot = getOrCreateSpriteSlot(resolved);
+            }
+        }
         float uMin = slot.uMin;
         float vMin = slot.vMin;
         float safeUSpan = slot.safeUSpan;
@@ -1198,8 +1212,31 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         if (cachedMapperEpoch != currentEpoch) {
             spriteCache.clear();
             nullSpriteSlot = null;
+            for (int i = 0; i < ctmMru.length; i++) {
+                ctmMru[i] = null;
+            }
+            ctmMruCursor = 0;
             cachedMapperEpoch = currentEpoch;
         }
+    }
+
+    private TextureAtlasSprite findCtmSprite(float midU, float midV) {
+        for (int i = 0; i < ctmMru.length; i++) {
+            TextureAtlasSprite sp = (TextureAtlasSprite) ctmMru[i];
+            if (sp != null
+                && midU >= sp.getU0() - 1e-5f
+                && midU <= sp.getU1() + 1e-5f
+                && midV >= sp.getV0() - 1e-5f
+                && midV <= sp.getV1() + 1e-5f) {
+                return sp;
+            }
+        }
+        TextureAtlasSprite found = BlockAtlasSpriteLookup.findContaining(midU, midV);
+        if (found != null) {
+            ctmMru[ctmMruCursor] = found;
+            ctmMruCursor = (ctmMruCursor + 1) & (ctmMru.length - 1);
+        }
+        return found;
     }
 
     private CachedSpriteSlot getOrCreateSpriteSlot(TextureAtlasSprite sprite) {
