@@ -793,6 +793,22 @@ public final class EuropiumWorldRenderer {
     public void beginTerrainFrame() {
         terrainRenderedThisFrame = false;
         frameIngestUsedNs = 0L;
+        refreshBlockAtlasSpriteLookup();
+    }
+
+    private static void refreshBlockAtlasSpriteLookup() {
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc == null || mc.getTextureManager() == null) {
+                return;
+            }
+            AbstractTexture blockAtlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+            if (blockAtlas instanceof TextureAtlas ta) {
+                org.sakus.europium.bridge.meshing.BlockAtlasSpriteLookup.updateFromAtlas(ta);
+            }
+        } catch (Throwable ignored) {
+            // Headless / JUnit runs operate without a Minecraft client instance.
+        }
     }
 
     public boolean isTerrainRenderedThisFrame() {
@@ -1125,6 +1141,7 @@ public final class EuropiumWorldRenderer {
 
     public void onLevelLoad() {
         resetFrameTracking();
+        refreshBlockAtlasSpriteLookup();
         if (RendererFallbackHooks.shouldExecuteMvpRender()) {
             ensurePipelineInitialized();
         }
@@ -1141,6 +1158,7 @@ public final class EuropiumWorldRenderer {
     public void onRendererReload() {
         destroyPipeline();
         materialMapper.clear();
+        refreshBlockAtlasSpriteLookup();
     }
 
     private MvpRenderPipeline ensurePipelineInitialized() {

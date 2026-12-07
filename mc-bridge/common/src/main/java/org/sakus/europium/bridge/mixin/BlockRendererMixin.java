@@ -6,32 +6,24 @@ import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildBuffers;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.buffers.ChunkModelBuilder;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderContext;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
-import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
-import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import me.jellysquid.mods.sodium.client.render.chunk.terrain.material.Material;
-import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.minecraft.world.phys.Vec3;
 import org.sakus.europium.bridge.meshing.EuropiumCaptureTarget;
 import org.sakus.europium.bridge.meshing.MeshingCaptureContext;
 import org.sakus.europium.bridge.render.RendererFallbackHooks;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Captures static {@code SOLID} and {@code CUTOUT} quads from Embeddium's {@link BlockRenderer#writeGeometry}
- * with zero GL calls on worker threads.
+ * Provides active {@link net.minecraft.world.level.block.state.BlockState} and per-quad
+ * sprite/shade hints to {@link MeshingCaptureContext} during {@link BlockRenderer} execution,
+ * while {@link ChunkMeshBufferBuilderMixin#europium$capturePushedQuad} captures all quad paths uniformly.
  */
 @Mixin(value = BlockRenderer.class, remap = false)
 public abstract class BlockRendererMixin {
-    @Shadow
-    @Final
-    private ChunkVertexEncoder.Vertex[] vertices;
-
     @Unique
     private ChunkBuildBuffers europium$activeBuffers;
 
@@ -40,11 +32,18 @@ public abstract class BlockRendererMixin {
         at = @At("HEAD")
     )
     private void europium$beginRenderModel(
-        BlockRenderContext ctx,
+        BlockRenderContext blockCtx,
         ChunkBuildBuffers buffers,
         CallbackInfo ci
     ) {
         this.europium$activeBuffers = buffers;
+        if (!RendererFallbackHooks.shouldInterceptMeshing() || buffers == null) {
+            return;
+        }
+        MeshingCaptureContext ctx = ((EuropiumCaptureTarget) (Object) buffers).europium$getCaptureContext();
+        if (ctx != null && ctx.isActive()) {
+            ctx.setCurrentBlockState(blockCtx != null ? blockCtx.state() : null);
+        }
     }
 
     @Inject(
@@ -52,18 +51,25 @@ public abstract class BlockRendererMixin {
         at = @At("RETURN")
     )
     private void europium$endRenderModel(
-        BlockRenderContext ctx,
+        BlockRenderContext blockCtx,
         ChunkBuildBuffers buffers,
         CallbackInfo ci
     ) {
+        if (buffers != null) {
+            MeshingCaptureContext ctx = ((EuropiumCaptureTarget) (Object) buffers).europium$getCaptureContext();
+            if (ctx != null) {
+                ctx.setCurrentBlockState(null);
+                ctx.clearPendingQuadHint();
+            }
+        }
         this.europium$activeBuffers = null;
     }
 
     @Inject(
         method = "writeGeometry(Lme/jellysquid/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderContext;Lme/jellysquid/mods/sodium/client/render/chunk/compile/buffers/ChunkModelBuilder;Lnet/minecraft/world/phys/Vec3;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;Lme/jellysquid/mods/sodium/client/model/quad/BakedQuadView;[ILme/jellysquid/mods/sodium/client/model/light/data/QuadLightData;)V",
-        at = @At("RETURN")
+        at = @At("HEAD")
     )
-    private void europium$captureQuad(
+    private void europium$setQuadHint(
         BlockRenderContext blockCtx,
         ChunkModelBuilder builder,
         Vec3 offset,
@@ -73,17 +79,35 @@ public abstract class BlockRendererMixin {
         QuadLightData lightData,
         CallbackInfo ci
     ) {
-        if (!RendererFallbackHooks.shouldInterceptMeshing() || this.europium$activeBuffers == null || material == null) {
-            return;
-        }
-        TerrainRenderPass pass = material.pass;
-        if (pass != DefaultTerrainRenderPasses.SOLID && pass != DefaultTerrainRenderPasses.CUTOUT) {
+        if (!RendererFallbackHooks.shouldInterceptMeshing() || this.europium$activeBuffers == null) {
             return;
         }
         MeshingCaptureContext ctx = ((EuropiumCaptureTarget) (Object) this.europium$activeBuffers).europium$getCaptureContext();
-        if (ctx == null || !ctx.isActive()) {
+        if (ctx != null && ctx.isActive()) {
+            ctx.setPendingQuadHint(quad != null ? quad.getSprite() : null, quad != null && !quad.hasShade());
+        }
+    }
+
+    @Inject(
+        method = "writeGeometry(Lme/jellysquid/mods/sodium/client/render/chunk/compile/pipeline/BlockRenderContext;Lme/jellysquid/mods/sodium/client/render/chunk/compile/buffers/ChunkModelBuilder;Lnet/minecraft/world/phys/Vec3;Lme/jellysquid/mods/sodium/client/render/chunk/terrain/material/Material;Lme/jellysquid/mods/sodium/client/model/quad/BakedQuadView;[ILme/jellysquid/mods/sodium/client/model/light/data/QuadLightData;)V",
+        at = @At("RETURN")
+    )
+    private void europium$clearQuadHint(
+        BlockRenderContext blockCtx,
+        ChunkModelBuilder builder,
+        Vec3 offset,
+        Material material,
+        BakedQuadView quad,
+        int[] colors,
+        QuadLightData lightData,
+        CallbackInfo ci
+    ) {
+        if (this.europium$activeBuffers == null) {
             return;
         }
-        ctx.captureBlockRendererQuad(this.vertices, quad.getSprite(), material, pass, blockCtx.state(), !quad.hasShade());
+        MeshingCaptureContext ctx = ((EuropiumCaptureTarget) (Object) this.europium$activeBuffers).europium$getCaptureContext();
+        if (ctx != null) {
+            ctx.clearPendingQuadHint();
+        }
     }
 }

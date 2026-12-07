@@ -119,6 +119,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
     private boolean active;
     private boolean closed;
     private boolean biome2dActive = true;
+    private BlockState currentBlockState;
+    private TextureAtlasSprite pendingSpriteHint;
+    private boolean pendingNoShade;
 
     public MeshingCaptureContext(SpriteMaterialMapper materialMapper) {
         this(
@@ -151,6 +154,32 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
     public boolean isActive() {
         return active && !closed;
+    }
+
+    public void setCurrentBlockState(BlockState state) {
+        this.currentBlockState = state;
+    }
+
+    public BlockState getCurrentBlockState() {
+        return this.currentBlockState;
+    }
+
+    public void setPendingQuadHint(TextureAtlasSprite sprite, boolean noShade) {
+        this.pendingSpriteHint = sprite;
+        this.pendingNoShade = noShade;
+    }
+
+    public void clearPendingQuadHint() {
+        this.pendingSpriteHint = null;
+        this.pendingNoShade = false;
+    }
+
+    public TextureAtlasSprite getPendingSpriteHint() {
+        return this.pendingSpriteHint;
+    }
+
+    public boolean isPendingNoShade() {
+        return this.pendingNoShade;
     }
 
     /**
@@ -952,6 +981,9 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             capturedVoxelMaskPairPtr = 0L;
         }
         capturedUniformLightEntry = -1;
+        currentBlockState = null;
+        pendingSpriteHint = null;
+        pendingNoShade = false;
         subOpaqueCluster.reset();
         subCutoutCluster.reset();
     }
