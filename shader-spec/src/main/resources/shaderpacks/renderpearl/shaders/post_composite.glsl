@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.42
 
 // RenderPearl 2.8.0 (MIT) - GLSL 460 Core Post-Composite Port
 // Uchimura 2017 tonemapping ported from shaders/lib/tonemap.glsl (Damien Seguin MIT snippet).

@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.42
 
 // Mellow Shader v3.5 (MIT) - GLSL 460 Core Post-Composite Port
 // Ported from shaders/lib/tonemap_operators.glsl & shaders/lib/tonemap.glsl.

@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.0
 
 // Pixel Perfect 1.5.2 (LGPL-3.0-or-later) - GLSL 460 Core Post-Composite Port
 // Ported from shaders/lib/color/tonemapping.glsl (uncharted2_filmic & linear_to_srgb).

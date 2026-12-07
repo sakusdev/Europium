@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.55
 
 // Noble Shaders v1.9.9 (GPL-3.0-only) - GLSL 460 Core Post-Composite Port
 // Inspired by Belmu's color_grading.glsl (AgX + Purkinje + soft highlight bloom).

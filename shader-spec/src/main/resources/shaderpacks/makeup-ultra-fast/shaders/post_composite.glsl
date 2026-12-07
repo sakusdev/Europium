@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.52
 
 // MakeUp - Ultra Fast (LGPL-3.0-or-later) - GLSL 460 Core Post-Composite Port
 // Ports custom_sigmoid (shaders/lib/tone_maps.glsl) and 5-tap sharpen (shaders/lib/post.glsl).

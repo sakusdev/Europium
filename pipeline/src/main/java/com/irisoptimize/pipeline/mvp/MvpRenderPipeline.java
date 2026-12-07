@@ -402,6 +402,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final GlTexture2D skyLutTex = new GlTexture2D();
     private GlTexture2D cloudHistoryPrevTex;
     private GlTexture2D cloudHistoryCurrTex;
+    private boolean cloudHistoryValid;
     private GlTexture2D taauHistoryPrevTex;
     private GlTexture2D taauHistoryCurrTex;
     private GlTexture2D postScratchTex;
@@ -1064,6 +1065,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         boolean beforeP3 = phase3ResourcesActive();
         boolean beforeP5 = phase5PostActive();
         this.atmosphereCloudsEnabled = enabled;
+        this.cloudHistoryValid = false;
         if (beforeP3 != phase3ResourcesActive() || beforeP5 != phase5PostActive()) {
             this.graphWidth = -1;
         }
@@ -1305,6 +1307,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         ShaderPackPrograms compiled = compileShaderPackPrograms(compiler, shaderCache, newPack);
         installShaderPackPrograms(compiled, true);
         this.activeShaderPack = newPack;
+        this.cloudHistoryValid = false;
         if (beforeP3 != phase3ResourcesActive() || beforeP5 != phase5PostActive()) {
             this.graphWidth = -1;
         }
@@ -3828,6 +3831,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (taauHistoryPrevTex != null) { taauHistoryPrevTex.close(); taauHistoryPrevTex = null; }
         if (taauHistoryCurrTex != null) { taauHistoryCurrTex.close(); taauHistoryCurrTex = null; }
         if (postScratchTex != null) { postScratchTex.close(); postScratchTex = null; }
+        cloudHistoryValid = false;
         phase5TexWidth = -1;
         phase5TexHeight = -1;
     }
@@ -3863,8 +3867,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             tracker.bindSamplers(0, samplerBindScratch, 4);
             tracker.bindImageTexture(4, cloudHistoryCurrTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
             tracker.bindImageTexture(5, hdrTex, 0, false, 0, GL15C.GL_READ_WRITE, GL30C.GL_R11F_G11F_B10F);
+            GL41C.glProgramUniform1ui(volumetricCloudsProgram, 0, cloudHistoryValid ? 0 : 1);
             GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
             GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            cloudHistoryValid = true;
         }
 
         if (voxelClipmapsEnabled && voxelClipmapCache.isEffectivelyEnabled() && voxelClipmapCache.activeColumnCount() > 0) {

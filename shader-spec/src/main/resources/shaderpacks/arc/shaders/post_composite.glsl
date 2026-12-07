@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.42
 
 // Arc Shader 0.15.2 (MIT) - GLSL 460 Core Post-Composite Port
 // Ported from shaders/lib/camera/tonemap.glsl (tonemap_HejlBurgess / tonemap_Tech).

@@ -73,8 +73,8 @@ void main() {
 
     if (any(greaterThan(accumLight, vec3(1e-4)))) {
         vec4 hdr = imageLoad(u_HdrImage, pixel);
-        vec3 baseTint = max(hdr.rgb, vec3(0.08));
-        hdr.rgb += baseTint * accumLight * 2.0 + accumLight * 0.08;
+        vec3 baseTint = max(hdr.rgb, vec3(0.14));
+        hdr.rgb += baseTint * accumLight * 2.4 + accumLight * 0.22;
         imageStore(u_HdrImage, pixel, hdr);
     }
 }

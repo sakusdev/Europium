@@ -13,28 +13,30 @@ layout(binding = 3) uniform sampler2D u_CloudHistoryTex;
 layout(rgba16f, binding = 4) writeonly uniform image2D u_CloudHistoryOut;
 layout(r11f_g11f_b10f, binding = 5) uniform image2D u_HdrImage;
 
+layout(location = 0) uniform uint u_CloudReset;
+
 #ifdef IRIS_SHADERPACK_SKY_SHADE
 #include "shaderpack/sky_shade.glsl"
 #endif
 
-float hash31(vec3 p) {
+float defaultCloudHash31(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
     return fract((p.x + p.y) * p.z);
 }
 
-float noise3d(vec3 p) {
+float defaultCloudNoise3d(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float n000 = defaultCloudHash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = defaultCloudHash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = defaultCloudHash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = defaultCloudHash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = defaultCloudHash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = defaultCloudHash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = defaultCloudHash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = defaultCloudHash31(i + vec3(1.0, 1.0, 1.0));
     return mix(
         mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
         mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
@@ -42,18 +44,18 @@ float noise3d(vec3 p) {
     );
 }
 
-float fbmClouds(vec3 p) {
+float defaultCloudFbm(vec3 p) {
     float v = 0.0;
     float a = 0.5;
     for (int i = 0; i < 4; i++) {
-        v += a * noise3d(p);
+        v += a * defaultCloudNoise3d(p);
         p = p * 2.03 + vec3(1.7, 9.2, 4.3);
         a *= 0.5;
     }
     return v;
 }
 
-vec3 sampleSkyLut(vec3 dir) {
+vec3 defaultSampleSkyLut(vec3 dir) {
     float az = atan(dir.x, -dir.z);
     float el = asin(clamp(dir.y, -1.0, 1.0));
     vec2 lutUv = vec2(az / 6.2831853 + 0.5, el / 3.14159265 + 0.5);
@@ -74,8 +76,10 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(dims);
-    vec4 relPt = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, 0.5, 1.0);
-    vec3 rayDir = normalize(relPt.xyz / max(abs(relPt.w), 1e-5));
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 pNear = u_Frame.invCurrViewProj * vec4(ndc, 1.0, 1.0);
+    vec4 pFar = u_Frame.invCurrViewProj * vec4(ndc, 0.001, 1.0);
+    vec3 rayDir = normalize((pFar.xyz / max(abs(pFar.w), 1e-6)) - (pNear.xyz / max(abs(pNear.w), 1e-6)));
 
     vec3 rawSun = u_Frame.sunDirAndIntensity.xyz;
     vec3 sunDir = (length(rawSun) > 1e-4) ? normalize(rawSun) : vec3(0.35, 0.85, 0.39);
@@ -89,7 +93,7 @@ void main() {
 #ifdef IRIS_SHADERPACK_SKY_SHADE
     vec3 skyCol = irisPackShadeSky(rayDir, sunDir, moonDir, skyB, rain, timeSec, camWorld);
 #else
-    vec3 skyCol = sampleSkyLut(rayDir);
+    vec3 skyCol = defaultSampleSkyLut(rayDir);
     if (abs(u_Env.eyeAndDimension.w) < 0.5 && u_Env.eyeAndDimension.z < 0.5) {
         float overcast = clamp(rain * 0.78 + u_Env.fogColorAndThunder.w * 0.22, 0.0, 0.95);
         float mu = max(dot(rayDir, sunDir), 0.0);
@@ -109,22 +113,32 @@ void main() {
 
     vec2 motion = texelFetch(u_MotionVecTex, px, 0).rg;
     vec2 prevUv = uv - motion;
-    bool validHist = (u_Frame.frameIndex > 0u) && all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+    bool validHist = (u_CloudReset == 0u)
+        && (u_Frame.frameIndex > 0u)
+        && all(greaterThanEqual(prevUv, vec2(0.0)))
+        && all(lessThanEqual(prevUv, vec2(1.0)));
 
     uint phase = ((uint(px.x) & 3u) + ((uint(px.y) & 3u) << 2u));
     uint activePhase = u_Frame.frameIndex & 15u;
 
     vec4 cloudSample;
     if (phase == activePhase || !validHist) {
-        if (rayDir.y > 0.02) {
-            float t = clamp(160.0 / rayDir.y, 80.0, 1400.0);
+#ifdef IRIS_PACK_CUSTOM_CLOUDS
+        cloudSample = irisPackShadeClouds(rayDir, sunDir, moonDir, skyB, rain, timeSec, camWorld);
+#else
+        const float CLOUD_ALT = 216.0;
+        float dy = CLOUD_ALT - camWorld.y;
+        bool hitsLayer = (dy > 4.0 && rayDir.y > 0.02) || (dy < -4.0 && rayDir.y < -0.02);
+        if (hitsLayer) {
+            float t = clamp(dy / rayDir.y, 40.0, 2400.0);
             vec3 worldBase = camWorld + rayDir * t;
             float timeShift = timeSec * 0.65;
-            float rawNoise = fbmClouds(worldBase * 0.0085 + vec3(timeShift, 0.0, timeShift * 0.35));
-            float coverageLo = mix(0.49, 0.34, rain);
-            float d = smoothstep(coverageLo, coverageLo + 0.30, rawNoise);
+            vec3 cloudCoord = vec3(worldBase.x * 0.0042 + timeShift * 0.55, 1.0, worldBase.z * 0.0042 + timeShift * 0.18);
+            float rawNoise = defaultCloudFbm(cloudCoord);
+            float coverageLo = mix(0.50, 0.34, rain);
+            float d = smoothstep(coverageLo, coverageLo + 0.28, rawNoise);
 
-            float topSample = fbmClouds(worldBase * 0.0085 + vec3(timeShift, 0.0, timeShift * 0.35) + sunDir * 0.08);
+            float topSample = defaultCloudFbm(cloudCoord + vec3(sunDir.x, 0.0, sunDir.z) * 0.08);
             float selfShadow = clamp(1.0 - max(topSample - rawNoise, 0.0) * 3.5, 0.45, 1.0);
 
             float dayFactor = smoothstep(-0.08, 0.30, sunDir.y);
@@ -139,11 +153,13 @@ void main() {
             float fwdScatter = pow(max(dot(rayDir, sunDir), 0.0), 8.0) * 0.35 * dayFactor * (1.0 - rain * 0.7);
             cCol += vec3(1.0, 0.85, 0.65) * fwdScatter;
 
-            float alpha = d * mix(0.76, 0.92, rain) * smoothstep(0.02, 0.16, rayDir.y);
-            cloudSample = vec4(max(cCol, vec3(0.0)), alpha);
+            float horizFade = smoothstep(0.02, 0.16, abs(rayDir.y)) * exp(-t * 0.00045);
+            float alpha = d * mix(0.76, 0.92, rain) * horizFade;
+            cloudSample = vec4(max(cCol, vec3(0.0)), clamp(alpha, 0.0, 0.96));
         } else {
             cloudSample = vec4(0.0);
         }
+#endif
     } else {
         cloudSample = textureLod(u_CloudHistoryTex, prevUv, 0.0);
     }

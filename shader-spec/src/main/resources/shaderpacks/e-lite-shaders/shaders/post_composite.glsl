@@ -1,4 +1,5 @@
 #pragma once
+#define IRIS_PACK_GODRAY_STRENGTH 0.45
 
 // E-LITE Shaders ELT515 (LGPL-3.0-or-later) - GLSL 460 Core Post-Composite Port
 // Ported from shaders/lib/post_processing.glsl (fakeBloom, clamped sharpen, vignette) + custom_sigmoid.

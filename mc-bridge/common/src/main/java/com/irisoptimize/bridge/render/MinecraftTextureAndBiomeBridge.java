@@ -658,29 +658,39 @@ final class MinecraftTextureAndBiomeBridge {
         if (item == Items.GLOWSTONE || item == Items.GLOWSTONE_DUST || item == Items.TORCHFLOWER) {
             return setLight(outRgbiRadius, 1.0f, 0.82f, 0.46f, 15.0f, 1.30f);
         }
-        if (item == Items.LAVA_BUCKET || item == Items.BLAZE_ROD || item == Items.MAGMA_CREAM) {
+        if (item == Items.LAVA_BUCKET || item == Items.BLAZE_ROD || item == Items.BLAZE_POWDER
+            || item == Items.MAGMA_CREAM || item == Items.MAGMA_BLOCK || item == Items.FIRE_CHARGE) {
             return setLight(outRgbiRadius, 1.0f, 0.46f, 0.14f, 15.0f, 1.35f);
         }
         if (item == Items.SOUL_TORCH || item == Items.SOUL_LANTERN || item == Items.SOUL_CAMPFIRE) {
-            return setLight(outRgbiRadius, 0.32f, 0.85f, 0.96f, 10.5f, 1.05f);
+            return setLight(outRgbiRadius, 0.32f, 0.85f, 0.96f, 11.5f, 1.15f);
         }
-        if (item == Items.SEA_LANTERN || item == Items.BEACON) {
-            return setLight(outRgbiRadius, 0.72f, 0.94f, 1.0f, 15.0f, 1.30f);
+        if (item == Items.SEA_LANTERN || item == Items.BEACON || item == Items.CONDUIT) {
+            return setLight(outRgbiRadius, 0.72f, 0.94f, 1.0f, 15.0f, 1.35f);
         }
         if (item == Items.REDSTONE_TORCH) {
-            return setLight(outRgbiRadius, 1.0f, 0.24f, 0.18f, 8.0f, 0.85f);
+            return setLight(outRgbiRadius, 1.0f, 0.24f, 0.18f, 9.0f, 0.95f);
         }
-        if (item == Items.END_ROD || item == Items.SPECTRAL_ARROW) {
-            return setLight(outRgbiRadius, 1.0f, 0.94f, 0.82f, 13.0f, 1.15f);
+        if (item == Items.END_ROD || item == Items.SPECTRAL_ARROW || item == Items.NETHER_STAR) {
+            return setLight(outRgbiRadius, 1.0f, 0.94f, 0.82f, 14.0f, 1.25f);
+        }
+        if (item == Items.OCHRE_FROGLIGHT) {
+            return setLight(outRgbiRadius, 1.0f, 0.84f, 0.52f, 15.0f, 1.30f);
+        }
+        if (item == Items.VERDANT_FROGLIGHT) {
+            return setLight(outRgbiRadius, 0.52f, 1.0f, 0.72f, 15.0f, 1.30f);
+        }
+        if (item == Items.PEARLESCENT_FROGLIGHT || item == Items.CRYING_OBSIDIAN || item == Items.RESPAWN_ANCHOR || item == Items.DRAGON_BREATH) {
+            return setLight(outRgbiRadius, 0.86f, 0.56f, 1.0f, 13.0f, 1.15f);
         }
         if (item == Items.GLOW_BERRIES) {
             return setLight(outRgbiRadius, 1.0f, 0.78f, 0.38f, 10.0f, 0.95f);
         }
-        if (item == Items.GLOW_INK_SAC) {
-            return setLight(outRgbiRadius, 0.28f, 0.92f, 0.86f, 9.0f, 0.85f);
+        if (item == Items.GLOW_INK_SAC || item == Items.GLOW_LICHEN) {
+            return setLight(outRgbiRadius, 0.28f, 0.92f, 0.86f, 9.0f, 0.90f);
         }
         if (item == Items.AMETHYST_CLUSTER) {
-            return setLight(outRgbiRadius, 0.78f, 0.52f, 1.0f, 7.0f, 0.75f);
+            return setLight(outRgbiRadius, 0.78f, 0.52f, 1.0f, 7.5f, 0.85f);
         }
         if (item instanceof BlockItem blockItem) {
             int emission = blockItem.getBlock().defaultBlockState().getLightEmission();
