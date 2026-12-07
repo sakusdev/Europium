@@ -1,14 +1,15 @@
-# IrisOptimize(あいりすおぷてぃまいず！)
+# Europium (ゆーろぴうむ！)
 
-An OpenGL 4.6 compute-driven terrain renderer for Minecraft 1.21.1 (Fabric / NeoForge). Work in progress.
+An OpenGL 4.6 compute-driven V-Buffer renderer and shaderpack engine for Minecraft 1.21.1 (Fabric / NeoForge).
 
-I named it "Optimize," but it has effectively turned into a redesign.
+Formerly IrisOptimize — a ground-up OpenGL 4.6 Core GPU-driven V-Buffer renderer and shaderpack engine built on Sodium, with optional Flywheel 1.0.6+ GPU-driven Layer 2 integration.
+
 ## Overview
 
 Replaces multi-pass terrain rasterization with a visibility buffer pipeline and GPU-driven culling, falling back to Sodium when OpenGL 4.6 is unavailable.
 
 - **Rendering:** 32-bit V-Buffer geometry pass + compute resolve (`GLSL 460`)
-- **Culling:** 2-pass frustum and occlusion culling using Reversed-Z depth and SPD Hi-Z pyramids, followed by GPU primitive compaction and `glMultiDrawElementsIndirect`
+- **Culling:** 2-pass frustum and occlusion culling using Reversed-Z depth and SPD Hi-Z pyramids, followed by GPU primitive compaction and `glMultiDrawArraysIndirectCount`
 - **Memory & State:** OpenGL 4.6 Direct State Access (DSA), persistent-mapped explicit-flush ring buffers, camera-relative coordinates, and a DAG-based render graph with transient resource aliasing
 - **Resources:** Resolution-bucketed `GL_TEXTURE_2D_ARRAY` with compute BC compression, section-indexed sparse light pool, and 2D biome color maps
 
@@ -16,6 +17,8 @@ Replaces multi-pass terrain rasterization with a visibility buffer pipeline and 
 
 - Minecraft 1.21.1 (Fabric or NeoForge)
 - Java 21+
+- Sodium 0.6.13+ (required)
+- Flywheel 1.0.6+ (optional, e.g. Create)
 - OpenGL 4.6 Core Profile capable GPU and driver
 
 ## Repository Layout
@@ -58,13 +61,13 @@ Replaces multi-pass terrain rasterization with a visibility buffer pipeline and 
 Pass via `-D` to `runClient` (quote each `-D` argument in PowerShell):
 
 ```powershell
-.\gradlew.bat :mc-bridge:fabric:runClient "-Dirisoptimize.profileLog=true" "-Dirisoptimize.spikeLog=true" "-Dirisoptimize.glDebug=true"
+.\gradlew.bat :mc-bridge:fabric:runClient "-Deuropium.profileLog=true" "-Deuropium.spikeLog=true" "-Deuropium.glDebug=true"
 ```
 
-- `irisoptimize.profileLog=true` — Log per-second GPU subpass and CPU timing breakdowns
-- `irisoptimize.spikeLog=true` — Log frames exceeding `irisoptimize.spikeThresholdMs` (default: `20.0`)
-- `irisoptimize.gcLog=true` — Enable JVM GC logging (`-Xlog:gc*`)
-- `irisoptimize.glDebug=true` — Enable `GL_KHR_debug` synchronous error reporting
+- `europium.profileLog=true` — Log per-second GPU subpass and CPU timing breakdowns
+- `europium.spikeLog=true` — Log frames exceeding `europium.spikeThresholdMs` (default: `20.0`)
+- `europium.gcLog=true` — Enable JVM GC logging (`-Xlog:gc*`)
+- `europium.glDebug=true` — Enable `GL_KHR_debug` synchronous error reporting
 
 ## License
 
