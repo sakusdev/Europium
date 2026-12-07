@@ -45,6 +45,7 @@ layout(std430, binding = 4) buffer Layer2CounterBuffer {
 };
 
 layout(location = 0) uniform uint u_InstanceCount;
+layout(location = 1) uniform vec3 u_OriginOffset;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -66,6 +67,7 @@ void main() {
         );
         radius = m0.boundingSphere.w * float(max(inst.meshMeta.w, 1u));
     }
+    instCenter += u_OriginOffset;
 
     vec3 aabbMin = instCenter - vec3(radius);
     vec3 aabbMax = instCenter + vec3(radius);

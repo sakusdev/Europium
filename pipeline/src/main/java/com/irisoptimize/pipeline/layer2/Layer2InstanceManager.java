@@ -47,7 +47,18 @@ public final class Layer2InstanceManager implements AutoCloseable {
     private boolean meshShaderSupported;
     private boolean meshShaderPreferred = true;
     private boolean geometryDirty = true;
-    private boolean instancesDirty = true;
+    private boolean posesDirty = true;
+    private int dirtyPoseMin;
+    private int dirtyPoseMax;
+    private boolean kineticsDirty = true;
+    private int dirtyKinMin;
+    private int dirtyKinMax;
+    private boolean instanceTableDirty = true;
+    private int dirtyInstMin;
+    private int dirtyInstMax;
+    private float originOffsetX;
+    private float originOffsetY;
+    private float originOffsetZ;
     private boolean closed;
 
     public Layer2InstanceManager(int initialVertices, int initialInstances) {
@@ -95,8 +106,31 @@ public final class Layer2InstanceManager implements AutoCloseable {
         return kineticCount;
     }
 
+    public void setOriginOffset(float x, float y, float z) {
+        this.originOffsetX = x;
+        this.originOffsetY = y;
+        this.originOffsetZ = z;
+    }
+
+    public float originOffsetX() {
+        return originOffsetX;
+    }
+
+    public float originOffsetY() {
+        return originOffsetY;
+    }
+
+    public float originOffsetZ() {
+        return originOffsetZ;
+    }
+
     public long requiredDirtyStagingBytes() {
-        if ((!geometryDirty && !instancesDirty) || instanceCount <= 0) {
+        if (instanceCount <= 0) {
+            return geometryDirty
+                ? ((long) vertexCount * VERTEX_STRIDE_BYTES + (long) meshletCount * MESHLET_STRIDE_BYTES)
+                : 0L;
+        }
+        if (!geometryDirty && !posesDirty && !kineticsDirty && !instanceTableDirty) {
             return 0L;
         }
         long bytes = 0L;
@@ -104,10 +138,14 @@ public final class Layer2InstanceManager implements AutoCloseable {
             bytes += (long) vertexCount * VERTEX_STRIDE_BYTES;
             bytes += (long) meshletCount * MESHLET_STRIDE_BYTES;
         }
-        if (instancesDirty) {
-            bytes += (long) poseCount * PoseTransformLayout.SIZE_BYTES;
-            bytes += (long) kineticCount * KineticInstanceLayout.SIZE_BYTES;
-            bytes += (long) instanceCount * INSTANCE_STRIDE_BYTES;
+        if (posesDirty && dirtyPoseMax > dirtyPoseMin) {
+            bytes += (long) (dirtyPoseMax - dirtyPoseMin) * PoseTransformLayout.SIZE_BYTES;
+        }
+        if (kineticsDirty && dirtyKinMax > dirtyKinMin) {
+            bytes += (long) (dirtyKinMax - dirtyKinMin) * KineticInstanceLayout.SIZE_BYTES;
+        }
+        if (instanceTableDirty && dirtyInstMax > dirtyInstMin) {
+            bytes += (long) (dirtyInstMax - dirtyInstMin) * INSTANCE_STRIDE_BYTES;
         }
         return bytes;
     }
@@ -250,8 +288,26 @@ public final class Layer2InstanceManager implements AutoCloseable {
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW0, r0x, r0y, r0z, r0w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW1, r1x, r1y, r1z, r1w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_PREV_ROW2, r2x, r2y, r2z, r2w);
-        instancesDirty = true;
+        markPoseDirty(id);
         return id;
+    }
+
+    public void updatePoseTransform(
+        int poseId,
+        float r0x, float r0y, float r0z, float r0w,
+        float r1x, float r1y, float r1z, float r1w,
+        float r2x, float r2y, float r2z, float r2w
+    ) {
+        ensureOpen();
+        if (poseId < 0 || poseId >= poseCount) {
+            return;
+        }
+        long addr = posePtr + (long) poseId * PoseTransformLayout.SIZE_BYTES;
+        MemoryUtil.memCopy(addr + PoseTransformLayout.OFFSET_CURR_ROW0, addr + PoseTransformLayout.OFFSET_PREV_ROW0, 48L);
+        PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW0, r0x, r0y, r0z, r0w);
+        PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW1, r1x, r1y, r1z, r1w);
+        PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW2, r2x, r2y, r2z, r2w);
+        markPoseDirty(poseId);
     }
 
     public void updatePoseTransform(
@@ -274,7 +330,7 @@ public final class Layer2InstanceManager implements AutoCloseable {
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW0, r0x, r0y, r0z, r0w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW1, r1x, r1y, r1z, r1w);
         PoseTransformLayout.writeRow(addr, PoseTransformLayout.OFFSET_CURR_ROW2, r2x, r2y, r2z, r2w);
-        instancesDirty = true;
+        markPoseDirty(poseId);
     }
 
     public int addKineticInstance(
@@ -336,8 +392,50 @@ public final class Layer2InstanceManager implements AutoCloseable {
             lightPacked,
             tintPacked
         );
-        instancesDirty = true;
+        markKineticDirty(id);
         return id;
+    }
+
+    public void updateKineticInstanceVec(
+        int kineticId,
+        int poseId,
+        float ax,
+        float ay,
+        float az,
+        int flags,
+        float velRadPerTick,
+        float phaseRad,
+        float lx,
+        float ly,
+        float lz,
+        int matId,
+        int tintPacked,
+        int lightPacked
+    ) {
+        ensureOpen();
+        if (kineticId < 0 || kineticId >= kineticCount) {
+            return;
+        }
+        long addr = kineticPtr + (long) kineticId * KineticInstanceLayout.SIZE_BYTES;
+        KineticInstanceLayout.write(
+            addr,
+            lx,
+            ly,
+            lz,
+            0,
+            ax,
+            ay,
+            az,
+            velRadPerTick,
+            phaseRad,
+            0,
+            velRadPerTick,
+            poseId,
+            matId,
+            lightPacked,
+            tintPacked | flags
+        );
+        markKineticDirty(kineticId);
     }
 
     public int addInstance(
@@ -359,8 +457,20 @@ public final class Layer2InstanceManager implements AutoCloseable {
         MemoryUtil.memPutInt(addr + 20L, kineticIdPlusOne);
         MemoryUtil.memPutInt(addr + 24L, model.firstMeshlet());
         MemoryUtil.memPutInt(addr + 28L, model.meshletCount());
-        instancesDirty = true;
+        markInstanceDirty(idx);
         return idx;
+    }
+
+    public void updateInstanceLight(int instIndex, int lightPacked) {
+        ensureOpen();
+        if (instIndex < 0 || instIndex >= instanceCount) {
+            return;
+        }
+        long addr = instancePtr + (long) instIndex * INSTANCE_STRIDE_BYTES + 16L;
+        if (MemoryUtil.memGetInt(addr) != lightPacked) {
+            MemoryUtil.memPutInt(addr, lightPacked);
+            markInstanceDirty(instIndex);
+        }
     }
 
     public void beginDynamicInstancesReset() {
@@ -368,7 +478,15 @@ public final class Layer2InstanceManager implements AutoCloseable {
         instanceCount = 0;
         poseCount = 0;
         kineticCount = 0;
-        instancesDirty = true;
+        posesDirty = false;
+        dirtyPoseMin = 0;
+        dirtyPoseMax = 0;
+        kineticsDirty = false;
+        dirtyKinMin = 0;
+        dirtyKinMax = 0;
+        instanceTableDirty = false;
+        dirtyInstMin = 0;
+        dirtyInstMax = 0;
     }
 
     public long syncToGpu(
@@ -382,40 +500,110 @@ public final class Layer2InstanceManager implements AutoCloseable {
         ExplicitFlushRingBuffer.Allocation allocScratch
     ) {
         ensureOpen();
-        if ((!geometryDirty && !instancesDirty) || instanceCount <= 0) {
-            geometryDirty = false;
-            instancesDirty = false;
+        if (instanceCount <= 0 && !geometryDirty) {
+            posesDirty = false;
+            kineticsDirty = false;
+            instanceTableDirty = false;
+            return 0L;
+        }
+        if (!geometryDirty && !posesDirty && !kineticsDirty && !instanceTableDirty) {
             return 0L;
         }
         long bytes = 0L;
         if (geometryDirty) {
-            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, vertexPtr, (long) vertexCount * VERTEX_STRIDE_BYTES, vertexGpu, allocScratch);
-            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, meshletPtr, (long) meshletCount * MESHLET_STRIDE_BYTES, meshletGpu, allocScratch);
+            bytes += uploadSliceIfNonEmpty(stagingRing, dmaTransfer, vertexPtr, 0, vertexCount, VERTEX_STRIDE_BYTES, vertexGpu, allocScratch);
+            bytes += uploadSliceIfNonEmpty(stagingRing, dmaTransfer, meshletPtr, 0, meshletCount, MESHLET_STRIDE_BYTES, meshletGpu, allocScratch);
             geometryDirty = false;
         }
-        if (instancesDirty) {
-            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, posePtr, (long) poseCount * PoseTransformLayout.SIZE_BYTES, poseGpu, allocScratch);
-            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, kineticPtr, (long) kineticCount * KineticInstanceLayout.SIZE_BYTES, kineticGpu, allocScratch);
-            bytes += uploadIfNonEmpty(stagingRing, dmaTransfer, instancePtr, (long) instanceCount * INSTANCE_STRIDE_BYTES, instanceGpu, allocScratch);
-            instancesDirty = false;
+        if (instanceCount > 0) {
+            if (posesDirty) {
+                int end = Math.min(poseCount, dirtyPoseMax);
+                bytes += uploadSliceIfNonEmpty(stagingRing, dmaTransfer, posePtr, dirtyPoseMin, end, PoseTransformLayout.SIZE_BYTES, poseGpu, allocScratch);
+                posesDirty = false;
+                dirtyPoseMin = 0;
+                dirtyPoseMax = 0;
+            }
+            if (kineticsDirty) {
+                int end = Math.min(kineticCount, dirtyKinMax);
+                bytes += uploadSliceIfNonEmpty(stagingRing, dmaTransfer, kineticPtr, dirtyKinMin, end, KineticInstanceLayout.SIZE_BYTES, kineticGpu, allocScratch);
+                kineticsDirty = false;
+                dirtyKinMin = 0;
+                dirtyKinMax = 0;
+            }
+            if (instanceTableDirty) {
+                int end = Math.min(instanceCount, dirtyInstMax);
+                bytes += uploadSliceIfNonEmpty(stagingRing, dmaTransfer, instancePtr, dirtyInstMin, end, INSTANCE_STRIDE_BYTES, instanceGpu, allocScratch);
+                instanceTableDirty = false;
+                dirtyInstMin = 0;
+                dirtyInstMax = 0;
+            }
         }
         return bytes;
     }
 
-    private static long uploadIfNonEmpty(
+    private void markPoseDirty(int id) {
+        if (!posesDirty) {
+            posesDirty = true;
+            dirtyPoseMin = id;
+            dirtyPoseMax = id + 1;
+        } else {
+            if (id < dirtyPoseMin) {
+                dirtyPoseMin = id;
+            }
+            if (id + 1 > dirtyPoseMax) {
+                dirtyPoseMax = id + 1;
+            }
+        }
+    }
+
+    private void markKineticDirty(int id) {
+        if (!kineticsDirty) {
+            kineticsDirty = true;
+            dirtyKinMin = id;
+            dirtyKinMax = id + 1;
+        } else {
+            if (id < dirtyKinMin) {
+                dirtyKinMin = id;
+            }
+            if (id + 1 > dirtyKinMax) {
+                dirtyKinMax = id + 1;
+            }
+        }
+    }
+
+    private void markInstanceDirty(int id) {
+        if (!instanceTableDirty) {
+            instanceTableDirty = true;
+            dirtyInstMin = id;
+            dirtyInstMax = id + 1;
+        } else {
+            if (id < dirtyInstMin) {
+                dirtyInstMin = id;
+            }
+            if (id + 1 > dirtyInstMax) {
+                dirtyInstMax = id + 1;
+            }
+        }
+    }
+
+    private static long uploadSliceIfNonEmpty(
         ExplicitFlushRingBuffer ring,
         StagingDmaTransfer dma,
         long srcPtr,
-        long bytes,
+        int minIdx,
+        int maxIdx,
+        int stride,
         GlBuffer gpuBuf,
         ExplicitFlushRingBuffer.Allocation allocScratch
     ) {
-        if (bytes <= 0L) {
+        if (maxIdx <= minIdx) {
             return 0L;
         }
+        long byteOffset = (long) minIdx * stride;
+        long bytes = (long) (maxIdx - minIdx) * stride;
         ring.allocate((int) bytes, 16, allocScratch);
-        MemoryUtil.memCopy(srcPtr, allocScratch.writePtr, bytes);
-        dma.queueCopy(allocScratch.bufferOffset, gpuBuf, 0L, bytes);
+        MemoryUtil.memCopy(srcPtr + byteOffset, allocScratch.writePtr, bytes);
+        dma.queueCopy(allocScratch.bufferOffset, gpuBuf, byteOffset, bytes);
         return bytes;
     }
 

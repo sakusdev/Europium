@@ -58,7 +58,6 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
     private final Map<Model, List<Layer2InstanceManager.BakedModelHandle>> modelCache = new HashMap<>();
     private final List<ManagedInstance<?>> instances = new ArrayList<>(512);
     private final Object instanceLock = new Object();
-    private final Object planLock = new Object();
 
     private BlockPos renderOrigin = BlockPos.ZERO;
     private Layer2InstanceManager lastMgr;
@@ -66,7 +65,8 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
     private final Quaternionf scratchQuatInv = new Quaternionf();
     private final Vector3f scratchAxis = new Vector3f();
     private volatile boolean deleted;
-    private volatile boolean planPending;
+    private volatile boolean topologyDirty = true;
+    private volatile boolean anyInstanceChanged;
 
     public IrisOptimizeFlywheelEngine(Supplier<Layer2InstanceManager> layer2Supplier) {
         this.layer2Supplier = layer2Supplier;
@@ -84,10 +84,6 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
     }
 
     private void onFramePlanReady(RenderContext ctx) {
-        synchronized (planLock) {
-            planPending = false;
-            planLock.notifyAll();
-        }
     }
 
     @Override
@@ -97,15 +93,13 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
 
     @Override
     public boolean updateRenderOrigin(Camera camera) {
-        synchronized (planLock) {
-            planPending = true;
-        }
         Vec3 pos = camera.getPosition();
         int bx = SectionPos.blockToSectionCoord(pos.x) * 16;
         int by = SectionPos.blockToSectionCoord(pos.y) * 16;
         int bz = SectionPos.blockToSectionCoord(pos.z) * 16;
         if (bx != renderOrigin.getX() || by != renderOrigin.getY() || bz != renderOrigin.getZ()) {
             renderOrigin = new BlockPos(bx, by, bz);
+            topologyDirty = true;
             return true;
         }
         return false;
@@ -132,14 +126,12 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
     public void delete() {
         deleted = true;
         IrisOptimizeWorldRenderer.getInstance().clearActiveFlywheelHook(this);
-        synchronized (planLock) {
-            planPending = false;
-            planLock.notifyAll();
-        }
         synchronized (instanceLock) {
             instances.clear();
         }
         modelCache.clear();
+        topologyDirty = true;
+        anyInstanceChanged = false;
     }
 
     @Override
@@ -147,40 +139,55 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
         if (deleted) {
             return;
         }
-        // Wait briefly if Flywheel's parallel framePlan is actively updating instances this frame
-        synchronized (planLock) {
-            if (planPending) {
-                long deadline = System.nanoTime() + 4_000_000L;
-                while (planPending && !deleted) {
-                    long rem = deadline - System.nanoTime();
-                    if (rem <= 0L) {
-                        break;
-                    }
-                    try {
-                        planLock.wait(rem / 1_000_000L, (int) (rem % 1_000_000L));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-            }
-        }
-
         Layer2InstanceManager mgr = layer2Supplier.get();
         if (mgr == null) {
             return;
         }
+        mgr.setOriginOffset(
+            (float) (renderOrigin.getX() - camX),
+            (float) (renderOrigin.getY() - camY),
+            (float) (renderOrigin.getZ() - camZ)
+        );
         if (mgr != lastMgr) {
             modelCache.clear();
             lastMgr = mgr;
+            topologyDirty = true;
         }
+        if (!topologyDirty && !anyInstanceChanged) {
+            return;
+        }
+
+        if (!topologyDirty && anyInstanceChanged) {
+            anyInstanceChanged = false;
+            synchronized (instanceLock) {
+                for (int i = 0, n = instances.size(); i < n; i++) {
+                    ManagedInstance<?> managed = instances.get(i);
+                    if (!managed.dirty) {
+                        continue;
+                    }
+                    if (managed.deleted || !managed.visible) {
+                        topologyDirty = true;
+                        break;
+                    }
+                    List<Layer2InstanceManager.BakedModelHandle> meshes = ensureUploadedModel(mgr, managed.model);
+                    if (meshes.isEmpty()) {
+                        managed.dirty = false;
+                        continue;
+                    }
+                    if (!syncManagedInstance(managed, mgr, meshes, false)) {
+                        break;
+                    }
+                }
+            }
+            if (!topologyDirty) {
+                return;
+            }
+        }
+
         mgr.beginDynamicInstancesReset();
-
-        float ox = (float) (renderOrigin.getX() - camX);
-        float oy = (float) (renderOrigin.getY() - camY);
-        float oz = (float) (renderOrigin.getZ() - camZ);
-
         synchronized (instanceLock) {
+            topologyDirty = false;
+            anyInstanceChanged = false;
             int i = 0;
             while (i < instances.size()) {
                 ManagedInstance<?> managed = instances.get(i);
@@ -198,136 +205,173 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
                 }
                 List<Layer2InstanceManager.BakedModelHandle> meshes = ensureUploadedModel(mgr, managed.model);
                 if (meshes.isEmpty()) {
+                    managed.dirty = false;
                     continue;
                 }
+                syncManagedInstance(managed, mgr, meshes, true);
+            }
+        }
+    }
 
-                int lightPacked = (managed.instance instanceof ColoredLitInstance cl) ? cl.light : 0x00F000F0;
-                int kineticPlusOne = 0;
+    private boolean syncManagedInstance(
+        ManagedInstance<?> managed,
+        Layer2InstanceManager mgr,
+        List<Layer2InstanceManager.BakedModelHandle> meshes,
+        boolean allocateNew
+    ) {
+        int lightPacked = (managed.instance instanceof ColoredLitInstance cl) ? cl.light : 0x00F000F0;
+        boolean hasKinetic = false;
+        float velRadPerTick = 0.0f;
+        float phaseRad = 0.0f;
 
-                if (managed.instance instanceof TransformedInstance ti) {
-                    scratchMat.identity();
-                    if (managed.embeddingOrigin != null) {
-                        scratchMat.translate(
-                            managed.embeddingOrigin.getX() - renderOrigin.getX(),
-                            managed.embeddingOrigin.getY() - renderOrigin.getY(),
-                            managed.embeddingOrigin.getZ() - renderOrigin.getZ()
-                        );
-                    } else if (managed.embeddingMatrix != null) {
-                        scratchMat.set(managed.embeddingMatrix);
-                    }
-                    scratchMat.mul(ti.pose);
-                } else if (managed.instance instanceof PosedInstance pi) {
-                    scratchMat.identity();
-                    if (managed.embeddingOrigin != null) {
-                        scratchMat.translate(
-                            managed.embeddingOrigin.getX() - renderOrigin.getX(),
-                            managed.embeddingOrigin.getY() - renderOrigin.getY(),
-                            managed.embeddingOrigin.getZ() - renderOrigin.getZ()
-                        );
-                    } else if (managed.embeddingMatrix != null) {
-                        scratchMat.set(managed.embeddingMatrix);
-                    }
-                    scratchMat.mul(pi.pose);
-                } else if (managed.instance instanceof OrientedInstance oi) {
-                    scratchMat.identity();
-                    if (managed.embeddingOrigin != null) {
-                        scratchMat.translate(
-                            managed.embeddingOrigin.getX() - renderOrigin.getX(),
-                            managed.embeddingOrigin.getY() - renderOrigin.getY(),
-                            managed.embeddingOrigin.getZ() - renderOrigin.getZ()
-                        );
-                    } else if (managed.embeddingMatrix != null) {
-                        scratchMat.set(managed.embeddingMatrix);
-                    }
-                    scratchMat.translate(oi.posX, oi.posY, oi.posZ);
-                    scratchMat.translate(oi.pivotX, oi.pivotY, oi.pivotZ);
-                    scratchMat.rotate(oi.rotation);
-                    scratchMat.translate(-oi.pivotX, -oi.pivotY, -oi.pivotZ);
-                } else {
-                    CustomAccessor acc = CUSTOM_ACCESSORS.get(managed.instance.getClass());
-                    if (acc == null || !acc.valid) {
-                        continue;
-                    }
-                    scratchMat.identity();
-                    if (managed.embeddingOrigin != null) {
-                        scratchMat.translate(
-                            managed.embeddingOrigin.getX() - renderOrigin.getX(),
-                            managed.embeddingOrigin.getY() - renderOrigin.getY(),
-                            managed.embeddingOrigin.getZ() - renderOrigin.getZ()
-                        );
-                    } else if (managed.embeddingMatrix != null) {
-                        scratchMat.set(managed.embeddingMatrix);
-                    }
-                    float px = acc.getX(managed.instance);
-                    float py = acc.getY(managed.instance);
-                    float pz = acc.getZ(managed.instance);
-                    Quaternionf rot = acc.getRotation(managed.instance);
-                    if (acc.isActor) {
-                        lightPacked = acc.getActorLight(managed.instance);
-                    }
+        if (managed.instance instanceof TransformedInstance ti) {
+            setEmbeddingBase(managed);
+            scratchMat.mul(ti.pose);
+        } else if (managed.instance instanceof PosedInstance pi) {
+            setEmbeddingBase(managed);
+            scratchMat.mul(pi.pose);
+        } else if (managed.instance instanceof OrientedInstance oi) {
+            setEmbeddingBase(managed);
+            scratchMat.translate(oi.posX, oi.posY, oi.posZ);
+            scratchMat.translate(oi.pivotX, oi.pivotY, oi.pivotZ);
+            scratchMat.rotate(oi.rotation);
+            scratchMat.translate(-oi.pivotX, -oi.pivotY, -oi.pivotZ);
+        } else {
+            CustomAccessor acc = CUSTOM_ACCESSORS.get(managed.instance.getClass());
+            if (acc == null || !acc.valid) {
+                managed.dirty = false;
+                return !allocateNew;
+            }
+            setEmbeddingBase(managed);
+            float px = acc.getX(managed.instance);
+            float py = acc.getY(managed.instance);
+            float pz = acc.getZ(managed.instance);
+            Quaternionf rot = acc.getRotation(managed.instance);
+            if (acc.isActor) {
+                lightPacked = acc.getActorLight(managed.instance);
+            }
 
-                    if (acc.hasKinetic) {
-                        // Match Create rotating.vert exact math:
-                        // rotateByQuaternion(rotateByQuaternion(v - .5, rot), kineticRot) + pos + .5
-                        scratchMat.translate(px + 0.5f, py + 0.5f, pz + 0.5f);
-                        if (rot != null) {
-                            scratchMat.rotate(rot);
-                        }
-                        scratchMat.translate(-0.5f, -0.5f, -0.5f);
-
-                        float ax = acc.getAxisX(managed.instance);
-                        float ay = acc.getAxisY(managed.instance);
-                        float az = acc.getAxisZ(managed.instance);
-                        float aLen = (float) Math.sqrt(ax * ax + ay * ay + az * az);
-                        if (aLen > 1e-4f) {
-                            scratchAxis.set(ax / aLen, ay / aLen, az / aLen);
-                            if (rot != null) {
-                                rot.conjugate(scratchQuatInv);
-                                scratchQuatInv.transform(scratchAxis);
-                            }
-                            float speedDegPerSec = acc.getSpeed(managed.instance);
-                            float offsetDeg = acc.getOffset(managed.instance);
-                            float velRadPerTick = (float) Math.toRadians(speedDegPerSec * 0.05f);
-                            float phaseRad = (float) Math.toRadians(offsetDeg);
-                            int posePreviewIdx = mgr.poseCount();
-                            int kinId = mgr.addKineticInstanceVec(
-                                posePreviewIdx,
-                                scratchAxis.x, scratchAxis.y, scratchAxis.z,
-                                0,
-                                velRadPerTick,
-                                phaseRad,
-                                0.5f, 0.5f, 0.5f,
-                                Layer2InstanceManager.RAW_ATLAS_MATERIAL_ID,
-                                0xFFFFFFFF,
-                                lightPacked
-                            );
-                            kineticPlusOne = kinId + 1;
-                        }
-                    } else {
-                        scratchMat.translate(px, py, pz);
-                        if (rot != null) {
-                            scratchMat.translate(0.5f, 0.5f, 0.5f);
-                            scratchMat.rotate(rot);
-                            scratchMat.translate(-0.5f, -0.5f, -0.5f);
-                        }
-                    }
+            if (acc.hasKinetic) {
+                // Match Create rotating.vert exact math:
+                // rotateByQuaternion(rotateByQuaternion(v - .5, rot), kineticRot) + pos + .5
+                scratchMat.translate(px + 0.5f, py + 0.5f, pz + 0.5f);
+                if (rot != null) {
+                    scratchMat.rotate(rot);
                 }
+                scratchMat.translate(-0.5f, -0.5f, -0.5f);
 
-                int poseId = mgr.allocatePoseTransform(
-                    scratchMat.m00(), scratchMat.m10(), scratchMat.m20(), scratchMat.m30() + ox,
-                    scratchMat.m01(), scratchMat.m11(), scratchMat.m21(), scratchMat.m31() + oy,
-                    scratchMat.m02(), scratchMat.m12(), scratchMat.m22(), scratchMat.m32() + oz
-                );
-                for (int m = 0; m < meshes.size(); m++) {
-                    mgr.addInstance(
-                        meshes.get(m),
-                        poseId,
-                        Layer2InstanceManager.RAW_ATLAS_MATERIAL_ID,
-                        lightPacked,
-                        kineticPlusOne
-                    );
+                float ax = acc.getAxisX(managed.instance);
+                float ay = acc.getAxisY(managed.instance);
+                float az = acc.getAxisZ(managed.instance);
+                float aLen = (float) Math.sqrt(ax * ax + ay * ay + az * az);
+                if (aLen > 1e-4f) {
+                    scratchAxis.set(ax / aLen, ay / aLen, az / aLen);
+                    if (rot != null) {
+                        rot.conjugate(scratchQuatInv);
+                        scratchQuatInv.transform(scratchAxis);
+                    }
+                    float speedDegPerSec = acc.getSpeed(managed.instance);
+                    float offsetDeg = acc.getOffset(managed.instance);
+                    velRadPerTick = (float) Math.toRadians(speedDegPerSec * 0.05f);
+                    phaseRad = (float) Math.toRadians(offsetDeg);
+                    hasKinetic = true;
+                }
+            } else {
+                scratchMat.translate(px, py, pz);
+                if (rot != null) {
+                    scratchMat.translate(0.5f, 0.5f, 0.5f);
+                    scratchMat.rotate(rot);
+                    scratchMat.translate(-0.5f, -0.5f, -0.5f);
                 }
             }
+        }
+
+        if (allocateNew) {
+            int poseId = mgr.allocatePoseTransform(
+                scratchMat.m00(), scratchMat.m10(), scratchMat.m20(), scratchMat.m30(),
+                scratchMat.m01(), scratchMat.m11(), scratchMat.m21(), scratchMat.m31(),
+                scratchMat.m02(), scratchMat.m12(), scratchMat.m22(), scratchMat.m32()
+            );
+            int kineticId = -1;
+            if (hasKinetic) {
+                kineticId = mgr.addKineticInstanceVec(
+                    poseId,
+                    scratchAxis.x, scratchAxis.y, scratchAxis.z,
+                    0,
+                    velRadPerTick,
+                    phaseRad,
+                    0.5f, 0.5f, 0.5f,
+                    Layer2InstanceManager.RAW_ATLAS_MATERIAL_ID,
+                    0xFFFFFFFF,
+                    lightPacked
+                );
+            }
+            int kineticPlusOne = kineticId >= 0 ? (kineticId + 1) : 0;
+            int firstInst = -1;
+            for (int m = 0; m < meshes.size(); m++) {
+                int idx = mgr.addInstance(
+                    meshes.get(m),
+                    poseId,
+                    Layer2InstanceManager.RAW_ATLAS_MATERIAL_ID,
+                    lightPacked,
+                    kineticPlusOne
+                );
+                if (m == 0) {
+                    firstInst = idx;
+                }
+            }
+            managed.poseId = poseId;
+            managed.kineticId = kineticId;
+            managed.firstInstId = firstInst;
+            managed.instCount = meshes.size();
+            managed.dirty = false;
+            return true;
+        }
+
+        if (managed.poseId < 0
+            || managed.firstInstId < 0
+            || managed.instCount != meshes.size()
+            || hasKinetic != (managed.kineticId >= 0)) {
+            topologyDirty = true;
+            return false;
+        }
+        mgr.updatePoseTransform(
+            managed.poseId,
+            scratchMat.m00(), scratchMat.m10(), scratchMat.m20(), scratchMat.m30(),
+            scratchMat.m01(), scratchMat.m11(), scratchMat.m21(), scratchMat.m31(),
+            scratchMat.m02(), scratchMat.m12(), scratchMat.m22(), scratchMat.m32()
+        );
+        if (hasKinetic) {
+            mgr.updateKineticInstanceVec(
+                managed.kineticId,
+                managed.poseId,
+                scratchAxis.x, scratchAxis.y, scratchAxis.z,
+                0,
+                velRadPerTick,
+                phaseRad,
+                0.5f, 0.5f, 0.5f,
+                Layer2InstanceManager.RAW_ATLAS_MATERIAL_ID,
+                0xFFFFFFFF,
+                lightPacked
+            );
+        }
+        for (int m = 0; m < managed.instCount; m++) {
+            mgr.updateInstanceLight(managed.firstInstId + m, lightPacked);
+        }
+        managed.dirty = false;
+        return true;
+    }
+
+    private void setEmbeddingBase(ManagedInstance<?> managed) {
+        scratchMat.identity();
+        if (managed.embeddingOrigin != null) {
+            scratchMat.translate(
+                managed.embeddingOrigin.getX() - renderOrigin.getX(),
+                managed.embeddingOrigin.getY() - renderOrigin.getY(),
+                managed.embeddingOrigin.getZ() - renderOrigin.getZ()
+            );
+        } else if (managed.embeddingMatrix != null) {
+            scratchMat.set(managed.embeddingMatrix);
         }
     }
 
@@ -555,11 +599,12 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
 
         @Override
         public I createInstance() {
-            ManagedInstance<I> managed = new ManagedInstance<>(model, embeddingOrigin, embedding);
+            ManagedInstance<I> managed = new ManagedInstance<>(IrisOptimizeFlywheelEngine.this, model, embeddingOrigin, embedding);
             I inst = type.create(managed);
             managed.instance = inst;
             synchronized (instanceLock) {
                 instances.add(managed);
+                topologyDirty = true;
             }
             return inst;
         }
@@ -570,19 +615,33 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
                 @SuppressWarnings("unchecked")
                 ManagedInstance<I> cast = (ManagedInstance<I>) old;
                 cast.deleted = false;
+                cast.dirty = true;
+                topologyDirty = true;
             }
         }
     }
 
     private static final class ManagedInstance<I extends Instance> implements InstanceHandle {
+        final IrisOptimizeFlywheelEngine owner;
         final Model model;
         final Vec3i embeddingOrigin;
         final Matrix4fc embeddingMatrix;
         I instance;
         boolean visible = true;
         boolean deleted;
+        volatile boolean dirty = true;
+        int poseId = -1;
+        int kineticId = -1;
+        int firstInstId = -1;
+        int instCount;
 
-        ManagedInstance(Model model, Vec3i embeddingOrigin, Matrix4fc embeddingMatrix) {
+        ManagedInstance(
+            IrisOptimizeFlywheelEngine owner,
+            Model model,
+            Vec3i embeddingOrigin,
+            Matrix4fc embeddingMatrix
+        ) {
+            this.owner = owner;
             this.model = model;
             this.embeddingOrigin = embeddingOrigin;
             this.embeddingMatrix = embeddingMatrix;
@@ -590,16 +649,22 @@ public final class IrisOptimizeFlywheelEngine implements Engine, IrisOptimizeWor
 
         @Override
         public void setChanged() {
+            this.dirty = true;
+            owner.anyInstanceChanged = true;
         }
 
         @Override
         public void setDeleted() {
             this.deleted = true;
+            owner.topologyDirty = true;
         }
 
         @Override
         public void setVisible(boolean visible) {
-            this.visible = visible;
+            if (this.visible != visible) {
+                this.visible = visible;
+                owner.topologyDirty = true;
+            }
         }
 
         @Override

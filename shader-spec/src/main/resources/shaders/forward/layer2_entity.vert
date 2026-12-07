@@ -33,6 +33,8 @@ layout(std430, binding = 4) readonly buffer MaterialTableBuffer {
     MaterialEntry b_Materials[];
 };
 
+layout(location = 1) uniform vec3 u_OriginOffset;
+
 layout(location = 0) out vec3 v_WorldNormal;
 layout(location = 1) out vec2 v_AtlasUv;
 layout(location = 2) flat out vec3 v_Tint;
@@ -65,7 +67,7 @@ void main() {
         dot(pose.currRow0, vec4(localPos, 1.0)),
         dot(pose.currRow1, vec4(localPos, 1.0)),
         dot(pose.currRow2, vec4(localPos, 1.0))
-    );
+    ) + u_OriginOffset;
     vec3 rawNrm = vec3(
         dot(pose.currRow0.xyz, localNrm),
         dot(pose.currRow1.xyz, localNrm),

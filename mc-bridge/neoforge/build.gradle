@@ -43,6 +43,11 @@ neoForge {
                     systemProperty(key, v.toString())
                 }
             }
+            String bw = System.getProperty('irisoptimize.benchWidth') ?: project.findProperty('irisoptimize.benchWidth')?.toString()
+            String bh = System.getProperty('irisoptimize.benchHeight') ?: project.findProperty('irisoptimize.benchHeight')?.toString()
+            if (bw && bh) {
+                programArguments.addAll('--width', bw, '--height', bh)
+            }
         }
     }
 }

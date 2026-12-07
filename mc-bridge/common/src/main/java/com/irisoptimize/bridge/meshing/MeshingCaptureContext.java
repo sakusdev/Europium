@@ -387,6 +387,15 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
 
         boolean emissive = state != null && state.getLightEmission() > 0;
         boolean leaf = state != null && state.getBlock() instanceof LeavesBlock;
+        if (cutout && !leaf) {
+            float nuMin = Math.min(Math.min(nu0, nu1), Math.min(nu2, nu3));
+            float nuMax = Math.max(Math.max(nu0, nu1), Math.max(nu2, nu3));
+            float nvMin = Math.min(Math.min(nv0, nv1), Math.min(nv2, nv3));
+            float nvMax = Math.max(Math.max(nv0, nv1), Math.max(nv2, nv3));
+            if (slot.isUvRectFullyOpaque(nuMin, nvMin, nuMax, nvMax)) {
+                cutout = false;
+            }
+        }
         if (translucent) {
             TranslucentCaptureHelper.captureTranslucent(
                 this, vertices, state, materialId, nu0, nv0, nu1, nv1, nu2, nv2, emissive
@@ -1258,7 +1267,18 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             String spriteName = (sprite.contents() != null && sprite.contents().name() != null)
                 ? sprite.contents().name().toString()
                 : null;
-            slot = new CachedSpriteSlot(spriteName, uMin, vMin, safeUSpan, safeVSpan);
+            SpriteOpacityHelper.OpacityInfo opacity = SpriteOpacityHelper.analyze(sprite);
+            slot = new CachedSpriteSlot(
+                spriteName,
+                uMin,
+                vMin,
+                safeUSpan,
+                safeVSpan,
+                opacity.fullyOpaque(),
+                opacity.width(),
+                opacity.height(),
+                opacity.transparentPrefixSum()
+            );
             spriteCache.put(sprite, slot);
         }
         return slot;
@@ -1323,6 +1343,10 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         final float vMin;
         final float safeUSpan;
         final float safeVSpan;
+        final boolean fullyOpaque;
+        final int texWidth;
+        final int texHeight;
+        final int[] transparentPrefixSum;
 
         private final int[] rawTints = new int[INLINE_SLOTS];
         private final int[] alphaCutoffBits = new int[INLINE_SLOTS];
@@ -1332,11 +1356,55 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
         private int count;
 
         CachedSpriteSlot(String spriteName, float uMin, float vMin, float safeUSpan, float safeVSpan) {
+            this(spriteName, uMin, vMin, safeUSpan, safeVSpan, false, 0, 0, null);
+        }
+
+        CachedSpriteSlot(
+            String spriteName,
+            float uMin,
+            float vMin,
+            float safeUSpan,
+            float safeVSpan,
+            boolean fullyOpaque,
+            int texWidth,
+            int texHeight,
+            int[] transparentPrefixSum
+        ) {
             this.spriteName = spriteName;
             this.uMin = uMin;
             this.vMin = vMin;
             this.safeUSpan = safeUSpan;
             this.safeVSpan = safeVSpan;
+            this.fullyOpaque = fullyOpaque;
+            this.texWidth = texWidth;
+            this.texHeight = texHeight;
+            this.transparentPrefixSum = transparentPrefixSum;
+        }
+
+        boolean isUvRectFullyOpaque(float nuMin, float nvMin, float nuMax, float nvMax) {
+            if (fullyOpaque) {
+                return true;
+            }
+            if (transparentPrefixSum == null || texWidth <= 0 || texHeight <= 0) {
+                return false;
+            }
+            float cu0 = Math.max(0.0f, Math.min(1.0f, nuMin));
+            float cu1 = Math.max(0.0f, Math.min(1.0f, nuMax));
+            float cv0 = Math.max(0.0f, Math.min(1.0f, nvMin));
+            float cv1 = Math.max(0.0f, Math.min(1.0f, nvMax));
+            int x0 = Math.max(0, (int) Math.floor(cu0 * texWidth) - 1);
+            int x1 = Math.min(texWidth, (int) Math.ceil(cu1 * texWidth) + 1);
+            int y0 = Math.max(0, (int) Math.floor(cv0 * texHeight) - 1);
+            int y1 = Math.min(texHeight, (int) Math.ceil(cv1 * texHeight) + 1);
+            if (x1 <= x0 || y1 <= y0) {
+                return false;
+            }
+            int stride = texWidth + 1;
+            int sum = transparentPrefixSum[y1 * stride + x1]
+                - transparentPrefixSum[y0 * stride + x1]
+                - transparentPrefixSum[y1 * stride + x0]
+                + transparentPrefixSum[y0 * stride + x0];
+            return sum == 0;
         }
 
         int lookup(int rawTintPacked, int alphaBits, int tintType, boolean biome2dActive) {

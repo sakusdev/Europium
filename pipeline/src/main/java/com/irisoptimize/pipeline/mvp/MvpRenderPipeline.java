@@ -167,6 +167,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String SUB_RES_CLEAR = "sub_res_clear";
     public static final String SUB_RES_6A = "sub_res_6a";
     public static final String SUB_RES_6B = "sub_res_6b";
+    public static final String SUB_P8_L2 = "sub_p8_l2";
 
     private static final int COUNTER_READBACK_SLOTS = 3;
     private static final int COUNTER_READBACK_UINTS = 32;
@@ -3520,51 +3521,64 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
         // 1. Layer 2 static entities / kinetics (GPU frustum + meshlet sphere + normal cone cull -> draw into HDR+Depth)
         if (layer2Enabled && layer2Manager.instanceCount() > 0) {
-            int instCount = layer2Manager.instanceCount();
-            clearUIntScratch.put(0, 0).position(0).limit(1);
-            GL45C.glClearNamedBufferSubData(
-                layer2VisibleCounterBuffer.id(), GL30C.GL_R32UI, 0L, 4L, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch
-            );
-            clearUIntScratch.limit(4);
-
-            tracker.useProgram(layer2CullProgram);
-            tracker.bindSsboBase(0, layer2InstanceBuffer.id());
-            tracker.bindSsboBase(1, layer2MeshletBuffer.id());
-            tracker.bindSsboBase(2, layer2PoseBuffer.id());
-            tracker.bindSsboBase(3, layer2IndirectBuffer.id());
-            tracker.bindSsboBase(4, layer2VisibleCounterBuffer.id());
-            GL41C.glProgramUniform1ui(layer2CullProgram, 0, instCount);
-            GL43C.glDispatchCompute(Math.max(1, (instCount + 63) >>> 6), 1, 1);
-            GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
-
-            // Pure GPU-driven MultiDrawArraysIndirectCount (zero CPU glGetNamedBufferSubData stall)
-            tracker.bindFramebuffer(hdrFbo);
-            GL11C.glViewport(0, 0, activeWidth, activeHeight);
-            GL11C.glColorMask(true, true, true, true);
-            tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
-            tracker.setDepthTest(true);
-            tracker.setDepthMask(true);
-            tracker.setDepthFunc(GL11C.GL_GEQUAL);
-            tracker.setCullFace(false);
-            tracker.setBlend(false);
-            tracker.bindVertexArray(emptyVao.id());
-            tracker.useProgram(layer2EntityProgram);
-            tracker.bindTextureUnit(0, activeBlockAtlasTexId);
-            tracker.bindSampler(0, 0);
-            tracker.bindSsboBase(0, layer2VertexBuffer.id());
-            tracker.bindSsboBase(1, layer2InstanceBuffer.id());
-            tracker.bindSsboBase(2, layer2PoseBuffer.id());
-            tracker.bindSsboBase(3, layer2KineticBuffer.id());
-            tracker.bindSsboBase(4, materialTableBuffer.id());
-            GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, layer2IndirectBuffer.id());
-            GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, layer2VisibleCounterBuffer.id());
+            int p8L2Handle = profiler.beginPass(SUB_P8_L2);
             try {
-                GL46C.glMultiDrawArraysIndirectCount(GL11C.GL_TRIANGLES, 0L, 0L, instCount, 16);
+                int instCount = layer2Manager.instanceCount();
+                clearUIntScratch.put(0, 0).position(0).limit(1);
+                GL45C.glClearNamedBufferSubData(
+                    layer2VisibleCounterBuffer.id(), GL30C.GL_R32UI, 0L, 4L, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, clearUIntScratch
+                );
+                clearUIntScratch.limit(4);
+
+                float offX = layer2Manager.originOffsetX();
+                float offY = layer2Manager.originOffsetY();
+                float offZ = layer2Manager.originOffsetZ();
+
+                tracker.useProgram(layer2CullProgram);
+                tracker.bindSsboBase(0, layer2InstanceBuffer.id());
+                tracker.bindSsboBase(1, layer2MeshletBuffer.id());
+                tracker.bindSsboBase(2, layer2PoseBuffer.id());
+                tracker.bindSsboBase(3, layer2IndirectBuffer.id());
+                tracker.bindSsboBase(4, layer2VisibleCounterBuffer.id());
+                GL41C.glProgramUniform1ui(layer2CullProgram, 0, instCount);
+                GL41C.glProgramUniform3f(layer2CullProgram, 1, offX, offY, offZ);
+                GL43C.glDispatchCompute(Math.max(1, (instCount + 63) >>> 6), 1, 1);
+                GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
+
+                // Pure GPU-driven MultiDrawArraysIndirectCount (zero CPU glGetNamedBufferSubData stall)
+                tracker.bindFramebuffer(hdrFbo);
+                GL11C.glViewport(0, 0, activeWidth, activeHeight);
+                GL11C.glColorMask(true, true, true, true);
+                tracker.setClipControl(GL45C.GL_LOWER_LEFT, GL45C.GL_ZERO_TO_ONE);
+                tracker.setDepthTest(true);
+                tracker.setDepthMask(true);
+                tracker.setDepthFunc(GL11C.GL_GEQUAL);
+                tracker.setCullFace(true);
+                GL11C.glCullFace(GL11C.GL_BACK);
+                GL11C.glFrontFace(GL11C.GL_CCW);
+                tracker.setBlend(false);
+                tracker.bindVertexArray(emptyVao.id());
+                tracker.useProgram(layer2EntityProgram);
+                GL41C.glProgramUniform3f(layer2EntityProgram, 1, offX, offY, offZ);
+                tracker.bindTextureUnit(0, activeBlockAtlasTexId);
+                tracker.bindSampler(0, 0);
+                tracker.bindSsboBase(0, layer2VertexBuffer.id());
+                tracker.bindSsboBase(1, layer2InstanceBuffer.id());
+                tracker.bindSsboBase(2, layer2PoseBuffer.id());
+                tracker.bindSsboBase(3, layer2KineticBuffer.id());
+                tracker.bindSsboBase(4, materialTableBuffer.id());
+                GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, layer2IndirectBuffer.id());
+                GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, layer2VisibleCounterBuffer.id());
+                try {
+                    GL46C.glMultiDrawArraysIndirectCount(GL11C.GL_TRIANGLES, 0L, 0L, instCount, 16);
+                } finally {
+                    GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
+                    GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+                }
+                GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_FRAMEBUFFER_BARRIER_BIT);
             } finally {
-                GL15C.glBindBuffer(GL46C.GL_PARAMETER_BUFFER, 0);
-                GL15C.glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, 0);
+                profiler.endPass(p8L2Handle);
             }
-            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL42C.GL_FRAMEBUFFER_BARRIER_BIT);
         }
 
         // 2. Layer 3 Dynamic per-frame geometry
@@ -5408,6 +5422,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public double lastPass4TimeMs() {
         return profiler.getLastPassTimeMs(PASS_4_TILE_CLASSIFY);
+    }
+
+    public double lastPass8Layer2Ms() {
+        return profiler.getLastPassTimeMs(SUB_P8_L2);
     }
 
     private static final class DirtySpanList {

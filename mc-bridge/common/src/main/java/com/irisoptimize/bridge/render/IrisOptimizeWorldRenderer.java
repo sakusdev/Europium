@@ -1683,7 +1683,7 @@ public final class IrisOptimizeWorldRenderer {
             var prof = active.profiler();
             LOGGER.info(
                 String.format(
-                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] visCl=[tot=%d cull1=%d cull2=%d disCand=%d ovf=%d back=%d] compPrims=[p2a=%d p2bOp=%d cut1=%d cut2=%d] draws=[3a1=%d 3a2=%d 3b1=%d 3b2=%d] endHiZSkip=%s leafSolid=%d/%d (%.1f%%) clusters=%d lightPages=%d/%d lightEvict=%d lightUpd=%d l2Inst=%d l3Verts=%d gpuMs=[upDef=%.3f cull1=%.3f sort1=%.3f compact1=%.3f p3a_1=%.3f hiz2=%.3f cull2=%.3f sort2=%.3f compact2=%.3f p3a_2=%.3f p3b_1=%.3f p3b_2=%.3f hiz1_end=%.3f p4=%.3f res(clr=%.3f,6a=%.3f,6b=%.3f) comp=%.3f]",
+                    "Profile: fps=%.1f cpu=%.2fms dma=%.1fKB/f visSec=%d/%d quads=[axOp=%d subOp=%d axCut=%d subCut=%d] greedy=[%d/%d (%.1f%%)] visCl=[tot=%d cull1=%d cull2=%d disCand=%d ovf=%d back=%d] compPrims=[p2a=%d p2bOp=%d cut1=%d cut2=%d] draws=[3a1=%d 3a2=%d 3b1=%d 3b2=%d] endHiZSkip=%s leafSolid=%d/%d (%.1f%%) clusters=%d lightPages=%d/%d lightEvict=%d lightUpd=%d l2Inst=%d l3Verts=%d gpuMs=[upDef=%.3f cull1=%.3f sort1=%.3f compact1=%.3f p3a_1=%.3f hiz2=%.3f cull2=%.3f sort2=%.3f compact2=%.3f p3a_2=%.3f p3b_1=%.3f p3b_2=%.3f hiz1_end=%.3f p4=%.3f res(clr=%.3f,6a=%.3f,6b=%.3f) p8_l2=%.3f comp=%.3f]",
                     fps,
                     avgCpuMs,
                     avgDmaKb,
@@ -1738,6 +1738,7 @@ public final class IrisOptimizeWorldRenderer {
                     Math.max(0.0, prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_CLEAR)),
                     prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6A),
                     prof.getLastPassTimeMs(MvpRenderPipeline.SUB_RES_6B),
+                    active.lastPass8Layer2Ms(),
                     prof.getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE)
                 )
             );
