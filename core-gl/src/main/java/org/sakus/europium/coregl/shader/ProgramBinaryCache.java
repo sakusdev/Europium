@@ -232,7 +232,7 @@ public final class ProgramBinaryCache {
             Files.createDirectories(cacheDirectory);
             Path targetFile = cacheFileForKey(cacheKey);
             Path tempFile = cacheDirectory.resolve(
-                cacheKey + "." + ProcessHandle.current().pid() + "." + Thread.currentThread().threadId() + ".tmp"
+                cacheKey + "." + ProcessHandle.current().pid() + "." + Thread.currentThread().getId() + ".tmp"
             );
             try {
                 Files.write(tempFile, outBytes);

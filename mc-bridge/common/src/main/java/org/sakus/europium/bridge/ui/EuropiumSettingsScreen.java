@@ -58,8 +58,8 @@ public final class EuropiumSettingsScreen extends Screen {
         int listBottom = this.height - 44;
         int listHeight = Math.max(80, listBottom - listTop);
 
-        this.packList = new ShaderPackList(this.minecraft, listWidth, listHeight, listTop, 28);
-        this.packList.setX(leftMargin);
+        this.packList = new ShaderPackList(this.minecraft, listWidth, this.height, listTop, listBottom, 28);
+        this.packList.setLeftPos(leftMargin);
         this.addRenderableWidget(this.packList);
         populatePackList(activeId);
 
@@ -77,7 +77,7 @@ public final class EuropiumSettingsScreen extends Screen {
         int halfW = (rightColWidth - 4) / 2;
         addRenderableWidget(Button.builder(
             Component.translatable("screen.europium.open_folder"),
-            btn -> Util.getPlatform().openPath(renderer.getShaderPacksDirectory())
+            btn -> Util.getPlatform().openFile(renderer.getShaderPacksDirectory().toFile())
         ).bounds(rx, ry, halfW, btnH).build());
 
         addRenderableWidget(Button.builder(
@@ -372,8 +372,13 @@ public final class EuropiumSettingsScreen extends Screen {
     }
 
     private final class ShaderPackList extends ObjectSelectionList<ShaderPackEntry> {
-        ShaderPackList(Minecraft mc, int width, int height, int y, int itemHeight) {
-            super(mc, width, height, y, itemHeight);
+        ShaderPackList(Minecraft mc, int width, int screenHeight, int y0, int y1, int itemHeight) {
+            super(mc, width, screenHeight, y0, y1, itemHeight);
+        }
+
+        @Override
+        protected int getScrollbarPosition() {
+            return this.x1 - 6;
         }
 
         void clearAll() {

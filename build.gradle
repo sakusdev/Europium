@@ -215,6 +215,8 @@ tasks.register('checkModuleBoundaries') {
             'me.jellysquid',
             'net.fabricmc',
             'net.neoforged',
+            'net.minecraftforge',
+            'org.embeddedt',
             'dev.engine_room.flywheel',
             'dev.engine-room.flywheel',
             'org.spongepowered.asm',

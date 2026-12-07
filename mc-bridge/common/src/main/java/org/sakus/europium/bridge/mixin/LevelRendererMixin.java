@@ -17,13 +17,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(LevelRenderer.class)
 public abstract class LevelRendererMixin {
     @Inject(
-        method = "renderClouds(Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FDDD)V",
+        method = "renderClouds(Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;FDDD)V",
         at = @At("HEAD"),
         cancellable = true
     )
     private void europium$suppressVanillaCloudsWhenCustomSkyActive(
         PoseStack poseStack,
-        Matrix4f frustumMatrix,
         Matrix4f projectionMatrix,
         float partialTick,
         double camX,

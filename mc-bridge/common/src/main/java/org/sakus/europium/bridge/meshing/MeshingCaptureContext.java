@@ -11,12 +11,12 @@ import org.sakus.europium.coregl.layout.TranslucentQuadLayout;
 import org.sakus.europium.coregl.layout.VoxelSectionMaskLayout;
 import org.sakus.europium.pipeline.VBufferWord;
 import org.sakus.europium.pipeline.mvp.MvpRenderPipeline;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.Material;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.material.parameters.AlphaCutoffParameter;
-import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.material.Material;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.material.parameters.AlphaCutoffParameter;
+import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
@@ -289,7 +289,7 @@ public final class MeshingCaptureContext implements AutoCloseable, SectionQuadCl
             return PackedAxisQuadLayout.TINT_NONE;
         }
         if (state.is(Blocks.GRASS_BLOCK)
-            || state.is(Blocks.SHORT_GRASS)
+            || state.is(Blocks.GRASS)
             || state.is(Blocks.TALL_GRASS)
             || state.is(Blocks.FERN)
             || state.is(Blocks.LARGE_FERN)

@@ -2,10 +2,9 @@
   "required": true,
   "minVersion": "0.8",
   "package": "org.sakus.europium.bridge.mixin",
-  "compatibilityLevel": "JAVA_21",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "europium.refmap.json",
   "client": [
-    "AbstractBlockRenderContextAccessor",
-    "AbstractBlockRenderContextMixin",
     "BlockRendererMixin",
     "ChunkBuildBuffersMixin",
     "ChunkBuildContextMixin",

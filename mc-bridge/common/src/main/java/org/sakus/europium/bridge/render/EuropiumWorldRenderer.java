@@ -21,13 +21,12 @@ import org.sakus.europium.pipeline.shaderpack.ShaderPackManifest;
 import org.sakus.europium.pipeline.texture.BiomeColorMapManager;
 import org.sakus.europium.pipeline.translucent.TranslucentPassManager;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
-import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.BuilderTaskOutput;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
-import net.caffeinemc.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
-import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
+import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
+import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
+import me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionMeshParts;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
@@ -366,7 +365,7 @@ public final class EuropiumWorldRenderer {
      * {@code processChunkBuildResults} into a deduplicated deferred queue, then drains within
      * the shared {@code 2.5 ms} frame ingestion budget.
      */
-    public void uploadSectionPayloads(List<BuilderTaskOutput> filteredResults) {
+    public void uploadSectionPayloads(List<ChunkBuildOutput> filteredResults) {
         if (!RendererFallbackHooks.shouldInterceptMeshing()
             || filteredResults == null
             || filteredResults.isEmpty()) {
@@ -380,8 +379,8 @@ public final class EuropiumWorldRenderer {
             }
 
             for (int i = 0, n = filteredResults.size(); i < n; i++) {
-                BuilderTaskOutput out = filteredResults.get(i);
-                if (!(out instanceof ChunkBuildOutput buildOutput)) {
+                ChunkBuildOutput buildOutput = filteredResults.get(i);
+                if (buildOutput == null) {
                     continue;
                 }
                 EuropiumSectionPayloadHolder holder = (EuropiumSectionPayloadHolder) (Object) buildOutput;
@@ -419,13 +418,13 @@ public final class EuropiumWorldRenderer {
      * {@code TRANSLUCENT}, {@code translucentData}, {@code info} (occlusion graph), and
      * {@code FALLBACK_SODIUM} completely untouched.
      */
-    public static void suppressSodiumOpaqueAndCutoutMeshes(List<BuilderTaskOutput> filteredResults) {
+    public static void suppressSodiumOpaqueAndCutoutMeshes(List<ChunkBuildOutput> filteredResults) {
         if (filteredResults == null || filteredResults.isEmpty()) {
             return;
         }
         for (int i = 0, n = filteredResults.size(); i < n; i++) {
-            BuilderTaskOutput out = filteredResults.get(i);
-            if (!(out instanceof ChunkBuildOutput buildOutput)) {
+            ChunkBuildOutput buildOutput = filteredResults.get(i);
+            if (buildOutput == null) {
                 continue;
             }
             Map<TerrainRenderPass, BuiltSectionMeshParts> meshes = buildOutput.meshes;
@@ -849,7 +848,7 @@ public final class EuropiumWorldRenderer {
         extractColumnMajor(matrices.projection(), projScratch);
 
         ClientLevel level = mc.level;
-        float partialTick = mc.getTimer().getGameTimeDeltaPartialTick(true);
+        float partialTick = mc.getFrameTime();
         int currTick = level != null ? (int) level.getGameTime() : 0;
         float sunAngle = level != null ? level.getSunAngle(partialTick) : 0.35f;
         float rawSx = (float) -Math.sin(sunAngle);

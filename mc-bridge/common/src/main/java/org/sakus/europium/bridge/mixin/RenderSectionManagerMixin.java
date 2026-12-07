@@ -4,8 +4,8 @@ import org.sakus.europium.bridge.render.EuropiumWorldRenderer;
 import org.sakus.europium.bridge.render.RendererFallbackHooks;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.BuilderTaskOutput;
+import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -29,17 +29,17 @@ public abstract class RenderSectionManagerMixin {
     }
 
     @WrapOperation(
-        method = "processChunkBuildResults(Ljava/util/ArrayList;)Z",
+        method = "processChunkBuildResults(Ljava/util/ArrayList;)V",
         at = @At(
             value = "INVOKE",
-            target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/RenderSectionManager;filterChunkBuildResults(Ljava/util/ArrayList;)Ljava/util/List;"
+            target = "Lme/jellysquid/mods/sodium/client/render/chunk/RenderSectionManager;filterChunkBuildResults(Ljava/util/ArrayList;)Ljava/util/List;"
         )
     )
-    private List<BuilderTaskOutput> europium$uploadFilteredSectionPayloads(
-        ArrayList<BuilderTaskOutput> results,
-        Operation<List<BuilderTaskOutput>> original
+    private List<ChunkBuildOutput> europium$uploadFilteredSectionPayloads(
+        ArrayList<ChunkBuildOutput> results,
+        Operation<List<ChunkBuildOutput>> original
     ) {
-        List<BuilderTaskOutput> filtered = original.call(results);
+        List<ChunkBuildOutput> filtered = original.call(results);
         if (RendererFallbackHooks.shouldInterceptMeshing()) {
             EuropiumWorldRenderer.getInstance().uploadSectionPayloads(filtered);
             if (RendererFallbackHooks.shouldSuppressSodiumOpaqueUpload()) {

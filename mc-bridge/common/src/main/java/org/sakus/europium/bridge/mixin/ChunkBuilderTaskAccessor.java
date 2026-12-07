@@ -1,11 +1,11 @@
 package org.sakus.europium.bridge.mixin;
 
-import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderTask;
+import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.tasks.ChunkBuilderMeshingTask;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-@Mixin(value = ChunkBuilderTask.class, remap = false)
+@Mixin(value = ChunkBuilderMeshingTask.class, remap = false)
 public interface ChunkBuilderTaskAccessor {
     @Accessor("render")
     RenderSection europium$getRenderSection();

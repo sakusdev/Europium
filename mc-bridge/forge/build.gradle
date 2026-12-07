@@ -1,0 +1,163 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev.legacyforge' version "${moddev_version}"
+}
+
+def modId = property('mod_id')
+def minecraftVersion = property('minecraft_version')
+def forgeVersion = property('forge_version')
+def embeddiumVersion = property('embeddium_version')
+def flywheelVersion = property('flywheel_version')
+def mixinVersion = property('mixin_version')
+def mixinExtrasVersion = property('mixinextras_version')
+def lwjglVersion = property('lwjgl_version')
+def junitVersion = property('junit_version')
+
+base {
+    archivesName = "${modId}-forge-${minecraftVersion}"
+}
+
+sourceSets {
+    main {
+        java {
+            srcDir project(':mc-bridge:forge').file('../common/src/main/java')
+        }
+        resources {
+            srcDir project(':mc-bridge:forge').file('../common/src/main/resources')
+        }
+    }
+    test {
+        java {
+            srcDir project(':mc-bridge:forge').file('../common/src/test/java')
+        }
+    }
+}
+
+legacyForge {
+    version = forgeVersion
+
+    mods {
+        "${modId}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+
+    runs {
+        client {
+            client()
+            gameDirectory = file('run')
+            jvmArgument('-Dfile.encoding=UTF-8')
+            project.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('europium.') && v != null) {
+                    systemProperty(key, v.toString())
+                }
+            }
+            System.properties.each { k, v ->
+                String key = k.toString()
+                if (key.startsWith('europium.') && v != null) {
+                    systemProperty(key, v.toString())
+                }
+            }
+            String bw = System.getProperty('europium.benchWidth') ?: project.findProperty('europium.benchWidth')?.toString()
+            String bh = System.getProperty('europium.benchHeight') ?: project.findProperty('europium.benchHeight')?.toString()
+            if (bw && bh) {
+                programArguments.addAll('--width', bw, '--height', bh)
+            }
+        }
+    }
+}
+
+mixin {
+    add sourceSets.main, "${modId}.refmap.json"
+    config "${modId}.mixins.json"
+}
+
+tasks.withType(JavaExec).configureEach {
+    doFirst {
+        Map<String, String> forwarded = new LinkedHashMap<>()
+        project.properties.each { k, v ->
+            String key = k.toString()
+            if (key.startsWith('europium.') && v != null) {
+                forwarded.put(key, v.toString())
+            }
+        }
+        System.properties.each { k, v ->
+            String key = k.toString()
+            if (key.startsWith('europium.') && v != null) {
+                forwarded.put(key, v.toString())
+            }
+        }
+        forwarded.each { k, v ->
+            systemProperty(k, v)
+        }
+    }
+}
+
+dependencies {
+    implementation project(':core-gl')
+    implementation project(':pipeline')
+    implementation project(':shader-spec')
+
+    additionalRuntimeClasspath project(':core-gl')
+    additionalRuntimeClasspath project(':pipeline')
+    additionalRuntimeClasspath project(':shader-spec')
+
+    annotationProcessor "org.spongepowered:mixin:${mixinVersion}:processor"
+    compileOnly(annotationProcessor("io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}"))
+    implementation(jarJar("io.github.llamalad7:mixinextras-forge:${mixinExtrasVersion}"))
+
+    modImplementation "maven.modrinth:embeddium:${embeddiumVersion}"
+    modCompileOnly "dev.engine-room.flywheel:flywheel-forge-api-${minecraftVersion}:${flywheelVersion}"
+    modRuntimeOnly "dev.engine-room.flywheel:flywheel-forge-${minecraftVersion}:${flywheelVersion}"
+
+    testImplementation 'org.joml:joml:1.10.5'
+    testImplementation 'org.slf4j:slf4j-api:2.0.7'
+    testRuntimeOnly 'org.slf4j:slf4j-simple:2.0.7'
+    testRuntimeOnly 'com.google.code.gson:gson:2.10'
+    testRuntimeOnly 'it.unimi.dsi:fastutil:8.5.9'
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+    ['natives-windows', 'natives-linux', 'natives-macos', 'natives-macos-arm64'].each { String classifier ->
+        testRuntimeOnly "org.lwjgl:lwjgl:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-opengl:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-glfw:${lwjglVersion}:${classifier}"
+        testRuntimeOnly "org.lwjgl:lwjgl-jemalloc:${lwjglVersion}:${classifier}"
+    }
+}
+
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(project(':core-gl').sourceSets.main.output) {
+        exclude 'META-INF/**'
+    }
+    from(project(':pipeline').sourceSets.main.output) {
+        exclude 'META-INF/**'
+    }
+    from(project(':shader-spec').sourceSets.main.output) {
+        exclude 'META-INF/**'
+    }
+    manifest.attributes([
+        'MixinConfigs': "${modId}.mixins.json"
+    ])
+}
+
+processResources {
+    filteringCharset = 'UTF-8'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    inputs.property 'version', project.version
+    inputs.property 'mod_id', modId
+    inputs.property 'minecraft_version', minecraftVersion
+    inputs.property 'forge_version', forgeVersion
+
+    filesMatching('META-INF/mods.toml') {
+        expand(
+            version: project.version,
+            mod_id: modId,
+            minecraft_version: minecraftVersion,
+            forge_version: forgeVersion
+        )
+    }
+}

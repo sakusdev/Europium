@@ -1,7 +1,7 @@
 package org.sakus.europium.bridge.mixin;
 
 import org.sakus.europium.bridge.meshing.EuropiumBuildContextHolder;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -14,7 +14,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * {@code ChunkBuilder$WorkerRunnable.run()} exits.
  */
 @Mixin(
-    targets = "net.caffeinemc.mods.sodium.client.render.chunk.compile.executor.ChunkBuilder$WorkerRunnable",
+    targets = "me.jellysquid.mods.sodium.client.render.chunk.compile.executor.ChunkBuilder$WorkerRunnable",
     remap = false
 )
 public abstract class ChunkBuilderWorkerMixin {

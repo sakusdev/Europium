@@ -2,10 +2,11 @@ package org.sakus.europium.bridge.mixin;
 
 import org.sakus.europium.bridge.render.EuropiumWorldRenderer;
 import org.sakus.europium.bridge.render.RendererFallbackHooks;
-import net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer;
-import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
-import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
-import net.caffeinemc.mods.sodium.client.render.viewport.Viewport;
+import com.mojang.blaze3d.vertex.PoseStack;
+import me.jellysquid.mods.sodium.client.render.SodiumWorldRenderer;
+import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
+import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
+import me.jellysquid.mods.sodium.client.render.viewport.Viewport;
 import net.minecraft.client.Camera;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.RenderType;
@@ -25,14 +26,16 @@ public abstract class SodiumWorldRendererMixin {
     private RenderSectionManager renderSectionManager;
 
     @Inject(
-        method = "setupTerrain(Lnet/minecraft/client/Camera;Lnet/caffeinemc/mods/sodium/client/render/viewport/Viewport;ZZ)V",
-        at = @At("HEAD")
+        method = "setupTerrain(Lnet/minecraft/client/Camera;Lme/jellysquid/mods/sodium/client/render/viewport/Viewport;IZZ)V",
+        at = @At("HEAD"),
+        remap = false
     )
     private void europium$beginTerrainFrame(
         Camera camera,
         Viewport viewport,
-        boolean hasForcedFrustum,
+        int frame,
         boolean spectator,
+        boolean updateChunksImmediately,
         CallbackInfo ci
     ) {
         if (RendererFallbackHooks.shouldExecuteMvpRender()) {
@@ -41,12 +44,13 @@ public abstract class SodiumWorldRendererMixin {
     }
 
     @Inject(
-        method = "drawChunkLayer(Lnet/minecraft/client/renderer/RenderType;Lnet/caffeinemc/mods/sodium/client/render/chunk/ChunkRenderMatrices;DDD)V",
-        at = @At("HEAD")
+        method = "drawChunkLayer(Lnet/minecraft/client/renderer/RenderType;Lcom/mojang/blaze3d/vertex/PoseStack;DDD)V",
+        at = @At("HEAD"),
+        remap = false
     )
     private void europium$renderMvpTerrainLayer(
         RenderType renderLayer,
-        ChunkRenderMatrices matrices,
+        PoseStack poseStack,
         double x,
         double y,
         double z,
@@ -58,7 +62,7 @@ public abstract class SodiumWorldRendererMixin {
         if (renderLayer == RenderType.solid()) {
             EuropiumWorldRenderer.getInstance().renderTerrainFrameFromSodium(
                 this.renderSectionManager,
-                matrices,
+                ChunkRenderMatrices.from(poseStack),
                 x,
                 y,
                 z
@@ -66,7 +70,7 @@ public abstract class SodiumWorldRendererMixin {
         }
     }
 
-    @Inject(method = "loadLevel(Lnet/minecraft/client/multiplayer/ClientLevel;)V", at = @At("RETURN"))
+    @Inject(method = "loadWorld(Lnet/minecraft/client/multiplayer/ClientLevel;)V", at = @At("RETURN"), remap = false)
     private void europium$onLoadLevel(ClientLevel level, CallbackInfo ci) {
         if (!RendererFallbackHooks.shouldExecuteMvpRender()) {
             return;
@@ -74,7 +78,7 @@ public abstract class SodiumWorldRendererMixin {
         EuropiumWorldRenderer.getInstance().onLevelLoad();
     }
 
-    @Inject(method = "unloadLevel()V", at = @At("HEAD"), remap = false)
+    @Inject(method = "unloadWorld()V", at = @At("HEAD"), remap = false)
     private void europium$onUnloadLevel(CallbackInfo ci) {
         if (!RendererFallbackHooks.shouldExecuteMvpRender()) {
             return;

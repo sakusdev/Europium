@@ -21,7 +21,6 @@ import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.client.resources.metadata.animation.AnimationMetadataSection;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.resources.ResourceLocation;
@@ -54,14 +53,14 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /**
- * Isolated render-thread helper touching Minecraft {@link SpriteContents}, {@link AnimationMetadataSection},
+ * Isolated render-thread helper touching Minecraft {@link SpriteContents}
  * and {@link BiomeColors} classes so {@link EuropiumWorldRenderer} can load in pure JUnit tests
  * without Minecraft classes on {@code testRuntimeClasspath}.
  */
@@ -235,6 +234,101 @@ final class MinecraftTextureAndBiomeBridge {
     private record UploadOutcome(AllocatedSprite alloc, long scratchPtr, int scratchBytes) {
     }
 
+    private static final class SpriteAnimReflect {
+        private static final Field ANIMATED_TEXTURE = resolveField(SpriteContents.class, "animatedTexture", "f_244575_");
+        private static volatile Field FRAMES;
+        private static volatile Field INTERPOLATE_FRAMES;
+        private static volatile Field FRAME_INDEX;
+        private static volatile Field FRAME_TIME;
+
+        private static Field resolveField(Class<?> cls, String mojmapName, String srgName) {
+            for (String candidate : new String[] { mojmapName, srgName }) {
+                try {
+                    Field f = cls.getDeclaredField(candidate);
+                    f.setAccessible(true);
+                    return f;
+                } catch (NoSuchFieldException ignored) {
+                }
+            }
+            return null;
+        }
+
+        static Object getAnimatedTexture(SpriteContents contents) {
+            if (ANIMATED_TEXTURE == null) {
+                return null;
+            }
+            try {
+                return ANIMATED_TEXTURE.get(contents);
+            } catch (IllegalAccessException e) {
+                return null;
+            }
+        }
+
+        static List<?> getFrames(Object animatedObj) {
+            Field f = FRAMES;
+            if (f == null) {
+                f = resolveField(animatedObj.getClass(), "frames", "f_243714_");
+                FRAMES = f;
+            }
+            if (f == null) {
+                return null;
+            }
+            try {
+                return (List<?>) f.get(animatedObj);
+            } catch (IllegalAccessException e) {
+                return null;
+            }
+        }
+
+        static boolean isInterpolated(Object animatedObj) {
+            Field f = INTERPOLATE_FRAMES;
+            if (f == null) {
+                f = resolveField(animatedObj.getClass(), "interpolateFrames", "f_244317_");
+                INTERPOLATE_FRAMES = f;
+            }
+            if (f == null) {
+                return false;
+            }
+            try {
+                return f.getBoolean(animatedObj);
+            } catch (IllegalAccessException e) {
+                return false;
+            }
+        }
+
+        static int getFrameIndex(Object frameObj) {
+            Field f = FRAME_INDEX;
+            if (f == null) {
+                f = resolveField(frameObj.getClass(), "index", "f_243751_");
+                FRAME_INDEX = f;
+            }
+            if (f == null) {
+                return 0;
+            }
+            try {
+                return f.getInt(frameObj);
+            } catch (IllegalAccessException e) {
+                return 0;
+            }
+        }
+
+        static int getFrameTime(Object frameObj) {
+            Field f = FRAME_TIME;
+            if (f == null) {
+                f = resolveField(frameObj.getClass(), "time", "f_244553_");
+                FRAME_TIME = f;
+            }
+            if (f == null) {
+                return 1;
+            }
+            try {
+                return f.getInt(frameObj);
+            } catch (IllegalAccessException e) {
+                return 1;
+            }
+        }
+    }
+
     private static UploadOutcome uploadSpriteToBuckets(
         TextureAtlas blockAtlas,
         TextureArrayBucketManager buckets,
@@ -267,43 +361,50 @@ final class MinecraftTextureAndBiomeBridge {
         float frameTime = 1.0f;
         boolean interpolated = false;
 
-        Optional<AnimationMetadataSection> metaOpt = contents.metadata().getSection(AnimationMetadataSection.SERIALIZER);
-        if (metaOpt.isPresent()) {
-            AnimationMetadataSection meta = metaOpt.get();
-            interpolated = meta.isInterpolatedFrames();
-            int defaultTime = Math.max(1, meta.getDefaultFrameTime());
-            List<Integer> rawIndices = new ArrayList<>();
-            List<Integer> rawTimes = new ArrayList<>();
-            meta.forEachFrame((idx, time) -> {
-                rawIndices.add(Math.max(0, Math.min(stripFrames - 1, idx)));
-                rawTimes.add(time > 0 ? time : defaultTime);
-            });
-            if (rawIndices.isEmpty()) {
-                for (int f = 0; f < stripFrames; f++) {
-                    frameIndices.add(f);
-                }
-                frameTime = defaultTime;
-            } else {
-                boolean uniform = true;
-                int firstTime = rawTimes.get(0);
-                for (int i = 1; i < rawTimes.size(); i++) {
-                    if (rawTimes.get(i) != firstTime) {
-                        uniform = false;
-                        break;
+        Object animatedObj = SpriteAnimReflect.getAnimatedTexture(contents);
+        if (animatedObj != null) {
+            interpolated = SpriteAnimReflect.isInterpolated(animatedObj);
+            List<?> rawFrames = SpriteAnimReflect.getFrames(animatedObj);
+            if (rawFrames != null && !rawFrames.isEmpty()) {
+                List<Integer> rawIndices = new ArrayList<>(rawFrames.size());
+                List<Integer> rawTimes = new ArrayList<>(rawFrames.size());
+                for (Object frameObj : rawFrames) {
+                    if (frameObj != null) {
+                        rawIndices.add(Math.max(0, Math.min(stripFrames - 1, SpriteAnimReflect.getFrameIndex(frameObj))));
+                        rawTimes.add(Math.max(1, SpriteAnimReflect.getFrameTime(frameObj)));
                     }
                 }
-                if (uniform) {
-                    frameIndices.addAll(rawIndices);
-                    frameTime = firstTime;
-                } else {
-                    for (int i = 0; i < rawIndices.size() && frameIndices.size() < MAX_EXPANDED_ANIM_FRAMES; i++) {
-                        int idx = rawIndices.get(i);
-                        int repeat = rawTimes.get(i);
-                        for (int r = 0; r < repeat && frameIndices.size() < MAX_EXPANDED_ANIM_FRAMES; r++) {
-                            frameIndices.add(idx);
-                        }
+                if (rawIndices.isEmpty()) {
+                    for (int f = 0; f < stripFrames; f++) {
+                        frameIndices.add(f);
                     }
                     frameTime = 1.0f;
+                } else {
+                    boolean uniform = true;
+                    int firstTime = rawTimes.get(0);
+                    for (int i = 1; i < rawTimes.size(); i++) {
+                        if (rawTimes.get(i) != firstTime) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                    if (uniform) {
+                        frameIndices.addAll(rawIndices);
+                        frameTime = firstTime;
+                    } else {
+                        for (int i = 0; i < rawIndices.size() && frameIndices.size() < MAX_EXPANDED_ANIM_FRAMES; i++) {
+                            int idx = rawIndices.get(i);
+                            int repeat = rawTimes.get(i);
+                            for (int r = 0; r < repeat && frameIndices.size() < MAX_EXPANDED_ANIM_FRAMES; r++) {
+                                frameIndices.add(idx);
+                            }
+                        }
+                        frameTime = 1.0f;
+                    }
+                }
+            } else {
+                for (int f = 0; f < stripFrames; f++) {
+                    frameIndices.add(f);
                 }
             }
         } else {

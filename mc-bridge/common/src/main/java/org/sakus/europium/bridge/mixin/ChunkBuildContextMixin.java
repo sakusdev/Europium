@@ -3,7 +3,7 @@ package org.sakus.europium.bridge.mixin;
 import org.sakus.europium.bridge.meshing.EuropiumBuildContextHolder;
 import org.sakus.europium.bridge.meshing.MeshingCaptureContext;
 import org.sakus.europium.bridge.render.EuropiumWorldRenderer;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildContext;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;

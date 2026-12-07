@@ -2,7 +2,7 @@ package org.sakus.europium.bridge.mixin;
 
 import org.sakus.europium.bridge.meshing.EuropiumSectionPayloadHolder;
 import org.sakus.europium.bridge.meshing.SectionMeshPayload;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildOutput;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -46,7 +46,7 @@ public abstract class ChunkBuildOutputMixin implements EuropiumSectionPayloadHol
         }
     }
 
-    @Inject(method = "destroy()V", at = @At("HEAD"))
+    @Inject(method = "delete()V", at = @At("HEAD"))
     private void europium$destroyPayload(CallbackInfo ci) {
         europium$clearAndClosePayload();
     }

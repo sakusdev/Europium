@@ -1,7 +1,7 @@
 package org.sakus.europium.bridge.meshing;
 
 import org.sakus.europium.coregl.layout.TranslucentQuadLayout;
-import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
+import me.jellysquid.mods.sodium.client.render.chunk.vertex.format.ChunkVertexEncoder;
 import net.minecraft.world.level.block.state.BlockState;
 
 /**

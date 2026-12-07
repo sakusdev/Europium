@@ -17,7 +17,7 @@ import java.util.function.Supplier;
  */
 public final class EuropiumFlywheelBackend {
     public static final ResourceLocation BACKEND_ID =
-        ResourceLocation.fromNamespaceAndPath("europium", "gpu_driven");
+        ResourceLocation.tryBuild("europium", "gpu_driven");
 
     private EuropiumFlywheelBackend() {
     }

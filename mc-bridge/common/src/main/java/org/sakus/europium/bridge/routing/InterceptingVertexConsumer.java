@@ -26,6 +26,11 @@ public final class InterceptingVertexConsumer implements VertexConsumer {
     private float nx = 0.0f;
     private float ny = 1.0f;
     private float nz = 0.0f;
+    private boolean hasDefaultColor;
+    private int defaultR = 255;
+    private int defaultG = 255;
+    private int defaultB = 255;
+    private int defaultA = 255;
 
     public InterceptingVertexConsumer(DynamicVertexRing targetRing) {
         this.targetRing = targetRing;
@@ -37,55 +42,80 @@ public final class InterceptingVertexConsumer implements VertexConsumer {
         this.camZ = camZ;
         this.activeMaterialId = materialId;
         this.vertInQuad = 0;
+        this.hasDefaultColor = false;
     }
 
     @Override
-    public VertexConsumer addVertex(float x, float y, float z) {
+    public VertexConsumer vertex(double x, double y, double z) {
         int i = vertInQuad;
-        quadX[i] = (float) ((double) x - camX);
-        quadY[i] = (float) ((double) y - camY);
-        quadZ[i] = (float) ((double) z - camZ);
+        if (i >= 4) {
+            i = 0;
+            vertInQuad = 0;
+        }
+        quadX[i] = (float) (x - camX);
+        quadY[i] = (float) (y - camY);
+        quadZ[i] = (float) (z - camZ);
         quadU[i] = 0.0f;
         quadV[i] = 0.0f;
-        vertInQuad = i + 1;
-        if (vertInQuad == 4) {
-            flushQuad();
+        if (hasDefaultColor) {
+            color(defaultR, defaultG, defaultB, defaultA);
         }
         return this;
     }
 
     @Override
-    public VertexConsumer setColor(int r, int g, int b, int a) {
+    public VertexConsumer color(int r, int g, int b, int a) {
         this.colorAbgr = ((a & 0xFF) << 24) | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF);
         return this;
     }
 
     @Override
-    public VertexConsumer setUv(float u, float v) {
-        if (vertInQuad > 0 && vertInQuad <= 4) {
-            quadU[vertInQuad - 1] = u;
-            quadV[vertInQuad - 1] = v;
-        }
+    public VertexConsumer uv(float u, float v) {
+        int idx = Math.max(0, Math.min(3, vertInQuad));
+        quadU[idx] = u;
+        quadV[idx] = v;
         return this;
     }
 
     @Override
-    public VertexConsumer setUv1(int u, int v) {
+    public VertexConsumer overlayCoords(int u, int v) {
         return this;
     }
 
     @Override
-    public VertexConsumer setUv2(int u, int v) {
+    public VertexConsumer uv2(int u, int v) {
         this.lightPacked = ((v & 0xFF) << 16) | (u & 0xFF);
         return this;
     }
 
     @Override
-    public VertexConsumer setNormal(float nx, float ny, float nz) {
+    public VertexConsumer normal(float nx, float ny, float nz) {
         this.nx = nx;
         this.ny = ny;
         this.nz = nz;
         return this;
+    }
+
+    @Override
+    public void endVertex() {
+        vertInQuad++;
+        if (vertInQuad == 4) {
+            flushQuad();
+        }
+    }
+
+    @Override
+    public void defaultColor(int r, int g, int b, int a) {
+        this.hasDefaultColor = true;
+        this.defaultR = r;
+        this.defaultG = g;
+        this.defaultB = b;
+        this.defaultA = a;
+    }
+
+    @Override
+    public void unsetDefaultColor() {
+        this.hasDefaultColor = false;
     }
 
     private void flushQuad() {

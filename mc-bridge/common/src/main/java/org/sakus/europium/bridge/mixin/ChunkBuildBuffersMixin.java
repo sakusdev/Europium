@@ -2,7 +2,7 @@ package org.sakus.europium.bridge.mixin;
 
 import org.sakus.europium.bridge.meshing.EuropiumCaptureTarget;
 import org.sakus.europium.bridge.meshing.MeshingCaptureContext;
-import net.caffeinemc.mods.sodium.client.render.chunk.compile.ChunkBuildBuffers;
+import me.jellysquid.mods.sodium.client.render.chunk.compile.ChunkBuildBuffers;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
