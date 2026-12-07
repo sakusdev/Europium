@@ -1,0 +1,236 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/atmosphere_common.glsl"
+
+// Europium Lumen Pass 8b-1: 3D Froxel Volumetric Fog & Sun Shafts Injection (160x90x64 RGBA16F).
+// Traces a Brick-Skip Voxel DDA shadow ray + analytic cloud shadow + sparse local lights per froxel
+// and blends temporally in world-reprojected froxel space.
+// Binding check: 3 SSBOs <= 8, 5 Compute Tex/Img units <= 16.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout(binding = 0) uniform usampler3D u_SectionGrid;
+layout(binding = 1) uniform sampler2D u_AtmosTransmittanceLut;
+layout(binding = 2) uniform sampler2D u_SkyLutTex;
+layout(binding = 3) uniform sampler3D u_FroxelPrev;
+layout(rgba16f, binding = 4) writeonly uniform image3D u_FroxelOut;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer VoxelSolidMaskBuffer {
+    uvec2 b_SolidMaskWords[];
+};
+
+layout(std430, binding = 2) readonly buffer SparseLightPoolBuffer {
+    uint b_LightPages[];
+};
+
+layout(location = 0) uniform ivec4 u_SectionGridMask;
+layout(location = 1) uniform uint u_ResetHistory;
+
+const float FROXEL_NEAR = 0.5;
+const float FROXEL_FAR = 140.0;
+
+float froxelIgn3D(ivec3 px, uint frameIdx) {
+    vec3 f = vec3(px) + vec3(5.588238, 7.131, 3.719) * float(frameIdx & 63u);
+    return fract(52.9829189 * fract(dot(f, vec3(0.06711056, 0.00583715, 0.02317))));
+}
+
+float froxelHash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float froxelNoise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = froxelHash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = froxelHash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = froxelHash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = froxelHash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = froxelHash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = froxelHash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = froxelHash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = froxelHash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(
+        mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+        mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
+        f.z
+    );
+}
+
+uint fMorton(ivec3 c) {
+    uint mx = uint(c.x & 3);
+    uint my = uint(c.y & 3);
+    uint mz = uint(c.z & 3);
+    mx = (mx | (mx << 2u)) & 0x9u;
+    my = (my | (my << 2u)) & 0x9u;
+    mz = (mz | (mz << 2u)) & 0x9u;
+    return mx | (my << 1u) | (mz << 2u);
+}
+
+bool fTest64(uvec2 w, uint idx) {
+    return (idx < 32u) ? (((w.x >> idx) & 1u) != 0u) : (((w.y >> (idx - 32u)) & 1u) != 0u);
+}
+
+uint fLookupSection(ivec3 secCoord) {
+    ivec3 gridCoord = secCoord & u_SectionGridMask.xyz;
+    uint sid = texelFetch(u_SectionGrid, gridCoord, 0).r;
+    if (sid != 0u && all(equal(b_Sections[sid].origin, secCoord << 4))) {
+        return sid;
+    }
+    return 0u;
+}
+
+vec2 sampleFroxelLight(ivec3 wv) {
+    if (u_SectionGridMask.w == 0) {
+        return vec2(1.0, 0.0);
+    }
+    uint sid = fLookupSection(wv >> 4);
+    if (sid == 0u) {
+        return vec2(1.0, 0.0);
+    }
+    uint entry = b_Sections[sid].lightEntry;
+    if ((entry & 0x80000000u) == 0u) {
+        return vec2(float((entry >> 4u) & 0xFu) / 15.0, float(entry & 0xFu) / 15.0);
+    }
+    uint pageIdx = entry & 0x3FFFFFFFu;
+    ivec3 lv = wv & 15;
+    uint voxelIdx = uint((lv.y << 8) | (lv.z << 4) | lv.x);
+    uint packedWord = b_LightPages[pageIdx * 1024u + (voxelIdx >> 2u)];
+    uint lightByte = (packedWord >> ((voxelIdx & 3u) * 8u)) & 0xFFu;
+    return vec2(float((lightByte >> 4u) & 0xFu) / 15.0, float(lightByte & 0xFu) / 15.0);
+}
+
+float traceFroxelSunVis(vec3 startWorld, vec3 sunDir) {
+    if (u_SectionGridMask.w == 0) {
+        return 1.0;
+    }
+    vec3 safeDir = vec3(
+        abs(sunDir.x) > 1e-5 ? sunDir.x : 1e-5,
+        abs(sunDir.y) > 1e-5 ? sunDir.y : 1e-5,
+        abs(sunDir.z) > 1e-5 ? sunDir.z : 1e-5
+    );
+    vec3 invDir = 1.0 / safeDir;
+    ivec3 stepSign = ivec3(safeDir.x >= 0.0 ? 1 : -1, safeDir.y >= 0.0 ? 1 : -1, safeDir.z >= 0.0 ? 1 : -1);
+
+    float t = 0.0;
+    ivec3 prevSec = ivec3(0x7FFFFFFF);
+    uint cachedSid = 0u;
+    for (int i = 0; i < 20; i++) {
+        if (t >= 48.0) {
+            break;
+        }
+        vec3 p = startWorld + safeDir * t;
+        ivec3 wv = ivec3(floor(p));
+        ivec3 sc = wv >> 4;
+        if (!all(equal(sc, prevSec))) {
+            prevSec = sc;
+            cachedSid = fLookupSection(sc);
+        }
+        if (cachedSid == 0u) {
+            ivec3 sb = (sc << 4) + ivec3(stepSign.x > 0 ? 16 : 0, stepSign.y > 0 ? 16 : 0, stepSign.z > 0 ? 16 : 0);
+            vec3 ts = (vec3(sb) - startWorld) * invDir;
+            t = max(t + 0.5, min(min(ts.x, ts.y), ts.z) + 0.005);
+            continue;
+        }
+        uint base = cachedSid * 65u;
+        ivec3 lv = wv & 15;
+        uint bIdx = fMorton(lv >> 2);
+        if (!fTest64(b_SolidMaskWords[base], bIdx)) {
+            ivec3 bb = (wv & ~3) + ivec3(stepSign.x > 0 ? 4 : 0, stepSign.y > 0 ? 4 : 0, stepSign.z > 0 ? 4 : 0);
+            vec3 tb = (vec3(bb) - startWorld) * invDir;
+            t = max(t + 0.3, min(min(tb.x, tb.y), tb.z) + 0.004);
+            continue;
+        }
+        uint cIdx = fMorton(lv & 3);
+        if (fTest64(b_SolidMaskWords[base + 1u + bIdx], cIdx)) {
+            return 0.0;
+        }
+        ivec3 cb = wv + ivec3(stepSign.x > 0 ? 1 : 0, stepSign.y > 0 ? 1 : 0, stepSign.z > 0 ? 1 : 0);
+        vec3 tc = (vec3(cb) - startWorld) * invDir;
+        t = max(t + 0.15, min(min(tc.x, tc.y), tc.z) + 0.002);
+    }
+    return 1.0;
+}
+
+void main() {
+    ivec3 dims = imageSize(u_FroxelOut);
+    ivec3 fPx = ivec3(gl_GlobalInvocationID.xyz);
+    if (fPx.x >= dims.x || fPx.y >= dims.y || fPx.z >= dims.z) {
+        return;
+    }
+
+    vec2 uv = (vec2(fPx.xy) + 0.5) / vec2(dims.xy);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 pNear = u_Frame.invCurrViewProj * vec4(ndc, 1.0, 1.0);
+    vec4 pFar = u_Frame.invCurrViewProj * vec4(ndc, 0.001, 1.0);
+    vec3 rayDir = normalize((pFar.xyz / max(abs(pFar.w), 1e-6)) - (pNear.xyz / max(abs(pNear.w), 1e-6)));
+
+    float jit = froxelIgn3D(fPx, u_Frame.frameIndex);
+    float sliceFrac = (float(fPx.z) + mix(0.2, 0.8, jit)) / float(dims.z);
+    float dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, sliceFrac);
+
+    vec3 camRel = rayDir * dist;
+    vec3 worldPos = vec3(u_Frame.camBlock) + u_Frame.camFrac + camRel;
+
+    float dimId = u_Env.eyeAndDimension.w;
+    float fluid = u_Env.eyeAndDimension.z;
+    if (fluid > 0.5 || abs(dimId) > 0.5) {
+        imageStore(u_FroxelOut, fPx, vec4(0.0));
+        return;
+    }
+
+    float rain = clamp(u_Env.skyColorAndRain.w, 0.0, 1.0);
+    float timeSec = (float(u_Frame.currTick) + u_Frame.partialTick) * 0.05;
+    vec3 rawSun = u_Frame.sunDirAndIntensity.xyz;
+    vec3 sunDir = (length(rawSun) > 1e-4) ? normalize(rawSun) : vec3(0.35, 0.85, 0.39);
+    float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
+
+    // Subtle organic height mist + mild aerial haze (avoid milky over-fogging)
+    float noiseVal = froxelNoise3d(worldPos * 0.045 + vec3(timeSec * 0.06, 0.0, timeSec * 0.02));
+    float heightMist = exp(-max(worldPos.y - 62.0, 0.0) * 0.055);
+    float baseDensity = (0.0011 + heightMist * 0.0042 + rain * 0.0055) * mix(0.65, 1.35, noiseVal);
+    // Keep nearby camera crystal clear (< 4m fade-in)
+    baseDensity *= smoothstep(1.2, 7.5, dist);
+
+    ivec3 wv = ivec3(floor(worldPos));
+    vec2 airLight = sampleFroxelLight(wv);
+
+    float sunVis = (sunDir.y > 0.01) ? traceFroxelSunVis(worldPos, sunDir) : 0.0;
+    sunVis *= sampleAnalyticCloudShadow(worldPos, sunDir, timeSec, rain);
+
+    float phase = atmosDualMiePhase(dot(rayDir, sunDir), 0.74, -0.18, 0.88);
+    vec3 sunTrans = (sunDir.y > -0.05) ? sampleAtmosTransmittance(u_AtmosTransmittanceLut, ATMOS_R_GROUND + 0.06, sunDir.y) : vec3(0.0);
+    vec3 sunIrrad = sunTrans * vec3(1.12, 1.02, 0.92) * 3.8 * smoothstep(-0.04, 0.14, sunDir.y) * (1.0 - rain * 0.75);
+
+    vec3 skyAmb = textureLod(u_SkyLutTex, vec2(0.5, 0.72), 0.0).rgb * (0.28 + 0.16 * rain);
+    vec3 inScatter = sunIrrad * (sunVis * phase) + skyAmb * (0.35 * airLight.x) * (1.0 / (4.0 * 3.14159265));
+
+    // Local warm light halos near torches, lanterns, furnaces, lava
+    float blockHalo = pow(airLight.y, 3.0) * 0.012;
+    vec3 currScat = inScatter * baseDensity + vec3(1.25, 0.56, 0.18) * blockHalo;
+    float sigmaT = baseDensity + blockHalo * 0.25;
+    vec4 curr = vec4(currScat, sigmaT);
+
+    if (u_ResetHistory == 0u && u_Frame.frameIndex > 0u) {
+        vec3 prevCamRel = camRel + u_Frame.camDeltaToPrev;
+        vec4 prevClip = u_Frame.prevViewProj * vec4(prevCamRel, 1.0);
+        if (prevClip.w > 1e-4) {
+            vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            float prevDist = length(prevCamRel);
+            float prevSlice = log(max(prevDist, FROXEL_NEAR) / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR);
+            vec3 prevUvw = vec3(prevUv, prevSlice);
+            if (all(greaterThanEqual(prevUvw, vec3(0.002))) && all(lessThanEqual(prevUvw, vec3(0.998)))) {
+                vec4 prevVal = textureLod(u_FroxelPrev, prevUvw, 0.0);
+                curr = mix(prevVal, curr, 0.16);
+            }
+        }
+    }
+
+    imageStore(u_FroxelOut, fPx, curr);
+}

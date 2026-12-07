@@ -29,6 +29,7 @@ import org.sakus.europium.coregl.state.GlPixelUnpackState;
 import org.sakus.europium.coregl.state.GlStateTracker;
 import org.sakus.europium.coregl.state.VanillaGlStateGuard;
 import org.sakus.europium.pipeline.VBufferWord;
+import org.sakus.europium.pipeline.atmosphere.PhysicalAtmospherePrecomputer;
 import org.sakus.europium.pipeline.clipmap.VoxelClipmapCache;
 import org.sakus.europium.pipeline.compat.ModCompatHook;
 import org.sakus.europium.pipeline.graph.RenderGraphDag;
@@ -146,14 +147,21 @@ public final class MvpRenderPipeline implements AutoCloseable {
     public static final String PASS_5A_LIGHT_CULL = "pass5a_clustered_light_cull";
     public static final String PASS_5B_SHADOW_MAP = "pass5b_shadow_map";
     public static final String PASS_5A_HYBRID_SHADOW = "pass5a_hybrid_shadow";
+    public static final String PASS_5C_LUMEN_GI = "pass5c_lumen_gi";
     public static final String PASS_6A_RESOLVE = "pass6_visibility_resolve";
     public static final String PASS_6C_LIGHT_APPLY = "pass6c_clustered_light_apply";
     public static final String PASS_7_PHASE5_ATMOS_CLIPMAP = "pass7_atmosphere_and_clipmap";
     public static final String PASS_8_FORWARD_PHASE4 = "pass8_forward_phase4";
+    public static final String PASS_8B_LUMEN_FROXEL = "pass8b_lumen_froxel";
     public static final String PASS_9A_PHASE5_TAAU_BLOOM = "pass9a_taau_bloom";
     public static final String PASS_9_COMPOSITE = "pass9_composite_to_vanilla";
     public static final int DEFAULT_SHADOW_MAP_RES = 1024;
     private static final int SHADOW_UBO_BYTES = 80;
+    private static final int FROXEL_WIDTH = 160;
+    private static final int FROXEL_HEIGHT = 90;
+    private static final int FROXEL_DEPTH = 64;
+    private static final int BLOOM_MIP_COUNT = 5;
+    private static final long LUMEN_EXPOSURE_BUFFER_BYTES = 1040L;
 
     public static final String SUB_UPLOAD_DEFRAG = "sub_upload_defrag";
     public static final String SUB_PREP_1 = "sub_prep_1";
@@ -409,6 +417,23 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private GlTexture2D postScratchTex;
     private int phase5TexWidth = -1;
     private int phase5TexHeight = -1;
+    private final GlTexture2D atmosTransmittanceTex = new GlTexture2D();
+    private final GlTexture2D atmosMultiScatterTex = new GlTexture2D();
+    private final GlBuffer lumenExposureBuffer = new GlBuffer();
+    private GlTexture2D lumenPrevHdrTex;
+    private GlTexture2D lumenGiHistoryPrevTex;
+    private GlTexture2D lumenGiHistoryCurrTex;
+    private GlTexture2D lumenGiScratchTex;
+    private GlTexture2D lumenGiDenoisedTex;
+    private GlTexture3D lumenFroxelPrevTex;
+    private GlTexture3D lumenFroxelCurrTex;
+    private GlTexture3D lumenFroxelIntegratedTex;
+    private final GlTexture2D[] lumenBloomDownMips = new GlTexture2D[BLOOM_MIP_COUNT];
+    private final GlTexture2D[] lumenBloomUpScratch = new GlTexture2D[BLOOM_MIP_COUNT - 1];
+    private boolean lumenHistoryValid;
+    private int lumenTexWidth = -1;
+    private int lumenTexHeight = -1;
+    private long lastLumenExposeNs;
     private final GlTexture3D sectionGridTex = new GlTexture3D();
     private GlBuffer axisQuadBuffer = new GlBuffer();
     private GlBuffer subVoxelQuadBuffer = new GlBuffer();
@@ -583,6 +608,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private final int voxelClipmapRaymarchProgram;
     private final int taauResolveProgram;
     private final int bloomTonemapProgram;
+    private final int lumenShadowAoProgram;
+    private final int lumenVoxelGiProgram;
+    private final int lumenGiDenoiseProgram;
+    private final int lumenFroxelInjectProgram;
+    private final int lumenFroxelScatterProgram;
+    private final int lumenFroxelApplyProgram;
+    private final int lumenBloomDownProgram;
+    private final int lumenBloomUpProgram;
+    private final int lumenExposureHistProgram;
+    private final int lumenExposureAdaptProgram;
     private int resolveMvpProgram;
     private int resolveTileMultiBucketProgram;
     private final int[] resolveSingleBucketPrograms = new int[TextureArrayBucketManager.BUCKET_COUNT];
@@ -621,6 +656,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
     private int lastShadowAoTexId;
 
     private final GlSampler nearestClampSampler = new GlSampler();
+    private final GlSampler linearClampSampler = new GlSampler();
     private final GlSampler linearRepeatSampler = new GlSampler();
     private final GlSampler nearestMipmapNearestClampSampler = new GlSampler();
     private final GlSampler nearestMipmapLinearClampSampler = new GlSampler();
@@ -687,6 +723,11 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.nearestClampSampler.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
             this.nearestClampSampler.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
             this.nearestClampSampler.setLabel("sampler_nearest_clamp");
+
+            this.linearClampSampler.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+            this.linearClampSampler.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            org.lwjgl.opengl.GL33C.glSamplerParameteri(this.linearClampSampler.id(), GL12C.GL_TEXTURE_WRAP_R, GL12C.GL_CLAMP_TO_EDGE);
+            this.linearClampSampler.setLabel("sampler_linear_clamp");
 
             this.linearRepeatSampler.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
             this.linearRepeatSampler.setWrap(GL11C.GL_REPEAT, GL11C.GL_REPEAT);
@@ -842,6 +883,37 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.skyLutTex.setLabel("skyLutTex");
             clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
             GL45C.glClearTexImage(this.skyLutTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_FLOAT, clearFloatScratch);
+
+            this.atmosTransmittanceTex.allocateImmutable(
+                1,
+                GL30C.GL_RGBA16F,
+                PhysicalAtmospherePrecomputer.TRANSMITTANCE_WIDTH,
+                PhysicalAtmospherePrecomputer.TRANSMITTANCE_HEIGHT
+            );
+            this.atmosTransmittanceTex.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+            this.atmosTransmittanceTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.atmosTransmittanceTex.setLabel("atmosTransmittanceTex");
+
+            this.atmosMultiScatterTex.allocateImmutable(
+                1,
+                GL30C.GL_RGBA16F,
+                PhysicalAtmospherePrecomputer.MULTI_SCATTER_SIZE,
+                PhysicalAtmospherePrecomputer.MULTI_SCATTER_SIZE
+            );
+            this.atmosMultiScatterTex.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+            this.atmosMultiScatterTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            this.atmosMultiScatterTex.setLabel("atmosMultiScatterTex");
+
+            uploadPhysicalAtmosphereLuts();
+
+            this.lumenExposureBuffer.allocateImmutable(LUMEN_EXPOSURE_BUFFER_BYTES, GL44C.GL_DYNAMIC_STORAGE_BIT);
+            this.lumenExposureBuffer.setLabel("lumenExposureBuffer");
+            this.lumenExposureBuffer.clearZero(GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT);
+            clearFloatScratch.clear();
+            clearFloatScratch.put(0, 0.26f).put(1, 1.0f).put(2, 0.0f).put(3, 0.0f);
+            this.lumenExposureBuffer.subData(1024L, 16L, MemoryUtil.memAddress(clearFloatScratch));
+            clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+            this.lastLumenExposeNs = System.nanoTime();
 
             this.axisQuadMirrorPtr = MemoryUtil.nmemCalloc(axisQuadCapacity, PackedAxisQuadLayout.SIZE_BYTES);
             this.subVoxelQuadMirrorPtr = MemoryUtil.nmemCalloc(subVoxelQuadCapacity, SubVoxelQuadLayout.SIZE_BYTES);
@@ -1009,6 +1081,36 @@ public final class MvpRenderPipeline implements AutoCloseable {
             this.bloomTonemapProgram = compileComputeShader(
                 compiler, shaderCache, "shaders/post/bloom_tonemap.comp", false, false
             );
+            this.lumenShadowAoProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_shadow_ao.comp", false, false
+            );
+            this.lumenVoxelGiProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_voxel_gi.comp", false, false
+            );
+            this.lumenGiDenoiseProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_gi_denoise.comp", false, false
+            );
+            this.lumenFroxelInjectProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_froxel_inject.comp", false, false
+            );
+            this.lumenFroxelScatterProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_froxel_scatter.comp", false, false
+            );
+            this.lumenFroxelApplyProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_froxel_apply.comp", false, false
+            );
+            this.lumenBloomDownProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_bloom_down.comp", false, false
+            );
+            this.lumenBloomUpProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_bloom_up.comp", false, false
+            );
+            this.lumenExposureHistProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_exposure_hist.comp", false, false
+            );
+            this.lumenExposureAdaptProgram = compileComputeShader(
+                compiler, shaderCache, "shaders/lumen/lumen_exposure_adapt.comp", false, false
+            );
             ShaderPackPrograms packPrograms = compileShaderPackPrograms(compiler, shaderCache, this.activeShaderPack);
             installShaderPackPrograms(packPrograms, false);
 
@@ -1056,6 +1158,44 @@ public final class MvpRenderPipeline implements AutoCloseable {
 
     public boolean isCustomSkyActive() {
         return atmosphereCloudsEnabled || (activeShaderPack != null && activeShaderPack.hasSkyShader());
+    }
+
+    public boolean isLumenPhotorealActive() {
+        return activeShaderPack != null && "1".equals(activeShaderPack.manifest().defines().get("EUROPIUM_LUMEN"));
+    }
+
+    private void uploadPhysicalAtmosphereLuts() {
+        float[] transData = PhysicalAtmospherePrecomputer.computeTransmittanceLutRgba32f();
+        float[] msData = PhysicalAtmospherePrecomputer.computeMultiScatterLutRgba32f(transData);
+        FloatBuffer transBuf = MemoryUtil.memAllocFloat(transData.length);
+        FloatBuffer msBuf = MemoryUtil.memAllocFloat(msData.length);
+        try {
+            transBuf.put(transData).flip();
+            this.atmosTransmittanceTex.uploadSubImage(
+                0,
+                0,
+                0,
+                PhysicalAtmospherePrecomputer.TRANSMITTANCE_WIDTH,
+                PhysicalAtmospherePrecomputer.TRANSMITTANCE_HEIGHT,
+                GL11C.GL_RGBA,
+                GL11C.GL_FLOAT,
+                MemoryUtil.memAddress(transBuf)
+            );
+            msBuf.put(msData).flip();
+            this.atmosMultiScatterTex.uploadSubImage(
+                0,
+                0,
+                0,
+                PhysicalAtmospherePrecomputer.MULTI_SCATTER_SIZE,
+                PhysicalAtmospherePrecomputer.MULTI_SCATTER_SIZE,
+                GL11C.GL_RGBA,
+                GL11C.GL_FLOAT,
+                MemoryUtil.memAddress(msBuf)
+            );
+        } finally {
+            MemoryUtil.memFree(msBuf);
+            MemoryUtil.memFree(transBuf);
+        }
     }
 
     public boolean phase5PostActive() {
@@ -1312,12 +1452,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
         ensureOpen();
         boolean beforeP3 = phase3ResourcesActive();
         boolean beforeP5 = phase5PostActive();
+        boolean beforeLumen = isLumenPhotorealActive();
         GlShaderCompiler compiler = new GlShaderCompiler(createClasspathPreprocessor(newPack));
         ShaderPackPrograms compiled = compileShaderPackPrograms(compiler, shaderCache, newPack);
         installShaderPackPrograms(compiled, true);
         this.activeShaderPack = newPack;
         this.cloudHistoryValid = false;
-        if (beforeP3 != phase3ResourcesActive() || beforeP5 != phase5PostActive()) {
+        this.lumenHistoryValid = false;
+        if (beforeP3 != phase3ResourcesActive()
+            || beforeP5 != phase5PostActive()
+            || beforeLumen != isLumenPhotorealActive()) {
             this.graphWidth = -1;
         }
     }
@@ -2447,6 +2591,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
             taauHistoryPrevTex = taauHistoryCurrTex;
             taauHistoryCurrTex = tmpTaau;
         }
+        if (lumenGiHistoryPrevTex != null && lumenGiHistoryCurrTex != null) {
+            GlTexture2D tmpGi = lumenGiHistoryPrevTex;
+            lumenGiHistoryPrevTex = lumenGiHistoryCurrTex;
+            lumenGiHistoryCurrTex = tmpGi;
+        }
+        if (lumenFroxelPrevTex != null && lumenFroxelCurrTex != null) {
+            GlTexture3D tmpFroxel = lumenFroxelPrevTex;
+            lumenFroxelPrevTex = lumenFroxelCurrTex;
+            lumenFroxelCurrTex = tmpFroxel;
+        }
 
         if (gpuCounterReadbackEnabled) {
             queueCounterReadback();
@@ -3125,6 +3279,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSampler(10, nearestSamplerId);
         tracker.bindTextureUnit(11, hybridShadowsEnabled ? ctx.resourceHandle(RES_SHADOW_AO) : dummyHiZImageTex.id());
         tracker.bindSampler(11, nearestSamplerId);
+        if (isLumenPhotorealActive() && lumenGiDenoisedTex != null) {
+            tracker.bindTextureUnit(12, lumenGiDenoisedTex.id());
+            tracker.bindSampler(12, linearClampSampler.id());
+            tracker.bindTextureUnit(13, skyLutTex.id());
+            tracker.bindSampler(13, linearRepeatSampler.id());
+            tracker.bindTextureUnit(14, atmosTransmittanceTex.id());
+            tracker.bindSampler(14, linearClampSampler.id());
+        }
 
         bindSsboRange6(
             sectionTableBuffer.id(),
@@ -3461,8 +3623,9 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int shadowAoTex = ctx.resourceHandle(RES_SHADOW_AO);
         this.lastShadowAoTexId = shadowAoTex;
 
+        int shadowProg = isLumenPhotorealActive() ? lumenShadowAoProgram : hybridShadowProgram;
         tracker.bindUboBase(1, shadowUboBuffer.id());
-        tracker.useProgram(hybridShadowProgram);
+        tracker.useProgram(shadowProg);
         int nearestId = nearestClampSampler.id();
         texBindScratch[0] = depthTex;
         texBindScratch[1] = normalTex;
@@ -3479,7 +3642,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         tracker.bindSsboBase(1, voxelSolidMaskBuffer.id());
         tracker.bindSsboBase(2, voxelApproxMaskBuffer.id());
         GL41C.glProgramUniform4i(
-            hybridShadowProgram, 0, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1
+            shadowProg, 0, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1
         );
 
         int gx = Math.max(1, (activeWidth + 7) >>> 3);
@@ -3857,6 +4020,168 @@ public final class MvpRenderPipeline implements AutoCloseable {
         phase5TexHeight = -1;
     }
 
+    private void ensureLumenTextures(int width, int height) {
+        if (lumenTexWidth == width && lumenTexHeight == height && lumenPrevHdrTex != null) {
+            return;
+        }
+        closeLumenTextures();
+        this.lumenPrevHdrTex = new GlTexture2D();
+        this.lumenPrevHdrTex.allocateImmutable(1, GL30C.GL_R11F_G11F_B10F, width, height);
+        this.lumenPrevHdrTex.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+        this.lumenPrevHdrTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        this.lumenPrevHdrTex.setLabel("lumenPrevHdrTex");
+        clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+        GL45C.glClearTexImage(this.lumenPrevHdrTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_FLOAT, clearFloatScratch);
+
+        int halfW = Math.max(1, (width + 1) >>> 1);
+        int halfH = Math.max(1, (height + 1) >>> 1);
+        this.lumenGiHistoryPrevTex = createRgba16fTex(halfW, halfH, "lumenGiHistoryPrevTex");
+        this.lumenGiHistoryCurrTex = createRgba16fTex(halfW, halfH, "lumenGiHistoryCurrTex");
+        this.lumenGiScratchTex = createRgba16fTex(halfW, halfH, "lumenGiScratchTex");
+        this.lumenGiDenoisedTex = createRgba16fTex(halfW, halfH, "lumenGiDenoisedTex");
+
+        this.lumenFroxelPrevTex = createRgba16fTex3D(FROXEL_WIDTH, FROXEL_HEIGHT, FROXEL_DEPTH, "lumenFroxelPrevTex");
+        this.lumenFroxelCurrTex = createRgba16fTex3D(FROXEL_WIDTH, FROXEL_HEIGHT, FROXEL_DEPTH, "lumenFroxelCurrTex");
+        this.lumenFroxelIntegratedTex = createRgba16fTex3D(FROXEL_WIDTH, FROXEL_HEIGHT, FROXEL_DEPTH, "lumenFroxelIntegratedTex");
+
+        int mw = halfW;
+        int mh = halfH;
+        for (int i = 0; i < BLOOM_MIP_COUNT; i++) {
+            GlTexture2D mip = new GlTexture2D();
+            mip.allocateImmutable(1, GL30C.GL_R11F_G11F_B10F, mw, mh);
+            mip.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+            mip.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+            mip.setLabel("lumenBloomDown_" + i);
+            this.lumenBloomDownMips[i] = mip;
+            if (i < BLOOM_MIP_COUNT - 1) {
+                GlTexture2D up = new GlTexture2D();
+                up.allocateImmutable(1, GL30C.GL_R11F_G11F_B10F, mw, mh);
+                up.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+                up.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                up.setLabel("lumenBloomUp_" + i);
+                this.lumenBloomUpScratch[i] = up;
+            }
+            mw = Math.max(1, mw >>> 1);
+            mh = Math.max(1, mh >>> 1);
+        }
+
+        this.lumenTexWidth = width;
+        this.lumenTexHeight = height;
+        this.lumenHistoryValid = false;
+    }
+
+    private GlTexture3D createRgba16fTex3D(int width, int height, int depth, String label) {
+        GlTexture3D tex = new GlTexture3D();
+        tex.allocateImmutable(1, GL30C.GL_RGBA16F, width, height, depth);
+        tex.setFilter(GL11C.GL_LINEAR, GL11C.GL_LINEAR);
+        tex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+        tex.setLabel(label);
+        clearFloatScratch.put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
+        GL45C.glClearTexImage(tex.id(), 0, GL11C.GL_RGBA, GL11C.GL_FLOAT, clearFloatScratch);
+        return tex;
+    }
+
+    private void closeLumenTextures() {
+        if (lumenPrevHdrTex != null) { lumenPrevHdrTex.close(); lumenPrevHdrTex = null; }
+        if (lumenGiHistoryPrevTex != null) { lumenGiHistoryPrevTex.close(); lumenGiHistoryPrevTex = null; }
+        if (lumenGiHistoryCurrTex != null) { lumenGiHistoryCurrTex.close(); lumenGiHistoryCurrTex = null; }
+        if (lumenGiScratchTex != null) { lumenGiScratchTex.close(); lumenGiScratchTex = null; }
+        if (lumenGiDenoisedTex != null) { lumenGiDenoisedTex.close(); lumenGiDenoisedTex = null; }
+        if (lumenFroxelPrevTex != null) { lumenFroxelPrevTex.close(); lumenFroxelPrevTex = null; }
+        if (lumenFroxelCurrTex != null) { lumenFroxelCurrTex.close(); lumenFroxelCurrTex = null; }
+        if (lumenFroxelIntegratedTex != null) { lumenFroxelIntegratedTex.close(); lumenFroxelIntegratedTex = null; }
+        for (int i = 0; i < BLOOM_MIP_COUNT; i++) {
+            if (lumenBloomDownMips[i] != null) { lumenBloomDownMips[i].close(); lumenBloomDownMips[i] = null; }
+            if (i < BLOOM_MIP_COUNT - 1 && lumenBloomUpScratch[i] != null) {
+                lumenBloomUpScratch[i].close();
+                lumenBloomUpScratch[i] = null;
+            }
+        }
+        lumenHistoryValid = false;
+        lumenTexWidth = -1;
+        lumenTexHeight = -1;
+    }
+
+    private void executePass5cLumenGi(RenderGraphExecutor.PassContext ctx) {
+        if (!isLumenPhotorealActive()) {
+            return;
+        }
+        ensurePhase5Textures(activeWidth, activeHeight);
+        ensureLumenTextures(activeWidth, activeHeight);
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int normalTex = ctx.resourceHandle(RES_OCT_NORMAL);
+        int motionTex = ctx.resourceHandle(RES_MOTION_VEC);
+        int nearestId = nearestClampSampler.id();
+        int linClampId = linearClampSampler.id();
+
+        // 1. Pre-compute live Sky LUT first so Half-Res GI pulls sky portal radiance immediately
+        tracker.useProgram(skyLutProgram);
+        texBindScratch[0] = atmosTransmittanceTex.id();
+        texBindScratch[1] = atmosMultiScatterTex.id();
+        samplerBindScratch[0] = linClampId;
+        samplerBindScratch[1] = linClampId;
+        tracker.bindTextureUnits(1, texBindScratch, 2);
+        tracker.bindSamplers(1, samplerBindScratch, 2);
+        tracker.bindImageTexture(0, skyLutTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        GL43C.glDispatchCompute(256 >>> 3, 128 >>> 3, 1);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        // 2. Half-Res Screen-Space + 4x4x4 Brick-Skip Voxel GI
+        int halfW = Math.max(1, (activeWidth + 1) >>> 1);
+        int halfH = Math.max(1, (activeHeight + 1) >>> 1);
+        int halfGx = Math.max(1, (halfW + 7) >>> 3);
+        int halfGy = Math.max(1, (halfH + 7) >>> 3);
+
+        tracker.useProgram(lumenVoxelGiProgram);
+        texBindScratch[0] = depthTex;
+        texBindScratch[1] = normalTex;
+        texBindScratch[2] = lumenPrevHdrTex.id();
+        texBindScratch[3] = sectionGridTex.id();
+        texBindScratch[4] = skyLutTex.id();
+        texBindScratch[5] = lumenGiHistoryPrevTex.id();
+        texBindScratch[6] = motionTex;
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = nearestId;
+        samplerBindScratch[2] = linClampId;
+        samplerBindScratch[3] = nearestId;
+        samplerBindScratch[4] = linearRepeatSampler.id();
+        samplerBindScratch[5] = linClampId;
+        samplerBindScratch[6] = nearestId;
+        tracker.bindTextureUnits(0, texBindScratch, 7);
+        tracker.bindSamplers(0, samplerBindScratch, 7);
+        tracker.bindImageTexture(7, lumenGiHistoryCurrTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, voxelSolidMaskBuffer.id());
+        tracker.bindSsboBase(2, voxelApproxMaskBuffer.id());
+        tracker.bindSsboBase(3, sparseLightPoolBuffer.id());
+        GL41C.glProgramUniform4i(lumenVoxelGiProgram, 0, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1);
+        GL41C.glProgramUniform1ui(lumenVoxelGiProgram, 1, lumenHistoryValid ? 0 : 1);
+        GL43C.glDispatchCompute(halfGx, halfGy, 1);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        // 3. 2-pass Edge-Stopping A-Trous Spatial Denoiser
+        tracker.useProgram(lumenGiDenoiseProgram);
+        texBindScratch[0] = lumenGiHistoryCurrTex.id();
+        texBindScratch[1] = depthTex;
+        texBindScratch[2] = normalTex;
+        samplerBindScratch[0] = linClampId;
+        samplerBindScratch[1] = nearestId;
+        samplerBindScratch[2] = nearestId;
+        tracker.bindTextureUnits(0, texBindScratch, 3);
+        tracker.bindSamplers(0, samplerBindScratch, 3);
+        tracker.bindImageTexture(3, lumenGiScratchTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        GL41C.glProgramUniform1i(lumenGiDenoiseProgram, 0, 1);
+        GL43C.glDispatchCompute(halfGx, halfGy, 1);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        tracker.bindTextureUnit(0, lumenGiScratchTex.id());
+        tracker.bindSampler(0, linClampId);
+        tracker.bindImageTexture(3, lumenGiDenoisedTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        GL41C.glProgramUniform1i(lumenGiDenoiseProgram, 0, 2);
+        GL43C.glDispatchCompute(halfGx, halfGy, 1);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+
     private void executePass7Phase5AtmosAndClipmap(RenderGraphExecutor.PassContext ctx) {
         if (!phase5PostActive()) {
             return;
@@ -3867,11 +4192,14 @@ public final class MvpRenderPipeline implements AutoCloseable {
         if (isCustomSkyActive()) {
             ensurePhase5Textures(activeWidth, activeHeight);
             int motionTex = ctx.resourceHandle(RES_MOTION_VEC);
+            boolean lumenActive = isLumenPhotorealActive();
 
-            tracker.useProgram(skyLutProgram);
-            tracker.bindImageTexture(0, skyLutTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
-            GL43C.glDispatchCompute(256 >>> 3, 128 >>> 3, 1);
-            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            if (!lumenActive) {
+                tracker.useProgram(skyLutProgram);
+                tracker.bindImageTexture(0, skyLutTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+                GL43C.glDispatchCompute(256 >>> 3, 128 >>> 3, 1);
+                GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            }
 
             tracker.useProgram(volumetricCloudsProgram);
             int linearId = linearRepeatSampler.id();
@@ -3886,6 +4214,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             samplerBindScratch[3] = linearId;
             tracker.bindTextureUnits(0, texBindScratch, 4);
             tracker.bindSamplers(0, samplerBindScratch, 4);
+            if (lumenActive) {
+                tracker.bindTextureUnit(6, atmosTransmittanceTex.id());
+                tracker.bindSampler(6, linearClampSampler.id());
+            }
             tracker.bindImageTexture(4, cloudHistoryCurrTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
             tracker.bindImageTexture(5, hdrTex, 0, false, 0, GL15C.GL_READ_WRITE, GL30C.GL_R11F_G11F_B10F);
             GL41C.glProgramUniform1ui(volumetricCloudsProgram, 0, cloudHistoryValid ? 0 : 1);
@@ -3907,8 +4239,73 @@ public final class MvpRenderPipeline implements AutoCloseable {
         }
     }
 
+    private void executePass8bLumenFroxel(RenderGraphExecutor.PassContext ctx) {
+        if (!isLumenPhotorealActive()) {
+            return;
+        }
+        ensureLumenTextures(activeWidth, activeHeight);
+        int depthTex = ctx.resourceHandle(RES_DEPTH);
+        int hdrTex = ctx.resourceHandle(RES_HDR_COLOR);
+
+        // Preserve clean fog-free HDR scene for next frame's Lumen multi-bounce GI
+        GL43C.glCopyImageSubData(
+            hdrTex, GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
+            lumenPrevHdrTex.id(), GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
+            activeWidth, activeHeight, 1
+        );
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        int linClampId = linearClampSampler.id();
+        int nearestId = nearestClampSampler.id();
+        int fxGx = (FROXEL_WIDTH + 7) >>> 3;
+        int fxGy = (FROXEL_HEIGHT + 7) >>> 3;
+        int fxGz = (FROXEL_DEPTH + 3) >>> 2;
+
+        tracker.useProgram(lumenFroxelInjectProgram);
+        texBindScratch[0] = sectionGridTex.id();
+        texBindScratch[1] = atmosTransmittanceTex.id();
+        texBindScratch[2] = skyLutTex.id();
+        texBindScratch[3] = lumenFroxelPrevTex.id();
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = linClampId;
+        samplerBindScratch[2] = linearRepeatSampler.id();
+        samplerBindScratch[3] = linClampId;
+        tracker.bindTextureUnits(0, texBindScratch, 4);
+        tracker.bindSamplers(0, samplerBindScratch, 4);
+        tracker.bindImageTexture(4, lumenFroxelCurrTex.id(), 0, true, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        tracker.bindSsboBase(0, sectionTableBuffer.id());
+        tracker.bindSsboBase(1, voxelSolidMaskBuffer.id());
+        tracker.bindSsboBase(2, sparseLightPoolBuffer.id());
+        GL41C.glProgramUniform4i(lumenFroxelInjectProgram, 0, sectionTable.maskX(), sectionTable.maskY(), sectionTable.maskZ(), 1);
+        GL41C.glProgramUniform1ui(lumenFroxelInjectProgram, 1, lumenHistoryValid ? 0 : 1);
+        GL43C.glDispatchCompute(fxGx, fxGy, fxGz);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        tracker.useProgram(lumenFroxelScatterProgram);
+        tracker.bindTextureUnit(0, lumenFroxelCurrTex.id());
+        tracker.bindSampler(0, nearestId);
+        tracker.bindImageTexture(1, lumenFroxelIntegratedTex.id(), 0, true, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+        GL43C.glDispatchCompute(fxGx, fxGy, 1);
+        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        tracker.useProgram(lumenFroxelApplyProgram);
+        texBindScratch[0] = depthTex;
+        texBindScratch[1] = lumenFroxelIntegratedTex.id();
+        texBindScratch[2] = atmosTransmittanceTex.id();
+        samplerBindScratch[0] = nearestId;
+        samplerBindScratch[1] = linClampId;
+        samplerBindScratch[2] = linClampId;
+        tracker.bindTextureUnits(0, texBindScratch, 3);
+        tracker.bindSamplers(0, samplerBindScratch, 3);
+        tracker.bindImageTexture(3, hdrTex, 0, false, 0, GL15C.GL_READ_WRITE, GL30C.GL_R11F_G11F_B10F);
+        GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
+        GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+        this.lumenHistoryValid = true;
+    }
+
     private void executePass9aPhase5TaauAndBloom(RenderGraphExecutor.PassContext ctx) {
-        if (!taauDrsEnabled) {
+        boolean lumenActive = isLumenPhotorealActive();
+        if (!taauDrsEnabled && !lumenActive) {
             return;
         }
         ensurePhase5Textures(activeWidth, activeHeight);
@@ -3916,26 +4313,100 @@ public final class MvpRenderPipeline implements AutoCloseable {
         int motionTex = ctx.resourceHandle(RES_MOTION_VEC);
         int nearestId = nearestClampSampler.id();
         int linearId = linearRepeatSampler.id();
+        int linClampId = linearClampSampler.id();
 
-        tracker.useProgram(taauResolveProgram);
-        texBindScratch[0] = hdrTex;
-        texBindScratch[1] = taauHistoryPrevTex.id();
-        texBindScratch[2] = motionTex;
-        samplerBindScratch[0] = linearId;
-        samplerBindScratch[1] = linearId;
-        samplerBindScratch[2] = nearestId;
-        tracker.bindTextureUnits(0, texBindScratch, 3);
-        tracker.bindSamplers(0, samplerBindScratch, 3);
-        tracker.bindImageTexture(3, taauHistoryCurrTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
-        GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
-        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+        int resolvedSrcTex = hdrTex;
+        if (taauDrsEnabled) {
+            tracker.useProgram(taauResolveProgram);
+            texBindScratch[0] = hdrTex;
+            texBindScratch[1] = taauHistoryPrevTex.id();
+            texBindScratch[2] = motionTex;
+            samplerBindScratch[0] = linClampId;
+            samplerBindScratch[1] = linClampId;
+            samplerBindScratch[2] = nearestId;
+            tracker.bindTextureUnits(0, texBindScratch, 3);
+            tracker.bindSamplers(0, samplerBindScratch, 3);
+            tracker.bindImageTexture(3, taauHistoryCurrTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_RGBA16F);
+            GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
+            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            resolvedSrcTex = taauHistoryCurrTex.id();
+        }
 
-        tracker.useProgram(bloomTonemapProgram);
-        tracker.bindTextureUnit(0, taauHistoryCurrTex.id());
-        tracker.bindSampler(0, linearId);
-        tracker.bindImageTexture(1, postScratchTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
-        GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
-        GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_UPDATE_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+        if (lumenActive) {
+            ensureLumenTextures(activeWidth, activeHeight);
+
+            long nowNs = System.nanoTime();
+            float dtSec = (float) Math.max(0.004, Math.min(0.10, (nowNs - lastLumenExposeNs) * 1.0e-9));
+            lastLumenExposeNs = nowNs;
+
+            int halfW = Math.max(1, (activeWidth + 1) >>> 1);
+            int halfH = Math.max(1, (activeHeight + 1) >>> 1);
+            tracker.useProgram(lumenExposureHistProgram);
+            tracker.bindTextureUnit(0, resolvedSrcTex);
+            tracker.bindSampler(0, nearestId);
+            tracker.bindSsboBase(0, lumenExposureBuffer.id());
+            GL43C.glDispatchCompute(Math.max(1, (halfW + 15) >>> 4), Math.max(1, (halfH + 15) >>> 4), 1);
+            GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+
+            tracker.useProgram(lumenExposureAdaptProgram);
+            tracker.bindSsboBase(0, lumenExposureBuffer.id());
+            GL41C.glProgramUniform4f(lumenExposureAdaptProgram, 0, dtSec, 0.26f, 0.60f, 2.40f);
+            GL43C.glDispatchCompute(1, 1, 1);
+            GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+
+            // 5-Mip Dual-Kawase Bloom Downsample
+            tracker.useProgram(lumenBloomDownProgram);
+            int prevMipTex = resolvedSrcTex;
+            for (int i = 0; i < BLOOM_MIP_COUNT; i++) {
+                GlTexture2D dst = lumenBloomDownMips[i];
+                tracker.bindTextureUnit(0, prevMipTex);
+                tracker.bindSampler(0, linClampId);
+                tracker.bindImageTexture(1, dst.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
+                GL41C.glProgramUniform1ui(lumenBloomDownProgram, 0, i == 0 ? 1 : 0);
+                GL43C.glDispatchCompute(Math.max(1, (dst.width() + 7) >>> 3), Math.max(1, (dst.height() + 7) >>> 3), 1);
+                GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+                prevMipTex = dst.id();
+            }
+
+            // Dual-Kawase Bloom Upsample + Auto-Exposure Final Combine
+            tracker.useProgram(lumenBloomUpProgram);
+            tracker.bindSsboBase(0, lumenExposureBuffer.id());
+            int lowTexId = lumenBloomDownMips[BLOOM_MIP_COUNT - 1].id();
+            for (int i = BLOOM_MIP_COUNT - 2; i >= 0; i--) {
+                GlTexture2D baseMip = lumenBloomDownMips[i];
+                GlTexture2D dstUp = lumenBloomUpScratch[i];
+                texBindScratch[0] = lowTexId;
+                texBindScratch[1] = baseMip.id();
+                samplerBindScratch[0] = linClampId;
+                samplerBindScratch[1] = linClampId;
+                tracker.bindTextureUnits(0, texBindScratch, 2);
+                tracker.bindSamplers(0, samplerBindScratch, 2);
+                tracker.bindImageTexture(2, dstUp.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
+                GL41C.glProgramUniform4f(lumenBloomUpProgram, 0, 1.0f, 0.72f, 0.0f, 1.0f);
+                GL43C.glDispatchCompute(Math.max(1, (dstUp.width() + 7) >>> 3), Math.max(1, (dstUp.height() + 7) >>> 3), 1);
+                GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+                lowTexId = dstUp.id();
+            }
+
+            texBindScratch[0] = lowTexId;
+            texBindScratch[1] = resolvedSrcTex;
+            samplerBindScratch[0] = linClampId;
+            samplerBindScratch[1] = linClampId;
+            tracker.bindTextureUnits(0, texBindScratch, 2);
+            tracker.bindSamplers(0, samplerBindScratch, 2);
+            tracker.bindImageTexture(2, postScratchTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
+            GL41C.glProgramUniform4f(lumenBloomUpProgram, 0, 1.15f, 0.068f, 1.0f, 1.05f);
+            GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
+            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_UPDATE_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            this.lumenHistoryValid = true;
+        } else {
+            tracker.useProgram(bloomTonemapProgram);
+            tracker.bindTextureUnit(0, resolvedSrcTex);
+            tracker.bindSampler(0, linearId);
+            tracker.bindImageTexture(1, postScratchTex.id(), 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R11F_G11F_B10F);
+            GL43C.glDispatchCompute(Math.max(1, (activeWidth + 7) >>> 3), Math.max(1, (activeHeight + 7) >>> 3), 1);
+            GL42C.glMemoryBarrier(GL42C.GL_TEXTURE_UPDATE_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+        }
 
         GL43C.glCopyImageSubData(
             postScratchTex.id(), GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
@@ -4447,6 +4918,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
         boolean p3Active = phase3ResourcesActive();
         boolean p4Active = phase4ForwardActive();
         boolean p5Active = phase5PostActive();
+        boolean lumenActive = isLumenPhotorealActive();
         graphExecutor.declareResource(
             TransientResourceSpec.texture2D(RES_HDR_COLOR, width, height, GL30C.GL_R11F_G11F_B10F)
         );
@@ -4616,6 +5088,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
                     3,
                     5
                 ));
+            if (lumenActive) {
+                dag.addPass(new RenderGraphPass(
+                    PASS_5C_LUMEN_GI,
+                    Set.of(RES_DEPTH, RES_OCT_NORMAL, RES_MOTION_VEC, RES_SHADOW_AO),
+                    Set.of(RES_SHADOW_AO),
+                    false,
+                    4,
+                    8
+                ));
+            }
         }
 
         dag.addPass(new RenderGraphPass(
@@ -4626,7 +5108,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             Set.of(RES_HDR_COLOR),
             false,
             8,
-            p3Active ? 12 : 11
+            p3Active ? (lumenActive ? 15 : 12) : 11
         ));
 
         if (p3Active) {
@@ -4650,7 +5132,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 Set.of(RES_HDR_COLOR),
                 false,
                 1,
-                6
+                lumenActive ? 7 : 6
             ));
         }
 
@@ -4665,13 +5147,24 @@ public final class MvpRenderPipeline implements AutoCloseable {
             ));
         }
 
-        if (p5Active && taauDrsEnabled) {
+        if (lumenActive && p3Active && p5Active) {
+            dag.addPass(new RenderGraphPass(
+                PASS_8B_LUMEN_FROXEL,
+                Set.of(RES_HDR_COLOR, RES_DEPTH),
+                Set.of(RES_HDR_COLOR),
+                false,
+                3,
+                5
+            ));
+        }
+
+        if (p5Active && (taauDrsEnabled || lumenActive)) {
             dag.addPass(new RenderGraphPass(
                 PASS_9A_PHASE5_TAAU_BLOOM,
                 Set.of(RES_HDR_COLOR, RES_MOTION_VEC),
                 Set.of(RES_HDR_COLOR),
                 false,
-                0,
+                lumenActive ? 1 : 0,
                 5
             ));
         }
@@ -4853,6 +5346,19 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 ),
                 this::executePass5aHybridShadow
             );
+            if (lumenActive) {
+                graphExecutor.registerPass(
+                    PASS_5C_LUMEN_GI,
+                    List.of(
+                        ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                        ResourceAccess.read(RES_OCT_NORMAL, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                        ResourceAccess.read(RES_MOTION_VEC, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                        ResourceAccess.read(RES_SHADOW_AO, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                        ResourceAccess.write(RES_SHADOW_AO, ResourceAccess.ResourceStage.IMAGE)
+                    ),
+                    this::executePass5cLumenGi
+                );
+            }
         }
         graphExecutor.registerPass(
             PASS_6A_RESOLVE,
@@ -4923,7 +5429,18 @@ public final class MvpRenderPipeline implements AutoCloseable {
                 this::executePass8ForwardPhase4
             );
         }
-        if (p5Active && taauDrsEnabled) {
+        if (lumenActive && p3Active && p5Active) {
+            graphExecutor.registerPass(
+                PASS_8B_LUMEN_FROXEL,
+                List.of(
+                    ResourceAccess.read(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE),
+                    ResourceAccess.read(RES_DEPTH, ResourceAccess.ResourceStage.TEXTURE_FETCH),
+                    ResourceAccess.write(RES_HDR_COLOR, ResourceAccess.ResourceStage.IMAGE)
+                ),
+                this::executePass8bLumenFroxel
+            );
+        }
+        if (p5Active && (taauDrsEnabled || lumenActive)) {
             graphExecutor.registerPass(
                 PASS_9A_PHASE5_TAAU_BLOOM,
                 List.of(
@@ -5746,6 +6263,16 @@ public final class MvpRenderPipeline implements AutoCloseable {
             deleteProgramIfValid(voxelClipmapRaymarchProgram);
             deleteProgramIfValid(taauResolveProgram);
             deleteProgramIfValid(bloomTonemapProgram);
+            deleteProgramIfValid(lumenShadowAoProgram);
+            deleteProgramIfValid(lumenVoxelGiProgram);
+            deleteProgramIfValid(lumenGiDenoiseProgram);
+            deleteProgramIfValid(lumenFroxelInjectProgram);
+            deleteProgramIfValid(lumenFroxelScatterProgram);
+            deleteProgramIfValid(lumenFroxelApplyProgram);
+            deleteProgramIfValid(lumenBloomDownProgram);
+            deleteProgramIfValid(lumenBloomUpProgram);
+            deleteProgramIfValid(lumenExposureHistProgram);
+            deleteProgramIfValid(lumenExposureAdaptProgram);
             deleteProgramIfValid(resolveMvpProgram);
             resolveMvpProgram = 0;
             deleteProgramIfValid(resolveTileMultiBucketProgram);
@@ -5782,6 +6309,7 @@ public final class MvpRenderPipeline implements AutoCloseable {
             lastShadowAoTexId = 0;
             profiler.close();
             nearestClampSampler.close();
+            linearClampSampler.close();
             linearRepeatSampler.close();
             nearestMipmapNearestClampSampler.close();
             nearestMipmapLinearClampSampler.close();
@@ -5806,6 +6334,10 @@ public final class MvpRenderPipeline implements AutoCloseable {
             voxelClipmapCache.close();
             clipmapColumnBuffer.close();
             skyLutTex.close();
+            atmosTransmittanceTex.close();
+            atmosMultiScatterTex.close();
+            lumenExposureBuffer.close();
+            closeLumenTextures();
             closePhase5ResolutionTextures();
             voxelMaskManager.close();
             clusteredLightManager.close();

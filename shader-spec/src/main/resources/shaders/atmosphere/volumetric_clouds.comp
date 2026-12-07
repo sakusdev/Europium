@@ -15,6 +15,11 @@ layout(r11f_g11f_b10f, binding = 5) uniform image2D u_HdrImage;
 
 layout(location = 0) uniform uint u_CloudReset;
 
+#ifdef EUROPIUM_LUMEN
+layout(binding = 6) uniform sampler2D u_AtmosTransmittanceLut;
+#include "include/atmosphere_common.glsl"
+#endif
+
 #ifdef IRIS_SHADERPACK_SKY_SHADE
 #include "shaderpack/sky_shade.glsl"
 #endif

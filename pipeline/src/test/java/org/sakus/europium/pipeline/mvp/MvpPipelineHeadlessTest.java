@@ -5488,6 +5488,211 @@ class MvpPipelineHeadlessTest {
     }
 
     @Test
+    void europiumLumenPhotorealPipelineRendersCleanlyOnGl46(@TempDir Path tempDir) throws Exception {
+        assertTrue(ShaderPackLoader.BUILTIN_ORIGINAL_PACK_IDS.contains("europium-lumen"));
+        ClassLoader cl = MvpPipelineHeadlessTest.class.getClassLoader();
+        LoadedShaderPack lumenPack = ShaderPackLoader.loadFromClasspath("europium-lumen", cl);
+        assertNotNull(lumenPack, "Missing classpath shaderpack: europium-lumen");
+
+        GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
+        errorCallback.set();
+        boolean glfwInit = GLFW.glfwInit();
+        Assumptions.assumeTrue(glfwInit, "GLFW failed to initialize in this environment");
+
+        long window = 0L;
+        try {
+            GLFW.glfwDefaultWindowHints();
+            GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 4);
+            GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 6);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
+            GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_DEBUG_CONTEXT, GLFW.GLFW_TRUE);
+
+            window = GLFW.glfwCreateWindow(WIDTH, HEIGHT, "europium-lumen-test", 0L, 0L);
+            Assumptions.assumeTrue(window != 0L, "OpenGL 4.6 Core context unavailable in this environment");
+
+            GLFW.glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+
+            try (GlDebugMessenger debugMessenger = new GlDebugMessenger(true)) {
+                Path cacheDir = tempDir.resolve("lumen-shader-cache");
+                double camX = 8.0, camY = 70.0, camZ = 18.0;
+                float[] view = new float[16];
+                float[] proj = new float[16];
+                CameraRelativeFrameState.buildLookDirectionViewMatrix(0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, view);
+                CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                    (float) Math.toRadians(70.0), (float) WIDTH / (float) HEIGHT, 0.05f, 512.0f, proj
+                );
+
+                try (
+                    GlTexture2D blockAtlas = createSyntheticBlockAtlas();
+                    GlTexture2D vanillaColorTex = new GlTexture2D();
+                    GlTexture2D vanillaDepthTex = new GlTexture2D();
+                    GlFramebuffer vanillaFbo = new GlFramebuffer();
+                    GlTexture2D benchColorTex = new GlTexture2D();
+                    GlTexture2D benchDepthTex = new GlTexture2D();
+                    GlFramebuffer benchFbo = new GlFramebuffer()
+                ) {
+                    setupVanillaTarget(vanillaColorTex, vanillaDepthTex, vanillaFbo);
+                    final int benchW = 1920;
+                    final int benchH = 1181;
+                    benchColorTex.allocateImmutable(1, GL11C.GL_RGBA8, benchW, benchH);
+                    benchColorTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    benchColorTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    benchDepthTex.allocateImmutable(1, GL30C.GL_DEPTH_COMPONENT32F, benchW, benchH);
+                    benchDepthTex.setFilter(GL11C.GL_NEAREST, GL11C.GL_NEAREST);
+                    benchDepthTex.setWrap(GL12C.GL_CLAMP_TO_EDGE, GL12C.GL_CLAMP_TO_EDGE);
+                    benchFbo.attachTexture(GL30C.GL_COLOR_ATTACHMENT0, benchColorTex, 0);
+                    benchFbo.attachTexture(GL30C.GL_DEPTH_ATTACHMENT, benchDepthTex, 0);
+                    benchFbo.setDrawBuffer(GL30C.GL_COLOR_ATTACHMENT0);
+                    benchFbo.assertComplete();
+
+                    ByteBuffer colorReadback = MemoryUtil.memAlloc(WIDTH * HEIGHT * 4);
+                    FloatBuffer clearColorBuf = MemoryUtil.memAllocFloat(4);
+                    FloatBuffer clearDepthBuf = MemoryUtil.memAllocFloat(1);
+                    clearColorBuf.put(0, SKY_R).put(1, SKY_G).put(2, SKY_B).put(3, 1.0f);
+                    clearDepthBuf.put(0, 1.0f);
+                    try {
+                        MvpRenderPipeline.Config base = MvpRenderPipeline.Config.defaults();
+                        MvpRenderPipeline.Config lumenCfg = new MvpRenderPipeline.Config(
+                            base.maxSections(),
+                            base.maxMaterials(),
+                            base.maxAxisQuads(),
+                            base.maxSubVoxelQuads(),
+                            base.maxClusters(),
+                            base.stagingSlotBytes(),
+                            cacheDir,
+                            true
+                        ).withShaderPack(lumenPack);
+
+                        try (MvpRenderPipeline pipeline = new MvpRenderPipeline(WIDTH, HEIGHT, lumenCfg)) {
+                            assertTrue(pipeline.isLumenPhotorealActive());
+                            pipeline.setHybridShadowsEnabled(true);
+                            pipeline.setAtmosphereCloudsEnabled(true);
+                            pipeline.setClusteredLightsEnabled(true);
+                            pipeline.setTranslucentPassEnabled(true);
+                            pipeline.setMotionVrsEnabled(true);
+                            pipeline.setTaauDrsEnabled(true);
+                            pipeline.setProfilingEnabled(true);
+
+                            int matRed = pipeline.materialRegistry().registerAtlasSprite(
+                                "test:opaque_red", 0.0f, 0.0f, 0.5f, 0.5f, 0.0f
+                            );
+                            int secId = pipeline.sectionTable().loadSection(
+                                0, 4, 0, SectionInfoLayout.encodeUniformLightEntry(15, 2)
+                            );
+
+                            long solidMaskPtr = MemoryUtil.nmemCalloc(1L, VoxelSectionMaskLayout.SIZE_BYTES);
+                            long approxMaskPtr = MemoryUtil.nmemCalloc(1L, VoxelSectionMaskLayout.SIZE_BYTES);
+                            long qPtr = MemoryUtil.nmemAlloc(PackedAxisQuadLayout.SIZE_BYTES);
+                            try {
+                                for (int bz = 6; bz <= 9; bz++) {
+                                    for (int by = 8; by <= 10; by++) {
+                                        VoxelSectionMaskLayout.setVoxel(solidMaskPtr, 10, by, bz, true);
+                                        VoxelSectionMaskLayout.setVoxel(approxMaskPtr, 10, by, bz, true);
+                                    }
+                                }
+                                pipeline.uploadSectionVoxelMasks(secId, solidMaskPtr, approxMaskPtr);
+                                PackedAxisQuadLayout.write(qPtr, 2, 4, 4, 12, 8, 3, false, 0, matRed, 0, secId, 0);
+                                pipeline.uploadAxisQuads(secId, qPtr, 1, false, 3, false, 2f, 4f, 5f, 14f, 12f, 5f);
+                            } finally {
+                                MemoryUtil.nmemFree(solidMaskPtr);
+                                MemoryUtil.nmemFree(approxMaskPtr);
+                                MemoryUtil.nmemFree(qPtr);
+                            }
+
+                            for (int f = 0; f < 5; f++) {
+                                clearColorBuf.position(0).limit(4);
+                                clearDepthBuf.position(0).limit(1);
+                                GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                                GL45C.glClearNamedFramebufferfv(vanillaFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                                pipeline.frameState().updateFromMatrices(camX, camY, camZ, camX, camY, camZ, view, view, proj);
+                                pipeline.frameState().setLightingAndTiming(
+                                    0.35f, 0.78f, 0.52f, 1.0f, 0.0f, 0.0f, WIDTH, HEIGHT, 6000 + f, 0.0f, 1.0f, f
+                                );
+                                pipeline.environmentState().setSkyAndWeather(0.45f, 0.65f, 0.95f, 0.0f, 0.65f, 0.78f, 0.96f, 0.0f, 0.0f);
+                                pipeline.environmentState().setCelestialAndDimension(1.0f, 0.95f, 0.88f, 0.25f, -0.35f, -0.78f, -0.52f, 0.0f, 0.0f);
+                                pipeline.renderFrame(vanillaFbo.id(), WIDTH, HEIGHT, blockAtlas.id());
+                            }
+                            GL11C.glFinish();
+
+                            colorReadback.clear();
+                            GL45C.glGetTextureImage(vanillaColorTex.id(), 0, GL11C.GL_RGBA, GL11C.GL_UNSIGNED_BYTE, colorReadback);
+                            int cx = findSamplePixel(colorReadback, WIDTH, HEIGHT, WIDTH / 2, WIDTH / 2, HEIGHT / 2, HEIGHT / 2);
+                            int r = colorReadback.get(cx) & 0xFF;
+                            int g = colorReadback.get(cx + 1) & 0xFF;
+                            int b = colorReadback.get(cx + 2) & 0xFF;
+                            assertTrue(r > 80 && r > b, "europium-lumen should render bright sunlit red quad, got rgb=(" + r + "," + g + "," + b + ")");
+
+                            // Check upper sky pixel (top-left in OpenGL bottom-up coordinates) has physical Rayleigh blue sky
+                            int topSkyIdx = ((HEIGHT - 2) * WIDTH + 2) * 4;
+                            int skyR = colorReadback.get(topSkyIdx) & 0xFF;
+                            int skyG = colorReadback.get(topSkyIdx + 1) & 0xFF;
+                            int skyB = colorReadback.get(topSkyIdx + 2) & 0xFF;
+                            System.out.printf("LUMEN sample quadRgb=(%d,%d,%d) topSkyRgb=(%d,%d,%d)%n", r, g, b, skyR, skyG, skyB);
+                            assertTrue(skyB > skyR + 15 && skyB > 45, "Physical upper sky must be vividly blue, got rgb=(" + skyR + "," + skyG + "," + skyB + ")");
+
+                            // 1920x1181 GPU timing probe on current hardware
+                            float[] benchProj = new float[16];
+                            CameraRelativeFrameState.buildVanillaPerspectiveMatrix(
+                                (float) Math.toRadians(70.0), (float) benchW / (float) benchH, 0.05f, 512.0f, benchProj
+                            );
+                            for (int f = 0; f < 10; f++) {
+                                clearColorBuf.position(0).limit(4);
+                                clearDepthBuf.position(0).limit(1);
+                                GL45C.glClearNamedFramebufferfv(benchFbo.id(), GL11C.GL_COLOR, 0, clearColorBuf);
+                                GL45C.glClearNamedFramebufferfv(benchFbo.id(), GL11C.GL_DEPTH, 0, clearDepthBuf);
+                                pipeline.frameState().updateFromMatrices(camX, camY, camZ, camX, camY, camZ, view, view, benchProj);
+                                pipeline.frameState().setLightingAndTiming(
+                                    0.35f, 0.78f, 0.52f, 1.0f, 0.0f, 0.0f, benchW, benchH, 6010 + f, 0.0f, 1.0f, 10 + f
+                                );
+                                pipeline.renderFrame(benchFbo.id(), benchW, benchH, blockAtlas.id());
+                                pipeline.profiler().pollAvailableResults();
+                            }
+                            GL11C.glFinish();
+                            pipeline.profiler().pollAvailableResults();
+                            double totalGpuMs = pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_5A_HYBRID_SHADOW)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_5C_LUMEN_GI)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_7_PHASE5_ATMOS_CLIPMAP)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_8B_LUMEN_FROXEL)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_9A_PHASE5_TAAU_BLOOM)
+                                + pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE);
+                            System.out.printf(
+                                "LUMEN 1920x1181 GPU profile (ms): p5a_shadow=%.3f p5c_gi=%.3f p6a_res=%.3f p7_sky_cloud=%.3f p8b_froxel=%.3f p9a_taau_bloom=%.3f p9_comp=%.3f total_lumen=%.3f%n",
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_5A_HYBRID_SHADOW),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_5C_LUMEN_GI),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_6A_RESOLVE),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_7_PHASE5_ATMOS_CLIPMAP),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_8B_LUMEN_FROXEL),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_9A_PHASE5_TAAU_BLOOM),
+                                pipeline.profiler().getLastPassTimeMs(MvpRenderPipeline.PASS_9_COMPOSITE),
+                                totalGpuMs
+                            );
+
+                            // Hot-reload back to default safely
+                            pipeline.reloadShaderPack(null);
+                            assertFalse(pipeline.isLumenPhotorealActive());
+                        }
+                    } finally {
+                        MemoryUtil.memFree(colorReadback);
+                        MemoryUtil.memFree(clearColorBuf);
+                        MemoryUtil.memFree(clearDepthBuf);
+                    }
+                }
+                assertEquals(0, debugMessenger.highOrMediumCount(),
+                    "Expected 0 HIGH/MEDIUM GL_KHR_debug errors on europium-lumen, got: " + debugMessenger.recentMessages());
+            }
+        } finally {
+            if (window != 0L) {
+                GLFW.glfwDestroyWindow(window);
+            }
+            GLFW.glfwTerminate();
+            errorCallback.free();
+        }
+    }
+
+    @Test
     void fusedDirectResolveMatchesSplitComputeResolveOutput() throws Exception {
         GLFWErrorCallback errorCallback = GLFWErrorCallback.createPrint(System.err);
         errorCallback.set();

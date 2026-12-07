@@ -20,6 +20,12 @@ layout(binding = 9) uniform sampler2DArray u_Bucket4;
 #endif
 layout(binding = 10) uniform usampler3D u_SectionGrid;
 layout(binding = 11) uniform sampler2D u_ShadowAoTex;
+#ifdef EUROPIUM_LUMEN
+layout(binding = 12) uniform sampler2D u_LumenGiTex;
+layout(binding = 13) uniform sampler2D u_SkyLutTex;
+layout(binding = 14) uniform sampler2D u_AtmosTransmittanceLut;
+#include "include/atmosphere_common.glsl"
+#endif
 
 layout(std430, binding = 0) readonly buffer SectionTableBuffer {
     SectionInfo b_Sections[];
@@ -407,7 +413,68 @@ vec3 resolveVisiblePixel(ivec2 pixel, ivec2 dims, float depth) {
     float fluidType = u_Env.eyeAndDimension.z;
     float sunLitWeight = light01.x * smoothstep(0.15, 0.55, clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0));
 
-#ifdef IRIS_SHADERPACK_SURFACE_SHADE
+#ifdef EUROPIUM_LUMEN
+    vec3 albedoSrgb = texel.rgb * tint;
+    vec3 albedoLin = pow(clamp(albedoSrgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+    vec3 worldPos = vec3(sec.origin) + localHit;
+    float skyBrightness = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
+    float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
+    vec3 sunDir = (sunLen > 1e-4) ? (u_Frame.sunDirAndIntensity.xyz / sunLen) : vec3(0.0, 1.0, 0.0);
+    vec2 shadowAo = (u_BiomeRingParams.w > 0.5)
+        ? texelFetch(u_ShadowAoTex, pixel, 0).rg
+        : vec2(1.0, 1.0);
+    vec2 uvScreen = (vec2(pixel) + 0.5) / vec2(max(dims, ivec2(1)));
+    vec4 lumenGi = textureLod(u_LumenGiTex, uvScreen, 0.0);
+
+    // Subtle zero-VRAM procedural micro-bump gradient from adjacent sprite texels (close-up relief)
+    vec2 microGrad = vec2(0.0);
+    if (!effectiveIsCutout && !emissive && !noShade && dot(camRelHit, camRelHit) < 1444.0) {
+        bool arrBacked = ((mat.pbrFlags & 1u) != 0u) && (mat.bucketID < 5u);
+        vec2 tSize = arrBacked ? vec2(float(16u << min(mat.bucketID, 4u))) : vec2(textureSize(u_BlockAtlas, 0));
+        vec2 du = vec2(1.0 / 16.0, 0.0);
+        vec2 dv = vec2(0.0, 1.0 / 16.0);
+        vec2 uvX = arrBacked ? clamp(tileUv + du, 0.0, 1.0) : mapAtlasUvClamped(tileUv + du, mat.atlasUvRect, tSize, 0.0);
+        vec2 uvY = arrBacked ? clamp(tileUv + dv, 0.0, 1.0) : mapAtlasUvClamped(tileUv + dv, mat.atlasUvRect, tSize, 0.0);
+        float l0 = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+        float lx = dot(sampleMaterialTexel(arrBacked, mat.bucketID, uvX, layer0, 0.0).rgb, vec3(0.299, 0.587, 0.114));
+        float ly = dot(sampleMaterialTexel(arrBacked, mat.bucketID, uvY, layer0, 0.0).rgb, vec3(0.299, 0.587, 0.114));
+        microGrad = vec2(l0 - lx, l0 - ly);
+    }
+
+    vec3 finalRgb = europiumLumenShadeSurface(
+        albedoLin,
+        normal,
+        microGrad,
+        camRelHit,
+        worldPos,
+        effectiveLight01,
+        emissive,
+        noShade,
+        effectiveIsCutout,
+        isPromotedLeaf,
+        tintType,
+        skyBrightness,
+        sunDir,
+        shadowAo,
+        lumenGi,
+        dynLight,
+        heldTintCol,
+        heldTintWeight,
+        heldBlkLevel
+    );
+    if (nightVis > 0.01) {
+        finalRgb = max(finalRgb, albedoLin * (0.48 * nightVis));
+    }
+    if (fluidType > 0.5 && fluidType < 1.5) {
+        float uwDist = length(camRelHit);
+        float uwFog = 1.0 - exp(-uwDist * 0.032);
+        finalRgb = mix(finalRgb, vec3(0.03, 0.14, 0.30) * skyBrightness, clamp(uwFog, 0.0, 0.78));
+    } else if (fluidType >= 1.5 && fluidType < 2.5) {
+        float lavaFog = 1.0 - exp(-length(camRelHit) * 0.28);
+        finalRgb = mix(finalRgb, vec3(0.85, 0.22, 0.04), clamp(lavaFog, 0.0, 0.92));
+    }
+    return max(finalRgb, vec3(0.0));
+#elif defined(IRIS_SHADERPACK_SURFACE_SHADE)
     vec3 albedoSrgb = texel.rgb * tint;
     vec3 albedoLin = pow(clamp(albedoSrgb, vec3(0.0), vec3(1.0)), vec3(2.2));
     vec3 worldPos = vec3(sec.origin) + localHit;

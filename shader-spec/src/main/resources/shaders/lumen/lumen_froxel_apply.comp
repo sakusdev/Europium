@@ -1,0 +1,58 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/atmosphere_common.glsl"
+
+// Europium Lumen Pass 8b-3: Applies Trilinear 3D Froxel Scattering + Distant Aerial Perspective
+// over scene geometry without washing out close blocks or sky pixels.
+// Binding check: 0 SSBO, 4 Compute Tex/Img units <= 16.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_DepthBuffer;
+layout(binding = 1) uniform sampler3D u_FroxelIntegrated;
+layout(binding = 2) uniform sampler2D u_AtmosTransmittanceLut;
+layout(r11f_g11f_b10f, binding = 3) uniform image2D u_HdrImage;
+
+const float FROXEL_NEAR = 0.5;
+const float FROXEL_FAR = 140.0;
+
+void main() {
+    ivec2 dims = imageSize(u_HdrImage);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= dims.x || px.y >= dims.y) {
+        return;
+    }
+
+    float depth = texelFetch(u_DepthBuffer, px, 0).r;
+    if (depth <= 0.0) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+    vec4 h = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec3 camRel = h.xyz / h.w;
+    float dist = length(camRel);
+
+    float slice = clamp(log(max(dist, FROXEL_NEAR) / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR), 0.0, 1.0);
+    vec4 froxel = textureLod(u_FroxelIntegrated, vec3(uv, slice), 0.0);
+
+    vec3 hdr = imageLoad(u_HdrImage, px).rgb;
+    vec3 fogged = hdr * clamp(froxel.a, 0.05, 1.0) + froxel.rgb;
+
+    // Subtle Rayleigh/Mie aerial perspective haze beyond 110m (Overworld only)
+    float dimId = u_Env.eyeAndDimension.w;
+    float fluid = u_Env.eyeAndDimension.z;
+    if (abs(dimId) < 0.5 && fluid < 0.5 && dist > 110.0) {
+        vec3 rawSun = u_Frame.sunDirAndIntensity.xyz;
+        vec3 sunDir = (length(rawSun) > 1e-4) ? normalize(rawSun) : vec3(0.35, 0.85, 0.39);
+        float rain = clamp(u_Env.skyColorAndRain.w, 0.0, 1.0);
+        vec3 trans = (sunDir.y > -0.05) ? sampleAtmosTransmittance(u_AtmosTransmittanceLut, ATMOS_R_GROUND + 0.06, sunDir.y) : vec3(0.0);
+        float dayMix = smoothstep(-0.08, 0.28, sunDir.y);
+        vec3 hazeCol = mix(vec3(0.015, 0.025, 0.055), vec3(0.36, 0.56, 0.88) * mix(vec3(1.15, 0.72, 0.45), vec3(1.0), smoothstep(0.0, 0.35, max(sunDir.y, 0.0))) + trans * 0.25, dayMix);
+        hazeCol = mix(hazeCol, vec3(0.28, 0.31, 0.36) * max(dayMix, 0.15), rain * 0.75);
+        float aerial = clamp(1.0 - exp(-(dist - 110.0) * 0.0022), 0.0, 0.42);
+        fogged = mix(fogged, hazeCol, aerial);
+    }
+
+    imageStore(u_HdrImage, px, vec4(max(fogged, vec3(0.0)), 1.0));
+}

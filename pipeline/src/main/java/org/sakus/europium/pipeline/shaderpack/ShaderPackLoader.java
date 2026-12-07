@@ -25,6 +25,10 @@ import java.util.zip.ZipFile;
 public final class ShaderPackLoader {
     public static final String MANIFEST_FILE = "pipeline.json";
 
+    public static final List<String> BUILTIN_ORIGINAL_PACK_IDS = List.of(
+        "europium-lumen"
+    );
+
     public static final List<String> BUILTIN_OSS_PACK_IDS = List.of(
         "makeup-ultra-fast",
         "mellow",
@@ -182,7 +186,7 @@ public final class ShaderPackLoader {
     }
 
     public static List<String> listAvailablePackIds(List<Path> searchDirs, ClassLoader cl) {
-        Set<String> ids = new LinkedHashSet<>(BUILTIN_OSS_PACK_IDS);
+        Set<String> extraIds = new LinkedHashSet<>(BUILTIN_OSS_PACK_IDS);
         if (searchDirs != null) {
             for (Path dir : searchDirs) {
                 if (dir == null || !Files.isDirectory(dir)) {
@@ -192,18 +196,22 @@ public final class ShaderPackLoader {
                     children.forEach(p -> {
                         String name = p.getFileName().toString();
                         if (Files.isDirectory(p) && Files.isRegularFile(p.resolve(MANIFEST_FILE))) {
-                            ids.add(name);
+                            extraIds.add(name);
                         } else if (Files.isRegularFile(p) && name.toLowerCase().endsWith(".zip")) {
-                            ids.add(name.substring(0, name.length() - 4));
+                            extraIds.add(name.substring(0, name.length() - 4));
                         }
                     });
                 } catch (IOException ignored) {
                 }
             }
         }
-        List<String> sorted = new ArrayList<>(ids);
-        Collections.sort(sorted);
-        return Collections.unmodifiableList(sorted);
+        List<String> sortedExtras = new ArrayList<>(extraIds);
+        sortedExtras.removeAll(BUILTIN_ORIGINAL_PACK_IDS);
+        Collections.sort(sortedExtras);
+        List<String> combined = new ArrayList<>(BUILTIN_ORIGINAL_PACK_IDS.size() + sortedExtras.size());
+        combined.addAll(BUILTIN_ORIGINAL_PACK_IDS);
+        combined.addAll(sortedExtras);
+        return Collections.unmodifiableList(combined);
     }
 
     public static boolean isDefaultPackSpec(String packSpec) {

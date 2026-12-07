@@ -1,0 +1,293 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/lighting_common.glsl"
+
+// Europium Lumen Pass 5a: Amanatides-Woo 4x4x4 Brick-Skip Voxel DDA + Soft Penumbra +
+// 16-Tap Vogel-Disk Shadow Map PCF + Screen-Space Contact Shadow + Horizon GTAO.
+// Preserves Pass 5a limits: 3 SSBOs <= 8, 5 Compute Tex/Img units <= 16, 0 sampler arrays.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, binding = 1) uniform ShadowUBO {
+    mat4 u_LightViewProj;
+    vec4 u_ShadowParams;
+};
+
+layout(binding = 0) uniform sampler2D u_DepthBuffer;
+layout(binding = 1) uniform sampler2D u_NormalTex;
+layout(binding = 2) uniform usampler3D u_SectionGrid;
+layout(binding = 3) uniform sampler2D u_ShadowMap;
+layout(rg16f, binding = 4) writeonly uniform image2D u_ShadowAoOut;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer VoxelSolidMaskBuffer {
+    uvec2 b_SolidMaskWords[];
+};
+
+layout(std430, binding = 2) readonly buffer VoxelApproxMaskBuffer {
+    uvec2 b_ApproxMaskWords[];
+};
+
+layout(location = 0) uniform ivec4 u_SectionGridMask;
+
+float lumenIgn(ivec2 px, uint frameIdx) {
+    vec2 f = vec2(px) + 5.588238 * float(frameIdx & 63u);
+    return fract(52.9829189 * fract(dot(f, vec2(0.06711056, 0.00583715))));
+}
+
+uint morton4x4x4(ivec3 c) {
+    uint mx = uint(c.x & 3);
+    uint my = uint(c.y & 3);
+    uint mz = uint(c.z & 3);
+    mx = (mx | (mx << 2u)) & 0x9u;
+    my = (my | (my << 2u)) & 0x9u;
+    mz = (mz | (mz << 2u)) & 0x9u;
+    return mx | (my << 1u) | (mz << 2u);
+}
+
+bool testMaskBit64(uvec2 word, uint bitIdx) {
+    return (bitIdx < 32u) ? (((word.x >> bitIdx) & 1u) != 0u) : (((word.y >> (bitIdx - 32u)) & 1u) != 0u);
+}
+
+uint lookupSectionId(ivec3 secCoord) {
+    ivec3 gridCoord = secCoord & u_SectionGridMask.xyz;
+    uint sid = texelFetch(u_SectionGrid, gridCoord, 0).r;
+    if (sid != 0u && all(equal(b_Sections[sid].origin, secCoord << 4))) {
+        return sid;
+    }
+    return 0u;
+}
+
+bool sampleBrickSummaryNonEmpty(uint sectionID, ivec3 localVoxel, bool useApprox) {
+    uint base = sectionID * 65u;
+    uint brickIdx = morton4x4x4(localVoxel >> 2);
+    uvec2 summary = useApprox ? b_ApproxMaskWords[base] : b_SolidMaskWords[base];
+    return testMaskBit64(summary, brickIdx);
+}
+
+bool sampleCellOccupied(uint sectionID, ivec3 localVoxel, bool useApprox) {
+    uint base = sectionID * 65u;
+    uint brickIdx = morton4x4x4(localVoxel >> 2);
+    uint cellIdx = morton4x4x4(localVoxel & 3);
+    uvec2 brick = useApprox ? b_ApproxMaskWords[base + 1u + brickIdx] : b_SolidMaskWords[base + 1u + brickIdx];
+    return testMaskBit64(brick, cellIdx);
+}
+
+// Amanatides-Woo exact 3D Voxel DDA with 4x4x4 empty-brick skipping (zero light leaks).
+float traceBrickSkipDda(vec3 camRelStart, vec3 normal, vec3 rayDir, float maxDist, bool useApprox) {
+    if (u_SectionGridMask.w == 0) {
+        return 1.0;
+    }
+    vec3 startWorld = vec3(u_Frame.camBlock) + u_Frame.camFrac + camRelStart + normal * 0.06 + rayDir * 0.04;
+    vec3 safeDir = vec3(
+        abs(rayDir.x) > 1e-5 ? rayDir.x : (rayDir.x >= 0.0 ? 1e-5 : -1e-5),
+        abs(rayDir.y) > 1e-5 ? rayDir.y : (rayDir.y >= 0.0 ? 1e-5 : -1e-5),
+        abs(rayDir.z) > 1e-5 ? rayDir.z : (rayDir.z >= 0.0 ? 1e-5 : -1e-5)
+    );
+    vec3 invDir = 1.0 / safeDir;
+    ivec3 stepSign = ivec3(safeDir.x >= 0.0 ? 1 : -1, safeDir.y >= 0.0 ? 1 : -1, safeDir.z >= 0.0 ? 1 : -1);
+
+    float t = 0.0;
+    ivec3 prevSecCoord = ivec3(0x7FFFFFFF);
+    uint cachedSecId = 0u;
+
+    for (int iter = 0; iter < 42; iter++) {
+        if (t >= maxDist) {
+            break;
+        }
+        vec3 p = startWorld + safeDir * t;
+        ivec3 wv = ivec3(floor(p));
+        ivec3 secCoord = wv >> 4;
+        if (!all(equal(secCoord, prevSecCoord))) {
+            prevSecCoord = secCoord;
+            cachedSecId = lookupSectionId(secCoord);
+        }
+
+        if (cachedSecId == 0u) {
+            ivec3 secMin = secCoord << 4;
+            ivec3 secBound = secMin + ivec3(stepSign.x > 0 ? 16 : 0, stepSign.y > 0 ? 16 : 0, stepSign.z > 0 ? 16 : 0);
+            vec3 tSec = (vec3(secBound) - startWorld) * invDir;
+            float tExit = min(min(tSec.x, tSec.y), tSec.z);
+            t = max(t + 0.25, tExit + 0.002);
+            continue;
+        }
+
+        ivec3 localVoxel = wv & 15;
+        if (!sampleBrickSummaryNonEmpty(cachedSecId, localVoxel, useApprox)) {
+            ivec3 brickBase = wv & ~3;
+            ivec3 brickBound = brickBase + ivec3(stepSign.x > 0 ? 4 : 0, stepSign.y > 0 ? 4 : 0, stepSign.z > 0 ? 4 : 0);
+            vec3 tBrick = (vec3(brickBound) - startWorld) * invDir;
+            float tExit = min(min(tBrick.x, tBrick.y), tBrick.z);
+            t = max(t + 0.15, tExit + 0.002);
+            continue;
+        }
+
+        if (sampleCellOccupied(cachedSecId, localVoxel, useApprox)) {
+            if (t > 0.15) {
+                return smoothstep(0.0, 2.5, t) * 0.08;
+            }
+        }
+
+        ivec3 cellBound = wv + ivec3(stepSign.x > 0 ? 1 : 0, stepSign.y > 0 ? 1 : 0, stepSign.z > 0 ? 1 : 0);
+        vec3 tCell = (vec3(cellBound) - startWorld) * invDir;
+        float tExit = min(min(tCell.x, tCell.y), tCell.z);
+        t = max(t + 0.05, tExit + 0.0015);
+    }
+    return 1.0;
+}
+
+float sampleShadowMapVogel(vec3 camRel, vec3 normal, float rotAngle) {
+    vec3 biasedRel = camRel + normal * 0.075;
+    vec4 smClip = u_LightViewProj * vec4(biasedRel, 1.0);
+    vec2 smUv = smClip.xy * 0.5 + 0.5;
+    if (smUv.x <= 0.0 || smUv.x >= 1.0 || smUv.y <= 0.0 || smUv.y >= 1.0 || smClip.z <= 0.0 || smClip.z >= 1.0) {
+        return 1.0;
+    }
+
+    vec2 texel = 1.0 / vec2(max(textureSize(u_ShadowMap, 0), ivec2(1)));
+    float orthoExtent = max(u_ShadowParams.y, 32.0);
+    float baseRadius = 2.4 * (64.0 / orthoExtent);
+    float bias = 0.0009;
+
+    // 4-tap blocker search for soft PCSS penumbra radius
+    float avgBlocker = 0.0;
+    float blockers = 0.0;
+    vec2 bOff[4] = vec2[4](vec2(-2.5, 0.0), vec2(2.5, 0.0), vec2(0.0, -2.5), vec2(0.0, 2.5));
+    for (int i = 0; i < 4; i++) {
+        float d = textureLod(u_ShadowMap, smUv + bOff[i] * texel * baseRadius, 0.0).r;
+        if (d > smClip.z + bias) {
+            avgBlocker += (d - smClip.z);
+            blockers += 1.0;
+        }
+    }
+    float penumbraScale = (blockers > 0.5) ? clamp(0.65 + (avgBlocker / blockers) * 28.0, 0.65, 3.2) : 0.65;
+    float radius = baseRadius * penumbraScale;
+
+    float lit = 0.0;
+    const float GOLDEN = 2.39996323;
+    for (int i = 0; i < 16; i++) {
+        float r = sqrt((float(i) + 0.5) / 16.0);
+        float th = float(i) * GOLDEN + rotAngle;
+        vec2 offset = vec2(cos(th), sin(th)) * (r * radius) * texel;
+        float smDepth = textureLod(u_ShadowMap, smUv + offset, 0.0).r;
+        lit += ((smClip.z + bias) >= smDepth) ? 1.0 : 0.0;
+    }
+    return lit / 16.0;
+}
+
+float traceContactShadow(vec3 camRel, vec3 sunDir) {
+    float vis = 1.0;
+    for (int i = 1; i <= 8; i++) {
+        float stepDist = float(i) * 0.11 + float(i * i) * 0.015;
+        vec3 sampleRel = camRel + sunDir * stepDist;
+        vec4 clip = u_Frame.currViewProj * vec4(sampleRel, 1.0);
+        if (clip.w <= 1e-4) {
+            break;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            break;
+        }
+        float sceneDepth = textureLod(u_DepthBuffer, uv, 0.0).r;
+        float delta = sceneDepth - ndc.z;
+        if (delta > 0.00010 && delta < 0.018) {
+            vis = 0.12;
+            break;
+        }
+    }
+    return vis;
+}
+
+vec3 reconstructCamRel(vec2 uv, float depth) {
+    vec4 h = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return h.xyz / h.w;
+}
+
+float computeHorizonGtao(vec2 uv, vec3 camRel, vec3 normal, float rotAngle) {
+    float dist = max(length(camRel), 0.25);
+    vec3 V = -camRel / dist;
+    float radiusUv = clamp(1.15 / dist, 0.008, 0.055);
+    float occ = 0.0;
+    const int DIRS = 4;
+    for (int d = 0; d < DIRS; d++) {
+        float ang = rotAngle + float(d) * 1.5707963;
+        vec2 dir2 = vec2(cos(ang), sin(ang));
+        float maxHorizon = 0.0;
+        for (int s = 1; s <= 3; s++) {
+            float frac = (float(s) + 0.25) / 3.25;
+            vec2 sUv = uv + dir2 * (radiusUv * frac);
+            if (sUv.x <= 0.001 || sUv.x >= 0.999 || sUv.y <= 0.001 || sUv.y >= 0.999) {
+                continue;
+            }
+            float sDepth = textureLod(u_DepthBuffer, sUv, 0.0).r;
+            if (sDepth <= 0.0) {
+                continue;
+            }
+            vec3 diff = reconstructCamRel(sUv, sDepth) - camRel;
+            float diffLen = length(diff);
+            if (diffLen < 0.04 || diffLen > 3.2) {
+                continue;
+            }
+            float horiz = dot(normal, diff / diffLen);
+            float falloff = clamp(1.0 - diffLen / 3.2, 0.0, 1.0);
+            maxHorizon = max(maxHorizon, max(horiz - 0.15, 0.0) * falloff);
+        }
+        occ += clamp(maxHorizon * 1.15, 0.0, 0.85);
+    }
+    float gtao = 1.0 - (occ / float(DIRS));
+    return clamp(gtao, 0.22, 1.0);
+}
+
+void main() {
+    ivec2 dims = imageSize(u_ShadowAoOut);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= dims.x || pixel.y >= dims.y) {
+        return;
+    }
+
+    float depth = texelFetch(u_DepthBuffer, pixel, 0).r;
+    if (depth <= 0.0) {
+        imageStore(u_ShadowAoOut, pixel, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 screenUv = (vec2(pixel) + 0.5) / vec2(dims);
+    vec3 camRel = reconstructCamRel(screenUv, depth);
+    vec3 normal = decodeOctNormal(texelFetch(u_NormalTex, pixel, 0).rg);
+
+    float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
+    vec3 rawSunDir = (sunLen > 1e-4) ? (u_Frame.sunDirAndIntensity.xyz / sunLen) : vec3(0.0, 1.0, 0.0);
+
+    float ign = lumenIgn(pixel, u_Frame.frameIndex);
+    float rot = ign * 6.2831853;
+    // Soft angular sun cone jitter for realistic voxel penumbra
+    vec3 tangent = normalize(cross(abs(rawSunDir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), rawSunDir));
+    vec3 bitangent = cross(rawSunDir, tangent);
+    float coneR = 0.016 * sqrt(fract(ign * 17.3));
+    vec3 sunRayDir = normalize(rawSunDir + (tangent * cos(rot) + bitangent * sin(rot)) * coneR);
+
+    float viewDist = length(camRel);
+    float ddaSolid = traceBrickSkipDda(camRel, normal, sunRayDir, 56.0, false);
+    float shadowSm = sampleShadowMapVogel(camRel, normal, rot);
+    float visNear = min(ddaSolid, shadowSm);
+
+    float sunVis;
+    float wFar = smoothstep(52.0, 72.0, viewDist);
+    if (wFar > 0.0) {
+        float ddaApprox = traceBrickSkipDda(camRel, normal, sunRayDir, 64.0, true);
+        sunVis = mix(visNear, ddaApprox, wFar);
+    } else {
+        sunVis = visNear;
+    }
+
+    float contactVis = traceContactShadow(camRel, rawSunDir);
+    sunVis = min(sunVis, contactVis);
+
+    float gtao = computeHorizonGtao(screenUv, camRel, normal, rot);
+    float ao = clamp(gtao * mix(0.68, 1.0, contactVis), 0.20, 1.0);
+    imageStore(u_ShadowAoOut, pixel, vec4(clamp(sunVis, 0.0, 1.0), ao, 0.0, 0.0));
+}

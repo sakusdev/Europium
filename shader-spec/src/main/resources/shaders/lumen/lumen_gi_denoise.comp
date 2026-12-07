@@ -1,0 +1,75 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/lighting_common.glsl"
+
+// Europium Lumen Pass 5c-2: Edge-Stopping A-Trous Spatial Bilateral Filter (Half-Res).
+// Preserves crisp block boundaries while smoothing multi-bounce GI Monte Carlo variance.
+// Binding check: 0 SSBO, 4 Compute Tex/Img units <= 16.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_GiIn;
+layout(binding = 1) uniform sampler2D u_DepthBuffer;
+layout(binding = 2) uniform sampler2D u_NormalTex;
+layout(rgba16f, binding = 3) writeonly uniform image2D u_GiOut;
+
+layout(location = 0) uniform int u_StepSize;
+
+float reconstructViewDist(vec2 uv, float depth) {
+    vec4 h = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return length(h.xyz / h.w);
+}
+
+void main() {
+    ivec2 giDims = imageSize(u_GiOut);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= giDims.x || px.y >= giDims.y) {
+        return;
+    }
+
+    ivec2 fullDims = max(textureSize(u_DepthBuffer, 0), ivec2(1));
+    ivec2 cFullPx = clamp(px * 2, ivec2(0), fullDims - 1);
+    float cDepth = texelFetch(u_DepthBuffer, cFullPx, 0).r;
+    vec4 cGi = texelFetch(u_GiIn, px, 0);
+    if (cDepth <= 0.0) {
+        imageStore(u_GiOut, px, cGi);
+        return;
+    }
+
+    vec2 cUv = (vec2(cFullPx) + 0.5) / vec2(fullDims);
+    float cDist = reconstructViewDist(cUv, cDepth);
+    vec3 cNormal = decodeOctNormal(texelFetch(u_NormalTex, cFullPx, 0).rg);
+    float cLuma = dot(cGi.rgb, vec3(0.2126, 0.7152, 0.0722));
+
+    const float kernel[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
+    vec4 sum = cGi;
+    float wSum = 1.0;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            ivec2 sPx = clamp(px + ivec2(dx, dy) * u_StepSize, ivec2(0), giDims - 1);
+            ivec2 sFullPx = clamp(sPx * 2, ivec2(0), fullDims - 1);
+            float sDepth = texelFetch(u_DepthBuffer, sFullPx, 0).r;
+            if (sDepth <= 0.0) {
+                continue;
+            }
+            vec2 sUv = (vec2(sFullPx) + 0.5) / vec2(fullDims);
+            float sDist = reconstructViewDist(sUv, sDepth);
+            vec3 sNormal = decodeOctNormal(texelFetch(u_NormalTex, sFullPx, 0).rg);
+            vec4 sGi = texelFetch(u_GiIn, sPx, 0);
+            float sLuma = dot(sGi.rgb, vec3(0.2126, 0.7152, 0.0722));
+
+            float wN = pow(max(dot(cNormal, sNormal), 0.0), 16.0);
+            float wD = exp(-abs(cDist - sDist) * 2.4 / max(cDist, 1.0));
+            float wL = exp(-abs(cLuma - sLuma) * 0.55);
+            float w = kernel[abs(dx)] * kernel[abs(dy)] * wN * wD * wL;
+            sum += sGi * w;
+            wSum += w;
+        }
+    }
+
+    imageStore(u_GiOut, px, sum / max(wSum, 1e-4));
+}

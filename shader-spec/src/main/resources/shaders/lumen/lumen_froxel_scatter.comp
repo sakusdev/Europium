@@ -1,0 +1,44 @@
+#version 460 core
+
+// Europium Lumen Pass 8b-2: Front-to-Back 3D Froxel Scattering Integration (160x90 x 64 Z-march).
+// Binding check: 0 SSBO, 2 Compute Tex/Img units <= 16.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler3D u_FroxelIn;
+layout(rgba16f, binding = 1) writeonly uniform image3D u_FroxelIntegratedOut;
+
+const float FROXEL_NEAR = 0.5;
+const float FROXEL_FAR = 140.0;
+
+void main() {
+    ivec3 dims = imageSize(u_FroxelIntegratedOut);
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= dims.x || xy.y >= dims.y) {
+        return;
+    }
+
+    vec3 accumScatter = vec3(0.0);
+    float accumTrans = 1.0;
+
+    float prevDist = FROXEL_NEAR;
+    for (int z = 0; z < dims.z; z++) {
+        float nextDist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, float(z + 1) / float(dims.z));
+        float sliceLen = max(nextDist - prevDist, 0.01);
+        prevDist = nextDist;
+
+        vec4 val = texelFetch(u_FroxelIn, ivec3(xy, z), 0);
+        vec3 inScat = max(val.rgb, vec3(0.0));
+        float sigmaT = max(val.a, 0.0);
+
+        float stepTrans = exp(-sigmaT * sliceLen);
+        vec3 sliceScat = (sigmaT > 1e-6)
+            ? (inScat * ((1.0 - stepTrans) / sigmaT))
+            : (inScat * sliceLen);
+
+        accumScatter += accumTrans * sliceScat;
+        accumTrans *= stepTrans;
+
+        imageStore(u_FroxelIntegratedOut, ivec3(xy, z), vec4(accumScatter, accumTrans));
+    }
+}

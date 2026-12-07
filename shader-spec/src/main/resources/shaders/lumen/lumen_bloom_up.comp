@@ -1,0 +1,55 @@
+#version 460 core
+
+// Europium Lumen Pass 9a: 9-Tap Tent Dual-Kawase Bloom Upsample + Auto-Exposure Combine.
+// When u_Params.z > 0.5 (final full-res combine), applies ExposureBuffer.exposure + adds bloom.
+// Binding check: 1 SSBO <= 8, 3 Compute Tex/Img units <= 16.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_LowMipTex;
+layout(binding = 1) uniform sampler2D u_BaseTex;
+layout(r11f_g11f_b10f, binding = 2) writeonly uniform image2D u_DstImg;
+
+layout(std430, binding = 0) readonly buffer ExposureBuffer {
+    uint b_Hist[256];
+    float b_AvgLum;
+    float b_Exposure;
+    uint _p0;
+    uint _p1;
+};
+
+// x = filterRadius, y = bloomStrength, z = finalCombine (0 or 1), w = exposureBias
+layout(location = 0) uniform vec4 u_Params;
+
+void main() {
+    ivec2 dstDims = imageSize(u_DstImg);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= dstDims.x || px.y >= dstDims.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dstDims);
+    vec2 lowTexel = u_Params.x / vec2(max(textureSize(u_LowMipTex, 0), ivec2(1)));
+
+    vec3 upsampled = vec3(0.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2(-1.0, -1.0) * lowTexel, 0.0).rgb * (1.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2( 0.0, -1.0) * lowTexel, 0.0).rgb * (2.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2( 1.0, -1.0) * lowTexel, 0.0).rgb * (1.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2(-1.0,  0.0) * lowTexel, 0.0).rgb * (2.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv,                                0.0).rgb * (4.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2( 1.0,  0.0) * lowTexel, 0.0).rgb * (2.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2(-1.0,  1.0) * lowTexel, 0.0).rgb * (1.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2( 0.0,  1.0) * lowTexel, 0.0).rgb * (2.0 / 16.0);
+    upsampled += textureLod(u_LowMipTex, uv + vec2( 1.0,  1.0) * lowTexel, 0.0).rgb * (1.0 / 16.0);
+
+    vec3 baseCol = textureLod(u_BaseTex, uv, 0.0).rgb;
+    vec3 combined;
+    if (u_Params.z > 0.5) {
+        float exposure = clamp(b_Exposure, 0.35, 3.2) * u_Params.w;
+        combined = (baseCol + upsampled * u_Params.y) * exposure;
+    } else {
+        combined = baseCol + upsampled * u_Params.y;
+    }
+
+    imageStore(u_DstImg, px, vec4(max(combined, vec3(0.0)), 1.0));
+}

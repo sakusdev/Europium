@@ -9,6 +9,13 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba16f, binding = 0) writeonly uniform image2D u_SkyLutOut;
 
+#ifdef EUROPIUM_LUMEN
+#define EUROPIUM_SKY_LUT_PASS 1
+layout(binding = 1) uniform sampler2D u_AtmosTransmittanceLut;
+layout(binding = 2) uniform sampler2D u_AtmosMultiScatterLut;
+#include "include/atmosphere_common.glsl"
+#endif
+
 #ifdef IRIS_SHADERPACK_SKY_SHADE
 #include "shaderpack/sky_shade.glsl"
 #endif

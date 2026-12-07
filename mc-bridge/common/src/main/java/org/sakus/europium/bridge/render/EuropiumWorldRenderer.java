@@ -1336,7 +1336,23 @@ public final class EuropiumWorldRenderer {
             if (!"default".equals(persistedId)) {
                 this.lastNonDefaultShaderPack = persistedId;
             }
-            if (loaded != null && wasDefault) {
+            boolean lumenPack = loaded != null && "1".equals(loaded.manifest().defines().get("EUROPIUM_LUMEN"));
+            if (lumenPack) {
+                cfg.setAtmosphereClouds(true);
+                cfg.setClusteredLights(true);
+                cfg.setHybridShadows(true);
+                cfg.setTranslucentPass(true);
+                cfg.setTaauDrs(true);
+                EuropiumBootstrap.setTranslucentPassEnabled(true);
+                if (active != null) {
+                    active.setAtmosphereCloudsEnabled(true);
+                    active.setClusteredLightsEnabled(true);
+                    active.setHybridShadowsEnabled(true);
+                    active.setMotionVrsEnabled(true);
+                    active.setTranslucentPassEnabled(true);
+                    active.setTaauDrsEnabled(true);
+                }
+            } else if (loaded != null && wasDefault) {
                 if (loaded.hasSkyShader()) {
                     cfg.setAtmosphereClouds(true);
                 }

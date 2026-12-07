@@ -1,0 +1,54 @@
+#version 460 core
+
+// Europium Lumen Pass 9a: 256-Bin Shared-Memory Center-Weighted Log2 Luminance Histogram.
+// Samples at 2x stride (half-res coverage) for minimal bandwidth overhead.
+// Binding check: 1 SSBO <= 8, 1 Compute Tex unit <= 16.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_HdrTex;
+
+layout(std430, binding = 0) buffer ExposureBuffer {
+    uint b_Hist[256];
+    float b_AvgLum;
+    float b_Exposure;
+    uint _p0;
+    uint _p1;
+};
+
+shared uint s_LocalHist[256];
+
+const float MIN_LOG_LUM = -6.0;
+const float INV_LOG_LUM_RANGE = 1.0 / 11.0; // [-6.0 .. +5.0]
+
+uint lumToBin(float lum) {
+    if (lum < 1e-4) {
+        return 0u;
+    }
+    float logLum = clamp((log2(lum) - MIN_LOG_LUM) * INV_LOG_LUM_RANGE, 0.0, 1.0);
+    return uint(clamp(logLum * 254.0 + 1.0, 1.0, 255.0));
+}
+
+void main() {
+    uint localIdx = gl_LocalInvocationIndex;
+    s_LocalHist[localIdx] = 0u;
+    barrier();
+
+    ivec2 dims = textureSize(u_HdrTex, 0);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (px.x < dims.x && px.y < dims.y) {
+        vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+        vec3 c = texelFetch(u_HdrTex, px, 0).rgb;
+        float lum = dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        uint bin = lumToBin(lum);
+        // Center-weighted histogram reduces bright-sky domination
+        float distCenter = length(uv - vec2(0.5)) * 2.0;
+        uint weight = (distCenter < 0.65) ? 2u : 1u;
+        atomicAdd(s_LocalHist[bin], weight);
+    }
+
+    barrier();
+    if (s_LocalHist[localIdx] != 0u) {
+        atomicAdd(b_Hist[localIdx], s_LocalHist[localIdx]);
+    }
+}

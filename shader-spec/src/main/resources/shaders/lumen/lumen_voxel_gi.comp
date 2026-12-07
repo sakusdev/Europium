@@ -1,0 +1,284 @@
+#version 460 core
+#include "include/common_structs.glsl"
+#include "include/lighting_common.glsl"
+
+// Europium Lumen Pass 5c-1 (Half-Res): Screen-Space Multi-Bounce Radiance Cache +
+// 4x4x4 Brick-Skip Voxel GI + Sky-Portal Diffuse Radiance + Motion-Vector Temporal Accumulation.
+// Binding check: 4 SSBOs <= 8, 8 Compute Tex/Img units <= 16, 0 sampler arrays.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_DepthBuffer;
+layout(binding = 1) uniform sampler2D u_NormalTex;
+layout(binding = 2) uniform sampler2D u_PrevHdrTex;
+layout(binding = 3) uniform usampler3D u_SectionGrid;
+layout(binding = 4) uniform sampler2D u_SkyLutTex;
+layout(binding = 5) uniform sampler2D u_GiHistoryTex;
+layout(binding = 6) uniform sampler2D u_MotionVecTex;
+layout(rgba16f, binding = 7) writeonly uniform image2D u_GiOut;
+
+layout(std430, binding = 0) readonly buffer SectionTableBuffer {
+    SectionInfo b_Sections[];
+};
+
+layout(std430, binding = 1) readonly buffer VoxelSolidMaskBuffer {
+    uvec2 b_SolidMaskWords[];
+};
+
+layout(std430, binding = 2) readonly buffer VoxelApproxMaskBuffer {
+    uvec2 b_ApproxMaskWords[];
+};
+
+layout(std430, binding = 3) readonly buffer SparseLightPoolBuffer {
+    uint b_LightPages[];
+};
+
+layout(location = 0) uniform ivec4 u_SectionGridMask;
+layout(location = 1) uniform uint u_ResetHistory;
+
+float giIgn(ivec2 px, uint frameIdx) {
+    vec2 f = vec2(px) + 5.588238 * float(frameIdx & 63u);
+    return fract(52.9829189 * fract(dot(f, vec2(0.06711056, 0.00583715))));
+}
+
+uint giMorton4x4x4(ivec3 c) {
+    uint mx = uint(c.x & 3);
+    uint my = uint(c.y & 3);
+    uint mz = uint(c.z & 3);
+    mx = (mx | (mx << 2u)) & 0x9u;
+    my = (my | (my << 2u)) & 0x9u;
+    mz = (mz | (mz << 2u)) & 0x9u;
+    return mx | (my << 1u) | (mz << 2u);
+}
+
+bool giTestBit64(uvec2 word, uint bitIdx) {
+    return (bitIdx < 32u) ? (((word.x >> bitIdx) & 1u) != 0u) : (((word.y >> (bitIdx - 32u)) & 1u) != 0u);
+}
+
+uint giLookupSectionId(ivec3 secCoord) {
+    ivec3 gridCoord = secCoord & u_SectionGridMask.xyz;
+    uint sid = texelFetch(u_SectionGrid, gridCoord, 0).r;
+    if (sid != 0u && all(equal(b_Sections[sid].origin, secCoord << 4))) {
+        return sid;
+    }
+    return 0u;
+}
+
+vec2 sampleVoxelAirLight(ivec3 airWorldVoxel) {
+    if (u_SectionGridMask.w == 0) {
+        return vec2(0.5, 0.0);
+    }
+    ivec3 secCoord = airWorldVoxel >> 4;
+    uint sid = giLookupSectionId(secCoord);
+    if (sid == 0u) {
+        return vec2(1.0, 0.0);
+    }
+    SectionInfo sec = b_Sections[sid];
+    uint entry = sec.lightEntry;
+    if ((entry & 0x80000000u) == 0u) {
+        uint sky = (entry >> 4u) & 0xFu;
+        uint blk = entry & 0xFu;
+        return vec2(float(sky) / 15.0, float(blk) / 15.0);
+    }
+    uint pageIdx = entry & 0x3FFFFFFFu;
+    ivec3 lv = airWorldVoxel & 15;
+    uint voxelIdx = uint((lv.y << 8) | (lv.z << 4) | lv.x);
+    uint packedWord = b_LightPages[pageIdx * 1024u + (voxelIdx >> 2u)];
+    uint lightByte = (packedWord >> ((voxelIdx & 3u) * 8u)) & 0xFFu;
+    return vec2(float((lightByte >> 4u) & 0xFu) / 15.0, float(lightByte & 0xFu) / 15.0);
+}
+
+vec3 sampleSkyEquirect(vec3 dir) {
+    float az = atan(dir.x, -dir.z);
+    float el = asin(clamp(dir.y, -1.0, 1.0));
+    vec2 lutUv = vec2(az / 6.2831853 + 0.5, el / 3.14159265 + 0.5);
+    return textureLod(u_SkyLutTex, lutUv, 0.0).rgb;
+}
+
+vec3 reconstructCamRel(vec2 uv, float depth) {
+    vec4 h = u_Frame.invCurrViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return h.xyz / h.w;
+}
+
+bool traceScreenSpaceGiRay(vec3 camRelStart, vec3 rayDir, out vec3 outRad) {
+    outRad = vec3(0.0);
+    for (int s = 1; s <= 6; s++) {
+        float dist = 0.28 * pow(1.52, float(s - 1));
+        vec3 p = camRelStart + rayDir * dist;
+        vec4 clip = u_Frame.currViewProj * vec4(p, 1.0);
+        if (clip.w <= 1e-4) {
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99) {
+            return false;
+        }
+        float sceneDepth = textureLod(u_DepthBuffer, uv, 0.0).r;
+        if (sceneDepth <= 0.0) {
+            continue;
+        }
+        float delta = sceneDepth - ndc.z;
+        if (delta > 0.00012 && delta < 0.045) {
+            vec2 hitMotion = textureLod(u_MotionVecTex, uv, 0.0).rg;
+            vec2 prevUv = clamp(uv - hitMotion, vec2(0.002), vec2(0.998));
+            vec3 hdrHit = textureLod(u_PrevHdrTex, prevUv, 0.0).rgb;
+            // Attenuate ultra-bright sun specular hotspots so GI stays smooth
+            float lum = dot(hdrHit, vec3(0.2126, 0.7152, 0.0722));
+            outRad = hdrHit * min(1.0, 2.8 / max(lum, 1.0)) * 0.65;
+            return true;
+        }
+    }
+    return false;
+}
+
+float traceVoxelGiRay(vec3 camRelStart, vec3 normal, vec3 rayDir, vec3 sunDir, float skyB, out vec3 outRad) {
+    if (u_SectionGridMask.w == 0) {
+        outRad = sampleSkyEquirect(rayDir);
+        return 1.0;
+    }
+
+    vec3 startWorld = vec3(u_Frame.camBlock) + u_Frame.camFrac + camRelStart + normal * 0.08 + rayDir * 0.05;
+    vec3 safeDir = vec3(
+        abs(rayDir.x) > 1e-5 ? rayDir.x : (rayDir.x >= 0.0 ? 1e-5 : -1e-5),
+        abs(rayDir.y) > 1e-5 ? rayDir.y : (rayDir.y >= 0.0 ? 1e-5 : -1e-5),
+        abs(rayDir.z) > 1e-5 ? rayDir.z : (rayDir.z >= 0.0 ? 1e-5 : -1e-5)
+    );
+    vec3 invDir = 1.0 / safeDir;
+    ivec3 stepSign = ivec3(safeDir.x >= 0.0 ? 1 : -1, safeDir.y >= 0.0 ? 1 : -1, safeDir.z >= 0.0 ? 1 : -1);
+
+    float t = 0.0;
+    float prevT = 0.0;
+    ivec3 prevSecCoord = ivec3(0x7FFFFFFF);
+    uint cachedSecId = 0u;
+    const float MAX_GI_DIST = 26.0;
+
+    for (int iter = 0; iter < 16; iter++) {
+        if (t >= MAX_GI_DIST) {
+            break;
+        }
+        vec3 p = startWorld + safeDir * t;
+        ivec3 wv = ivec3(floor(p));
+        ivec3 secCoord = wv >> 4;
+        if (!all(equal(secCoord, prevSecCoord))) {
+            prevSecCoord = secCoord;
+            cachedSecId = giLookupSectionId(secCoord);
+        }
+
+        if (cachedSecId == 0u) {
+            ivec3 secMin = secCoord << 4;
+            ivec3 secBound = secMin + ivec3(stepSign.x > 0 ? 16 : 0, stepSign.y > 0 ? 16 : 0, stepSign.z > 0 ? 16 : 0);
+            vec3 tSec = (vec3(secBound) - startWorld) * invDir;
+            float tExit = min(min(tSec.x, tSec.y), tSec.z);
+            prevT = t;
+            t = max(t + 0.5, tExit + 0.004);
+            continue;
+        }
+
+        uint base = cachedSecId * 65u;
+        ivec3 localVoxel = wv & 15;
+        uint brickIdx = giMorton4x4x4(localVoxel >> 2);
+        if (!giTestBit64(b_ApproxMaskWords[base], brickIdx)) {
+            ivec3 brickBase = wv & ~3;
+            ivec3 brickBound = brickBase + ivec3(stepSign.x > 0 ? 4 : 0, stepSign.y > 0 ? 4 : 0, stepSign.z > 0 ? 4 : 0);
+            vec3 tBrick = (vec3(brickBound) - startWorld) * invDir;
+            float tExit = min(min(tBrick.x, tBrick.y), tBrick.z);
+            prevT = t;
+            t = max(t + 0.35, tExit + 0.003);
+            continue;
+        }
+
+        uint cellIdx = giMorton4x4x4(localVoxel & 3);
+        bool occupied = giTestBit64(b_ApproxMaskWords[base + 1u + brickIdx], cellIdx)
+            || giTestBit64(b_SolidMaskWords[base + 1u + brickIdx], cellIdx);
+        if (occupied && t > 0.25) {
+            vec3 airSamplePos = startWorld + safeDir * max(prevT, t - 0.35);
+            vec2 light01 = sampleVoxelAirLight(ivec3(floor(airSamplePos)));
+            float sunHeight = smoothstep(-0.08, 0.32, sunDir.y);
+            vec3 skyBounceTint = mix(vec3(0.05, 0.08, 0.16), vec3(0.42, 0.52, 0.66), sunHeight) * skyB;
+            vec3 warmSunTint = mix(vec3(0.45, 0.18, 0.08), vec3(0.88, 0.80, 0.68), sunHeight) * max(sunDir.y, 0.0);
+            vec3 bounceSky = (skyBounceTint * 0.45 + warmSunTint * 0.45) * pow(light01.x, 1.35);
+            vec3 bounceBlock = vec3(1.15, 0.52, 0.18) * pow(light01.y, 2.0) * 0.85;
+            outRad = (bounceSky + bounceBlock) * mix(0.95, 0.45, clamp(t / MAX_GI_DIST, 0.0, 1.0));
+            return 0.0;
+        }
+
+        ivec3 cellBound = wv + ivec3(stepSign.x > 0 ? 1 : 0, stepSign.y > 0 ? 1 : 0, stepSign.z > 0 ? 1 : 0);
+        vec3 tCell = (vec3(cellBound) - startWorld) * invDir;
+        float tExit = min(min(tCell.x, tCell.y), tCell.z);
+        prevT = t;
+        t = max(t + 0.18, tExit + 0.002);
+    }
+
+    vec3 skyCol = sampleSkyEquirect(rayDir);
+    outRad = skyCol * mix(0.55, 0.82, smoothstep(0.0, 0.6, rayDir.y));
+    return 1.0;
+}
+
+void main() {
+    ivec2 giDims = imageSize(u_GiOut);
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    if (giPx.x >= giDims.x || giPx.y >= giDims.y) {
+        return;
+    }
+
+    ivec2 fullDims = max(textureSize(u_DepthBuffer, 0), ivec2(1));
+    ivec2 fullPx = clamp(giPx * 2, ivec2(0), fullDims - 1);
+    float depth = texelFetch(u_DepthBuffer, fullPx, 0).r;
+    if (depth <= 0.0) {
+        imageStore(u_GiOut, giPx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(fullPx) + 0.5) / vec2(fullDims);
+    vec3 camRel = reconstructCamRel(uv, depth);
+    vec3 normal = decodeOctNormal(texelFetch(u_NormalTex, fullPx, 0).rg);
+
+    vec3 upRef = (abs(normal.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(upRef, normal));
+    vec3 bitangent = cross(normal, tangent);
+
+    float sunLen = length(u_Frame.sunDirAndIntensity.xyz);
+    vec3 sunDir = (sunLen > 1e-4) ? (u_Frame.sunDirAndIntensity.xyz / sunLen) : vec3(0.0, 1.0, 0.0);
+    float skyB = clamp(u_Frame.sunDirAndIntensity.w, 0.05, 1.0);
+
+    float r0 = giIgn(giPx, u_Frame.frameIndex);
+    float r1 = fract(r0 * 1.6180339 + 0.37);
+
+    vec3 giAccum = vec3(0.0);
+    float skyVisAccum = 0.0;
+    const int RAYS = 2;
+    for (int i = 0; i < RAYS; i++) {
+        float u1 = fract(r0 + float(i) * 0.5);
+        float u2 = fract(r1 + float(i) * 0.381966);
+        float phi = u1 * 6.2831853;
+        float rDisk = sqrt(u2);
+        vec3 localDir = vec3(cos(phi) * rDisk, sin(phi) * rDisk, sqrt(max(0.0, 1.0 - u2)));
+        vec3 worldDir = normalize(tangent * localDir.x + bitangent * localDir.y + normal * localDir.z);
+
+        vec3 rayRad;
+        if (traceScreenSpaceGiRay(camRel, worldDir, rayRad)) {
+            giAccum += rayRad;
+        } else {
+            skyVisAccum += traceVoxelGiRay(camRel, normal, worldDir, sunDir, skyB, rayRad);
+            giAccum += rayRad;
+        }
+    }
+
+    giAccum /= float(RAYS);
+    float skyBentVis = skyVisAccum / float(RAYS);
+    vec4 curr = vec4(clamp(giAccum, vec3(0.0), vec3(4.5)), skyBentVis);
+
+    if (u_ResetHistory == 0u && u_Frame.frameIndex > 0u) {
+        vec2 motion = texelFetch(u_MotionVecTex, fullPx, 0).rg;
+        vec2 prevUv = uv - motion;
+        if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {
+            vec4 hist = textureLod(u_GiHistoryTex, prevUv, 0.0);
+            float moveMag = clamp(length(motion) * 32.0, 0.0, 1.0);
+            float blendAlpha = mix(0.10, 0.42, moveMag);
+            curr = mix(hist, curr, blendAlpha);
+        }
+    }
+
+    imageStore(u_GiOut, giPx, curr);
+}

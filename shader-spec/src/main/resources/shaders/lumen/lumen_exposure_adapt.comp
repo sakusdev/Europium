@@ -1,0 +1,57 @@
+#version 460 core
+
+// Europium Lumen Pass 9a: 256-Thread Parallel Histogram Reduction & Temporal Eye Adaptation.
+// Automatically resets b_Hist[0..255] to zero for next frame after reducing.
+// Binding check: 1 SSBO <= 8, 0 Tex/Img units <= 16.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer ExposureBuffer {
+    uint b_Hist[256];
+    float b_AvgLum;
+    float b_Exposure;
+    uint _p0;
+    uint _p1;
+};
+
+// x = dt (sec), y = keyValue (e.g. 0.16), z = minExp, w = maxExp
+layout(location = 0) uniform vec4 u_AdaptParams;
+
+shared float s_WeightedLog[256];
+shared uint s_Counts[256];
+
+const float MIN_LOG_LUM = -6.0;
+const float LOG_LUM_RANGE = 11.0;
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    uint count = b_Hist[idx];
+    // Reset histogram bin for next frame
+    b_Hist[idx] = 0u;
+
+    s_Counts[idx] = (idx == 0u) ? 0u : count;
+    float binLogLum = (float(idx) - 1.0) / 254.0 * LOG_LUM_RANGE + MIN_LOG_LUM;
+    s_WeightedLog[idx] = (idx == 0u) ? 0.0 : (float(count) * binLogLum);
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (idx < stride) {
+            s_Counts[idx] += s_Counts[idx + stride];
+            s_WeightedLog[idx] += s_WeightedLog[idx + stride];
+        }
+        barrier();
+    }
+
+    if (idx == 0u) {
+        float avgLum = (s_Counts[0] > 0u)
+            ? exp2(s_WeightedLog[0] / float(s_Counts[0]))
+            : 0.18;
+        float dt = clamp(u_AdaptParams.x, 0.001, 0.25);
+        float prevLum = (b_AvgLum > 1e-4) ? b_AvgLum : avgLum;
+        float speed = (avgLum > prevLum) ? 2.4 : 1.15;
+        float adaptedLum = prevLum + (avgLum - prevLum) * (1.0 - exp(-dt * speed));
+        float targetExp = clamp(u_AdaptParams.y / max(adaptedLum, 0.045), u_AdaptParams.z, u_AdaptParams.w);
+        b_AvgLum = adaptedLum;
+        b_Exposure = targetExp;
+    }
+}
