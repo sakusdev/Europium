@@ -4,6 +4,6 @@
 - Author: leo60228
 - License: Mozilla Public License 2.0 (`MPL-2.0`, file headers preserved; CAS snippet MIT license by AMD)
 
-Ported algorithms for `irisoptimize`:
+Ported algorithms for `europium`:
 - Faithful vanilla block lighting (`surface_shade.glsl`)
 - AMD FidelityFX Contrast Adaptive Sharpening (`CAS`, ported from `shaders/final.fsh`) (`post_composite.glsl`).

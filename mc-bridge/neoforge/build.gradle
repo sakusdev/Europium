@@ -33,18 +33,18 @@ neoForge {
             jvmArgument('-Dfile.encoding=UTF-8')
             project.properties.each { k, v ->
                 String key = k.toString()
-                if (key.startsWith('irisoptimize.') && v != null) {
+                if (key.startsWith('europium.') && v != null) {
                     systemProperty(key, v.toString())
                 }
             }
             System.properties.each { k, v ->
                 String key = k.toString()
-                if (key.startsWith('irisoptimize.') && v != null) {
+                if (key.startsWith('europium.') && v != null) {
                     systemProperty(key, v.toString())
                 }
             }
-            String bw = System.getProperty('irisoptimize.benchWidth') ?: project.findProperty('irisoptimize.benchWidth')?.toString()
-            String bh = System.getProperty('irisoptimize.benchHeight') ?: project.findProperty('irisoptimize.benchHeight')?.toString()
+            String bw = System.getProperty('europium.benchWidth') ?: project.findProperty('europium.benchWidth')?.toString()
+            String bh = System.getProperty('europium.benchHeight') ?: project.findProperty('europium.benchHeight')?.toString()
             if (bw && bh) {
                 programArguments.addAll('--width', bw, '--height', bh)
             }
@@ -57,20 +57,20 @@ tasks.withType(JavaExec).configureEach {
         Map<String, String> forwarded = new LinkedHashMap<>()
         project.properties.each { k, v ->
             String key = k.toString()
-            if (key.startsWith('irisoptimize.') && v != null) {
+            if (key.startsWith('europium.') && v != null) {
                 forwarded.put(key, v.toString())
             }
         }
         System.properties.each { k, v ->
             String key = k.toString()
-            if (key.startsWith('irisoptimize.') && v != null) {
+            if (key.startsWith('europium.') && v != null) {
                 forwarded.put(key, v.toString())
             }
         }
         forwarded.each { k, v ->
             systemProperty(k, v)
         }
-        String gcFlag = forwarded.get('irisoptimize.gcLog') ?: System.getenv('IRISOPTIMIZE_GC_LOG')
+        String gcFlag = forwarded.get('europium.gcLog') ?: System.getenv('EUROPIUM_GC_LOG')
         if (gcFlag != null && (gcFlag.equalsIgnoreCase('true') || gcFlag == '1')) {
             String gcArg = '-Xlog:gc*:stdout:time,uptime,level,tags'
             def currentArgs = jvmArgs ?: []

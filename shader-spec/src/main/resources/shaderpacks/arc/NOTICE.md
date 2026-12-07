@@ -4,6 +4,6 @@
 - Author: Null-MC
 - License: MIT License (`MIT`)
 
-Ported algorithms for `irisoptimize`:
+Ported algorithms for `europium`:
 - Stylized warm directional sun + skylight fill + rich orange torchlight (`surface_shade.glsl`)
 - Ported `tonemap_HejlBurgess` / `tonemap_Tech` curve from `shaders/lib/camera/tonemap.glsl` + highlight bloom glow (`post_composite.glsl`).

@@ -2,20 +2,20 @@
   "schemaVersion": 1,
   "id": "${mod_id}",
   "version": "${version}",
-  "name": "あいりすおぷてぃまいず！",
+  "name": "ゆーろぴうむ！",
   "description": "Next-Gen OpenGL 4.6 Core GPU-Driven V-Buffer Renderer built on Sodium.",
   "authors": [
-    "IrisOptimize Team"
+    "Europium Team"
   ],
   "license": "MIT",
   "environment": "client",
   "entrypoints": {
     "client": [
-      "com.irisoptimize.bridge.fabric.IrisOptimizeFabricClient"
+      "org.sakus.europium.bridge.fabric.EuropiumFabricClient"
     ]
   },
   "mixins": [
-    "irisoptimize.mixins.json"
+    "europium.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=${fabric_loader_version}",

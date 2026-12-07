@@ -5,11 +5,11 @@ license="MIT"
 [[mods]]
 modId="${mod_id}"
 version="${version}"
-displayName="あいりすおぷてぃまいず！"
+displayName="ゆーろぴうむ！"
 description='''Next-Gen OpenGL 4.6 Core GPU-Driven V-Buffer Renderer built on Sodium.'''
 
 [[mixins]]
-config="irisoptimize.mixins.json"
+config="europium.mixins.json"
 
 [[dependencies.${mod_id}]]
 modId="neoforge"

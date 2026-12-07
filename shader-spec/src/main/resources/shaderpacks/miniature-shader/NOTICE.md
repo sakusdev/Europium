@@ -4,6 +4,6 @@
 - Author: mateuskreuch
 - License: MIT License (`MIT`)
 
-Ported algorithms for `irisoptimize`:
+Ported algorithms for `europium`:
 - `getAmbientColor.glsl` 4th-degree sunlight ambient boost polynomial + `getLightColor.vsh` `sunRedness` solar/lunar color balance (`surface_shade.glsl`)
 - Clean vivid miniature saturation & soft edge focus (`post_composite.glsl`).

@@ -52,7 +52,7 @@ subprojects {
         tasks.withType(Test).configureEach {
             useJUnitPlatform()
             System.properties.each { k, v ->
-                if (k.toString().startsWith('irisoptimize.')) {
+                if (k.toString().startsWith('europium.')) {
                     systemProperty(k.toString(), v.toString())
                 }
             }
@@ -75,7 +75,7 @@ tasks.register('preprocessShaders', JavaExec) {
     description = 'Expands #include directives in GLSL shaders using GlslPreprocessor into build/validated-shaders/.'
     dependsOn project(':tools').tasks.named('classes')
     classpath = project(':tools').sourceSets.main.runtimeClasspath
-    mainClass = 'com.irisoptimize.tools.ShaderPreprocessCli'
+    mainClass = 'org.sakus.europium.tools.ShaderPreprocessCli'
     inputs.dir(shaderSourceDir)
     inputs.dir(shaderPacksSourceDir)
     outputs.dir(validatedShaderDir)
@@ -193,7 +193,7 @@ tasks.register('lintShaders', JavaExec) {
     description = 'Runs C4 static GLSL sampler-array constant-indexing lint over all shaders.'
     dependsOn project(':tools').tasks.named('classes'), tasks.named('preprocessShaders')
     classpath = project(':tools').sourceSets.main.runtimeClasspath
-    mainClass = 'com.irisoptimize.tools.GlslSamplerArrayLinterCli'
+    mainClass = 'org.sakus.europium.tools.GlslSamplerArrayLinterCli'
     inputs.dir(shaderSourceDir)
     inputs.dir(shaderPacksSourceDir)
     inputs.dir(validatedShaderDir)

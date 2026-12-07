@@ -1,6 +1,6 @@
 {
   "schemaVersion": "2.2",
-  "name": "irisoptimize-mvp-pipeline",
+  "name": "europium-mvp-pipeline",
   "framePrologue": {
     "id": "pass1_frame_setup",
     "description": "Timestamp DRS evaluation, FrameUBO update, Staging explicit flush and DMA copy",

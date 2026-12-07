@@ -1,0 +1,23 @@
+{
+  "key.categories.europium": "ゆーろぴうむ！",
+  "key.europium.open_settings": "シェーダー・設定画面を開く",
+  "key.europium.toggle_shaders": "シェーダーパック切替",
+  "screen.europium.button": "シェーダー設定...",
+  "screen.europium.title": "ゆーろぴうむ！ シェーダーパック & 描画設定",
+  "screen.europium.apply": "シェーダーを適用",
+  "screen.europium.open_folder": "フォルダを開く",
+  "screen.europium.refresh": "再読込",
+  "screen.europium.fused_resolve": "統合Resolve高速化: %s",
+  "screen.europium.hiz_culling": "Hi-Z カリング: %s",
+  "screen.europium.leaf_solidify": "葉ソリッド: %s",
+  "screen.europium.stochastic_alpha": "確率α: %s",
+  "screen.europium.hybrid_shadows": "影DDA+SM: %s",
+  "screen.europium.clustered_lights": "動的ライト: %s",
+  "screen.europium.translucent_pass": "水面/OIT: %s",
+  "screen.europium.layer2_entities": "エンティティ: %s",
+  "screen.europium.gpu_particles": "パーティクル: %s",
+  "screen.europium.atmosphere_clouds": "大気・雲: %s",
+  "screen.europium.taau_drs": "TAAU+DRS: %s",
+  "screen.europium.voxel_clipmaps": "遠景Clipmap: %s",
+  "screen.europium.profile_log": "計測ログ出力: %s"
+}

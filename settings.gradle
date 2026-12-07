@@ -13,7 +13,7 @@ pluginManagement {
     }
 }
 
-rootProject.name = 'iris-optimize'
+rootProject.name = 'europium'
 
 include ':core-gl'
 include ':shader-spec'

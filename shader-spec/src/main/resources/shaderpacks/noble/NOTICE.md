@@ -4,6 +4,6 @@
 - Author: Belmu
 - License: GNU General Public License v3.0 only (`GPL-3.0-only`)
 
-Ported algorithms for `irisoptimize`:
+Ported algorithms for `europium`:
 - Physically inspired linear sky/sun irradiance + warm torch falloff + Rayleigh/Mie-tinted atmospheric fog (`surface_shade.glsl`)
 - Scotopic Purkinje shift, highlight bloom contribution, AgX filmic tonemapping, and soft filmic exposure from `programs/post/color_grading.glsl` (`post_composite.glsl`).

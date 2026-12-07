@@ -4,6 +4,6 @@
 - Author: millennIumAMbiguity
 - License: Apache License 2.0 (`Apache-2.0`)
 
-Ported algorithms for `irisoptimize`:
+Ported algorithms for `europium`:
 - Warm vintage VCR lighting (`surface_shade.glsl`)
 - Ported from `shaders/program/composite.fsh`: CRT barrel curvature distortion, subtle pixel quantization, RGB phosphor chromatic aberration, animated VHS tape grain (`u_Frame.currTick + u_Frame.partialTick`), scanlines, and 4x4 Bayer ordered dithering (`post_composite.glsl`).

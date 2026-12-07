@@ -1,0 +1,30 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "org.sakus.europium.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "AbstractBlockRenderContextAccessor",
+    "AbstractBlockRenderContextMixin",
+    "BlockRendererMixin",
+    "ChunkBuildBuffersMixin",
+    "ChunkBuildContextMixin",
+    "ChunkBuildOutputMixin",
+    "ChunkBuilderMeshingTaskMixin",
+    "ChunkBuilderMixin",
+    "ChunkBuilderTaskAccessor",
+    "ChunkBuilderWorkerMixin",
+    "ClientChunkCacheMixin",
+    "DefaultChunkRendererMixin",
+    "LevelRendererMixin",
+    "OptionsScreenMixin",
+    "RenderSectionManagerMixin",
+    "SodiumWorldRendererMixin",
+    "SpriteContentsAccessor",
+    "TextureAtlasAccessor",
+    "WindowMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
